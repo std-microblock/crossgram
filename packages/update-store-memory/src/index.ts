@@ -131,6 +131,25 @@ export class MemoryUpdateStoreBackend implements UpdateStoreBackend {
     return [...byScope.values()].sort((left, right) => left.firstDeliveryId - right.firstDeliveryId)
   }
 
+  async getPtslessChannelUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]> {
+    const capped = Math.max(0, Math.trunc(limit))
+    if (!capped) return []
+    return [...this._byEventKey.values()]
+      .filter((delivery) =>
+        delivery.platformSessionId === platformSessionId
+        && delivery.ptsCount === 0
+        && delivery.date >= date
+        && delivery.payload !== null
+        && delivery.scope.startsWith('channel:'))
+      .sort((left, right) => left.seq - right.seq || left.messageId - right.messageId)
+      .slice(-capped)
+      .map((delivery) => clone(delivery)!)
+  }
+
   async prune(platformSessionId: string, scope: string): Promise<void> {
     const scopeKey = this._scopeKey(platformSessionId, scope)
     const eventKeys = this._eventKeysByScope.get(scopeKey)
@@ -184,6 +203,9 @@ export class MemoryUpdateStore extends UpdateStore {
   }
   getChangedChannelScopes(platformSessionId: string, date: number) {
     return this._backend.getChangedChannelScopes(platformSessionId, date)
+  }
+  getPtslessChannelUpdatesSince(platformSessionId: string, date: number, limit: number) {
+    return this._backend.getPtslessChannelUpdatesSince(platformSessionId, date, limit)
   }
   prune(platformSessionId: string, scope: string) { return this._backend.prune(platformSessionId, scope) }
 }

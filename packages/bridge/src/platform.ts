@@ -299,6 +299,11 @@ export type IMTextEntity =
       numericId?: string
     }
   | {
+      type: 'mention-all'
+      offset: number
+      length: number
+    }
+  | {
       type: 'bold' | 'italic' | 'underline' | 'strikethrough' | 'code' | 'pre' | 'blockquote'
       offset: number
       length: number
@@ -451,10 +456,25 @@ export interface IMMessageBundleProvider<TMediaLocator = unknown> {
   ): Promise<IMMedia<TMediaLocator> | undefined>
 }
 
-export function messageMentionsUser(message: IMMessage, userId: string): boolean {
+export function sessionNumericUserId(session: Pick<PlatformSession, 'metadata'>): string | undefined {
+  const candidate = session.metadata?.qq ?? session.metadata?.numericId ?? session.metadata?.username
+  return typeof candidate === 'string' && /^\d+$/.test(candidate) ? candidate : undefined
+}
+
+export function messageMentionsUser(
+  message: Pick<IMMessage, 'content'>,
+  userId: string,
+  numericId?: string,
+): boolean {
   return message.content.parts.some((part) =>
     part.type === 'text'
-    && part.entities?.some((entity) => entity.type === 'mention' && entity.userId === userId),
+    && part.entities?.some((entity) =>
+      entity.type === 'mention-all'
+      || (entity.type === 'mention' && (
+        entity.userId === userId
+        || (numericId !== undefined && (entity.userId === numericId || entity.numericId === numericId))
+      )),
+    ),
   )
 }
 
@@ -697,7 +717,13 @@ export type IMEvent<TMediaLocator = unknown> =
       request: IMRequest<TMediaLocator>
       delivery?: 'recovery'
     }
-  | { type: 'read', conversationId: string, upToMessageId: string }
+  | {
+      type: 'read'
+      conversationId: string
+      upToMessageId: string
+      /** 上游平台（如 QQ 侧）发起的整会话已读时，同步清理该边界及之前的未读 @ 提及。 */
+      clearMentions?: boolean
+    }
   | {
       type: 'message-reactions'
       eventId: string

@@ -1599,4 +1599,61 @@ describe('MessageStore', () => {
     expect(await ctx.database.get('mtproto_im_conversation', {})).toEqual([])
     expect(await ctx.database.get('mtproto_im_message', {})).toEqual([])
   })
+
+  it('increments unreadCount for live incoming messages and advances readInboxMaxMessageId + mentions on markRead', async () => {
+    const { store } = await createStore()
+    const conversation: IMConversation = { id: 'group-read-state', kind: 'group', title: 'Read State' }
+
+    const first = await store.ingest(session, conversation, {
+      id: 'm1', conversationId: conversation.id, senderId: 'alice', timestamp: 10,
+      content: { parts: [{ type: 'text', text: '@self one', entities: [{ type: 'mention', offset: 0, length: 5, userId: session.userId }] }] },
+    }, { incrementUnread: true })
+    // Outgoing, duplicate, and service messages do not increment unreadCount.
+    await store.ingest(session, conversation, {
+      id: 'm1', conversationId: conversation.id, senderId: 'alice', timestamp: 10,
+      content: { parts: [{ type: 'text', text: '@self one', entities: [{ type: 'mention', offset: 0, length: 5, userId: session.userId }] }] },
+    }, { incrementUnread: true })
+    await store.ingest(session, conversation, {
+      id: 'm2', conversationId: conversation.id, senderId: session.userId, outgoing: true, timestamp: 11,
+      content: { parts: [{ type: 'text', text: 'own' }] },
+    }, { incrementUnread: true })
+    await store.ingest(session, conversation, {
+      id: 'm3', conversationId: conversation.id, senderId: 'bob', timestamp: 12,
+      content: { parts: [], serviceAction: { type: 'custom', text: 'joined' } },
+    }, { incrementUnread: true })
+    const fourth = await store.ingest(session, conversation, {
+      id: 'm4', conversationId: conversation.id, senderId: 'bob', timestamp: 13,
+      content: { parts: [{ type: 'text', text: '@all two', entities: [{ type: 'mention-all', offset: 0, length: 4 }] }] },
+    }, { incrementUnread: true })
+
+    await store.setMessageMentioned(session.platformSessionId, conversation.id, first.projection[0].tlMessageId, true, true)
+    await store.setMessageMentioned(session.platformSessionId, conversation.id, fourth.projection[0].tlMessageId, true, true)
+    expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]?.unreadCount).toBe(2)
+
+    // Plain Telegram readHistory advances readInboxMaxMessageId without clearing mentions.
+    const partial = await store.markRead(session, conversation.id, 'm1')
+    expect(partial).toMatchObject({ unreadCount: 1 })
+    expect(partial?.clearedMentionTlIds).toBeUndefined()
+    expect(await store.countUnreadMentions(session.platformSessionId, conversation.id)).toBe(2)
+    expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]).toMatchObject({
+      unreadCount: 1,
+      readInboxMaxMessage: { id: 'm1' },
+    })
+
+    // Upstream read with clearMentions clears mentions <= boundary and advances boundary to m4.
+    const cleared = await store.markRead(session, conversation.id, 'm4', { clearMentions: true })
+    expect(cleared).toMatchObject({
+      unreadCount: 0,
+      clearedMentionTlIds: [first.projection[0].tlMessageId, fourth.projection[0].tlMessageId],
+    })
+    expect(await store.countUnreadMentions(session.platformSessionId, conversation.id)).toBe(0)
+    expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]).toMatchObject({
+      unreadCount: 0,
+      readInboxMaxMessage: { id: 'm4' },
+    })
+
+    // Reading an older message does not regress readInboxMaxMessageId.
+    await store.markRead(session, conversation.id, 'm1')
+    expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]?.readInboxMaxMessage?.id).toBe('m4')
+  })
 })

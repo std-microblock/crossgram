@@ -199,7 +199,7 @@ describe('unread mention navigation RPC e2e', () => {
     expect(page.dialogs).toMatchObject([{ unreadMentionsCount: 2 }])
     const peer = {
       _: 'inputPeerChannel' as const,
-      channelId: stableId(`peer:${conversation.id}`), accessHash: Long.ONE,
+      channelId: dialogs.peerTlId(conversation.id), accessHash: Long.ONE,
     }
     const request: tl.messages.RawGetUnreadMentionsRequest = {
       _: 'messages.getUnreadMentions', peer,
@@ -341,7 +341,7 @@ describe('unread mention navigation RPC e2e', () => {
     const rpcHarness = rpcHarnessFor(dialogs)
     const peer = {
       _: 'inputPeerChannel' as const,
-      channelId: stableId(`peer:${conversation.id}`), accessHash: Long.ONE,
+      channelId: dialogs.peerTlId(conversation.id), accessHash: Long.ONE,
     }
     const request: tl.messages.RawGetUnreadMentionsRequest = {
       _: 'messages.getUnreadMentions', peer,
@@ -439,5 +439,184 @@ describe('unread mention navigation RPC e2e', () => {
       message._ === 'message' && message.id === replyTlId)).toMatchObject({
       message: 'answer', mentioned: false, mediaUnread: false,
     })
+  })
+
+  it('synchronizes channel read, mention-all read, channelDifferenceTooLong, and upstream QQ reads across two PC devices', async () => {
+    const ctx = new Context()
+    const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+    await Promise.all(fibers)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    defineModels(ctx)
+    await ctx.database.prepared()
+    disposals.push(async () => {
+      for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
+    })
+
+    const multiSession: PlatformSession = {
+      ...session,
+      metadata: { firstName: 'Current', qq: '2110438263' },
+    }
+    const group: IMConversation = { id: 'sync-group', kind: 'group', title: 'Sync Group' }
+    const direct: IMConversation = { id: 'sync-direct', kind: 'direct', title: 'Direct Friend' }
+    const groupMentionAll: IMMessage = {
+      id: 'g-at-all', conversationId: group.id, senderId: 'alice', timestamp: 100,
+      content: { parts: [{
+        type: 'text', text: '@全体成员 集合',
+        entities: [{ type: 'mention-all', offset: 0, length: 5 }],
+      }] },
+    }
+    const directMsg: IMMessage = {
+      id: 'd-msg-1', conversationId: direct.id, senderId: direct.id, timestamp: 101,
+      content: { parts: [{ type: 'text', text: 'hello dm' }] },
+    }
+
+    const platform: IMPlatform = {
+      capabilities: {
+        history: true,
+        readState: { markRead: true, events: true },
+        send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
+        conversations: { groups: true, channels: true, subchannels: false },
+      },
+      async subscribe() { return () => {} },
+      async sendMessage() { throw new Error('unused') },
+      async markRead() {},
+      async getDialogs() {
+        return {
+          dialogs: [
+            { conversation: group, unreadCount: 1, lastMessage: groupMentionAll },
+            { conversation: direct, unreadCount: 1, lastMessage: directMsg },
+          ],
+        }
+      },
+      async getHistory(_session, conversation) {
+        return { messages: conversation.id === group.id ? [groupMentionAll] : [directMsg] }
+      },
+      async getUser(_session, id) { return { id, firstName: id } },
+    }
+    await ctx.database.create('mtproto_auth_binding', {
+      authKeyId: '0011223344556677', platformId: multiSession.platformId,
+      platformSessionId: multiSession.platformSessionId,
+    })
+    await ctx.database.create('mtproto_auth_binding', {
+      authKeyId: '8899aabbccddeeff', platformId: multiSession.platformId,
+      platformSessionId: multiSession.platformSessionId,
+    })
+
+    const store = new MessageStore(ctx.database)
+    const sentToDeviceB: tl.TypeUpdates[] = []
+    let deviceBOnline = true
+    const manager = new UpdateManager(
+      ctx.database,
+      new PlatformRegistry([[multiSession.platformId, platform]]),
+      store,
+      (authKeyId, update) => {
+        const hex = Buffer.from(authKeyId).toString('hex')
+        if (hex === '8899aabbccddeeff') {
+          if (!deviceBOnline) return 0
+          sentToDeviceB.push(update)
+          return 1
+        }
+        return 1
+      },
+    )
+
+    // 1) 群 @全体成员 与私聊消息入库并推送；两台 PC 均加载会话列表，Device B 缓存了群的 unreadMentionsCount=1。
+    const gIngest = await store.ingest(multiSession, group, groupMentionAll, { incrementUnread: true })
+    await manager.publish(multiSession, {
+      event: { type: 'message', conversation: group, message: groupMentionAll },
+      result: gIngest,
+    })
+    const dIngest = await store.ingest(multiSession, direct, directMsg, { incrementUnread: true })
+    await manager.publish(multiSession, {
+      event: { type: 'message', conversation: direct, message: directMsg },
+      result: dIngest,
+    })
+
+    const deviceA = new DialogRpc(platform, multiSession, store, {
+      onLocalEvent: async (localSession, event, options) => {
+        if (event.type === 'read') {
+          const readResult = await store.markRead(
+            localSession, event.conversationId, event.upToMessageId,
+            { clearMentions: event.clearMentions },
+          )
+          if (readResult) return manager.publish(localSession, { event, result: readResult }, options)
+        }
+      },
+    })
+    const deviceB = new DialogRpc(platform, multiSession, store)
+
+    const dialogsB = await deviceB.getDialogs({
+      _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+      offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
+    }) as tl.messages.RawDialogs
+    const groupChannelId = deviceB.peerTlId(group.id)
+    expect(dialogsB.dialogs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        peer: { _: 'peerChannel', channelId: groupChannelId },
+        unreadCount: 1,
+        unreadMentionsCount: 1,
+      }),
+    ]))
+
+    // 2) Device B 离线；Device A 读群消息 + 清 @ 提及。
+    const cursorBeforeOffline = await manager.getState(multiSession.platformSessionId)
+    deviceBOnline = false
+    sentToDeviceB.length = 0
+    await deviceA.getDialogs({
+      _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+      offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
+    })
+    await deviceA.readChannelHistory({
+      _: 'channels.readHistory',
+      channel: { _: 'inputChannel', channelId: deviceA.peerTlId(group.id), accessHash: Long.ONE },
+      maxId: gIngest.projection[0].tlMessageId,
+    })
+    await deviceA.readChannelMessageContents(
+      {
+        _: 'channels.readMessageContents',
+        channel: { _: 'inputChannel', channelId: deviceA.peerTlId(group.id), accessHash: Long.ONE },
+        id: [gIngest.projection[0].tlMessageId],
+      },
+      undefined,
+      (s, conv, ids, topMsgId, exclude) => manager.publishMentionRead(s, conv, ids, topMsgId, exclude),
+    )
+
+    // Device B 重连后：getDifference 补齐群已读与 @ 已读，channelDifferenceTooLong 也返回最新 0 计数。
+    const diff = await manager.getDifference(multiSession.platformSessionId, {
+      _: 'updates.getDifference', pts: cursorBeforeOffline.pts, date: cursorBeforeOffline.date, qts: 0,
+    }) as tl.updates.RawDifference
+    expect(diff.otherUpdates).toContainEqual(expect.objectContaining({
+      _: 'updateReadChannelInbox',
+      channelId: groupChannelId,
+      maxId: gIngest.projection[0].tlMessageId,
+      stillUnreadCount: 0,
+    }))
+    expect(diff.otherUpdates).toContainEqual({
+      _: 'updateChannelReadMessagesContents',
+      channelId: groupChannelId,
+      messages: [gIngest.projection[0].tlMessageId],
+    })
+    const tooLong = await deviceB.channelDifferenceTooLong(groupChannelId)
+    expect(tooLong?.dialog).toMatchObject({ unreadCount: 0, unreadMentionsCount: 0 })
+
+    // 3) 上游 QQ 侧把私聊读掉（不经过任何 Telegram 客户端）-> 在线 Device B 立即收到 updateReadHistoryInbox。
+    deviceBOnline = true
+    sentToDeviceB.length = 0
+    const upstreamDmRead = await store.markRead(multiSession, direct.id, directMsg.id, { clearMentions: true })
+    if (!upstreamDmRead) throw new Error('missing direct read result')
+    await manager.publish(multiSession, {
+      event: { type: 'read', conversationId: direct.id, upToMessageId: directMsg.id, clearMentions: true },
+      result: upstreamDmRead,
+    })
+    expect(sentToDeviceB).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        _: 'updates',
+        updates: [expect.objectContaining({
+          _: 'updateReadHistoryInbox',
+          maxId: dIngest.projection[0].tlMessageId,
+          stillUnreadCount: 0,
+        })],
+      }),
+    ]))
   })
 })

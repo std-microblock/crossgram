@@ -164,6 +164,23 @@ export class DatabaseUpdateStoreBackend implements UpdateStoreBackend {
       .sort((left, right) => left.firstDeliveryId - right.firstDeliveryId)
   }
 
+  async getPtslessChannelUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]> {
+    const capped = Math.max(0, Math.trunc(limit))
+    if (!capped) return []
+    const rows = await this._database.select('mtproto_update_delivery', {
+      platformSessionId,
+      ptsCount: 0,
+      date: { $gte: date },
+      scope: { $gte: 'channel:', $lt: 'channel;' },
+      payload: { $exists: true },
+    }).orderBy('seq', 'desc').orderBy('messageId', 'desc').limit(capped).execute()
+    return rows.reverse().map(decodeRow)
+  }
+
   async prune(platformSessionId: string, scope: string): Promise<void> {
     await this._database.withTransaction(async (database) => {
       const key = this._scopeKey(platformSessionId, scope)
@@ -293,6 +310,9 @@ export class DatabaseUpdateStore extends UpdateStore {
   getChangedChannelScopes(platformSessionId: string, date: number) {
     return this._backend.getChangedChannelScopes(platformSessionId, date)
   }
+  getPtslessChannelUpdatesSince(platformSessionId: string, date: number, limit: number) {
+    return this._backend.getPtslessChannelUpdatesSince(platformSessionId, date, limit)
+  }
   prune(platformSessionId: string, scope: string) { return this._backend.prune(platformSessionId, scope) }
 }
 
@@ -310,6 +330,7 @@ export function defineModel(ctx: Context): void {
       ['platformSessionId', 'published', 'seq', 'messageId'],
       ['platformSessionId', 'scope', 'pts', 'messageId'],
       ['platformSessionId', 'date', 'seq', 'messageId'],
+      ['platformSessionId', 'ptsCount', 'date', 'seq', 'messageId'],
     ],
   })
 }

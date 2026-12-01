@@ -1984,6 +1984,90 @@ describe('DialogRpc', () => {
     expect(common).toMatchObject({ _: 'messages.chats' })
     expect(common.chats.map((chat) => chat.id)).toEqual([rpc.peerTlId('guild-1')])
   })
+
+  it('commits local read sync and returns affected pts even when upstream markRead rejects', async () => {
+    const platform = new DialogTestPlatform()
+    vi.spyOn(platform, 'markRead').mockRejectedValue(new Error('QQNT mark-read timeout'))
+    const localEvents: Array<import('./platform.js').IMEvent> = []
+    const rpc = new DialogRpc(platform, session, undefined, {
+      dcId: 1,
+      onLocalEvent: async (_session, event) => {
+        localEvents.push(event)
+        return {
+          _: 'updates',
+          updates: [{
+            _: 'updateReadHistoryInbox',
+            peer: { _: 'peerUser', userId: peerStableId('alice') },
+            maxId: 2, stillUnreadCount: 0, pts: 9, ptsCount: 1,
+          }],
+          users: [], chats: [], date: 100, seq: 9,
+        }
+      },
+    })
+    const peer = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const history = await rpc.getHistory(getHistoryRequest(peer.userId)) as tl.messages.RawMessages
+    const newest = history.messages[0] as tl.RawMessage
+
+    await expect(rpc.readHistory({ _: 'messages.readHistory', peer, maxId: newest.id }))
+      .resolves.toEqual({ _: 'messages.affectedMessages', pts: 9, ptsCount: 1 })
+    expect(localEvents).toEqual([{ type: 'read', conversationId: 'alice', upToMessageId: '2' }])
+  })
+
+  it('acknowledges account-level messages.readMessageContents and notifies mention publisher', async () => {
+    const platform = new DialogTestPlatform()
+    const directMessage: IMMessage = {
+      id: 'dm-mention-1', conversationId: 'alice', senderId: 'alice', timestamp: 1_700_000_500,
+      content: { parts: [{ type: 'text', text: 'voice or mention content' }] },
+    }
+    platform.addMessage('alice', directMessage)
+    const unreadMentions = new Set<number>([101])
+    const store = {
+      peerRevision: 1,
+      getUser: vi.fn(async (_platformId: string, id: string) => ({
+        id: id === session.userId ? 1 : 2,
+        platformId: session.platformId,
+        platformUserId: id,
+        firstName: id === session.userId ? 'Current' : 'Alice',
+        lastName: null,
+        username: id === session.userId ? null : 'alice',
+        avatar: null,
+        metadata: {},
+      })),
+      listConversations: vi.fn(async () => [{ id: 'alice', kind: 'direct' as const, title: 'Alice' }]),
+      readUsers: vi.fn(async () => []),
+      findProjectedByTlId: vi.fn(async (_sessionId: string, tlMessageId: number, _peerId?: string, kind?: string) => (
+        tlMessageId === 101 && kind === 'direct'
+          ? { source: directMessage, parts: [{ tlMessageId: 101, ordinal: 0 }], media: [] }
+          : undefined
+      )),
+      markMentionIdsRead: vi.fn(async (_sessionId: string, _conversationId: string, ids: readonly number[]) => (
+        ids.filter((id) => unreadMentions.delete(id))
+      )),
+      getUpdateState: vi.fn(async () => ({ pts: 4, qts: 0, seq: 4, date: 1_700_000_500 })),
+    } as unknown as MessageStore
+    const rpc = new DialogRpc(platform, session, store)
+    const published: Array<{ conversationId: string, ids: number[] }> = []
+    await expect(rpc.readMessageContents(
+      { _: 'messages.readMessageContents', id: [101] },
+      undefined,
+      async (_session, conversation, ids) => {
+        published.push({ conversationId: conversation.id, ids: [...ids] })
+        return { pts: 4, ptsCount: ids.length }
+      },
+    )).resolves.toEqual({ _: 'messages.affectedMessages', pts: 4, ptsCount: 1 })
+    expect(published).toEqual([{ conversationId: 'alice', ids: [101] }])
+
+    // Idempotent second call returns current pts with ptsCount=0 and does not republish.
+    await expect(rpc.readMessageContents(
+      { _: 'messages.readMessageContents', id: [101] },
+      undefined,
+      async (_session, conversation, ids) => {
+        published.push({ conversationId: conversation.id, ids: [...ids] })
+        return { pts: 5, ptsCount: ids.length }
+      },
+    )).resolves.toEqual({ _: 'messages.affectedMessages', pts: 4, ptsCount: 0 })
+    expect(published).toHaveLength(1)
+  })
 })
 
 describe('stableId', () => {

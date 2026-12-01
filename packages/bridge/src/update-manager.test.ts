@@ -1589,9 +1589,11 @@ describe('UpdateManager', () => {
     await expect(manager.getDifference(session.platformSessionId, {
       _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
     })).resolves.toMatchObject({
-      // Nothing to announce: a mention read consumes no channel pts, so the
-      // account difference is empty rather than an empty `updates.difference`.
-      _: 'updates.differenceEmpty',
+      // 频道提及已读不推进频道 pts，但仍通过账号级 difference 的 otherUpdates 补发给离线设备。
+      _: 'updates.difference',
+      newMessages: [],
+      otherUpdates: [{ _: 'updateChannelReadMessagesContents', channelId, messages: [44] }],
+      state: { pts: 1 },
     })
 
     const message: IMMessage = {
@@ -2575,6 +2577,106 @@ describe('UpdateManager', () => {
       _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
     })).resolves.toMatchObject({
       _: 'updates.difference', newMessages: [], otherUpdates: [], state: { pts: 2, seq: 1 },
+    })
+  })
+
+  it('recovers channel reads and mention reads in getDifference even after busy traffic in other channels', async () => {
+    const { store, manager } = await createHarness()
+    const quietGroup: IMConversation = { id: 'quiet-group', kind: 'group', title: 'Quiet Group' }
+    const noisyGroup: IMConversation = { id: 'noisy-group', kind: 'group', title: 'Noisy Group' }
+    const quietChannelId = peerTlId(quietGroup.id)
+
+    const m1: IMMessage = {
+      id: 'q1', conversationId: quietGroup.id, senderId: 'alice', timestamp: 100,
+      content: { parts: [{ type: 'text', text: '@全体成员 通知', entities: [{ type: 'mention-all', offset: 0, length: 5 }] }] },
+    }
+    const m2: IMMessage = {
+      id: 'q2', conversationId: quietGroup.id, senderId: 'bob', timestamp: 101,
+      content: { parts: [{ type: 'text', text: '@10000 看看', entities: [{ type: 'mention', offset: 0, length: 6, userId: '10000' }] }] },
+    }
+    const numericSession: PlatformSession = { ...session, metadata: { firstName: 'Self', qq: '10000' } }
+    const r1 = await store.ingest(numericSession, quietGroup, m1, { incrementUnread: true })
+    await manager.publish(numericSession, { event: { type: 'message', conversation: quietGroup, message: m1 }, result: r1 })
+    const r2 = await store.ingest(numericSession, quietGroup, m2, { incrementUnread: true })
+    await manager.publish(numericSession, { event: { type: 'message', conversation: quietGroup, message: m2 }, result: r2 })
+    expect(await store.countUnreadMentions(numericSession.platformSessionId, quietGroup.id)).toBe(2)
+
+    const offlineCursor = await manager.getState(numericSession.platformSessionId)
+
+    // 其它群涌入超过 CHANNEL_MIRROR_PAGE (100) 条消息，验证不会挤掉 quietGroup 的已读与 @ 已读同步。
+    for (let i = 1; i <= 115; i++) {
+      const msg: IMMessage = {
+        id: `n-${i}`, conversationId: noisyGroup.id, senderId: 'carol', timestamp: offlineCursor.date + 1,
+        content: { parts: [{ type: 'text', text: `noise ${i}` }] },
+      }
+      const res = await store.ingest(numericSession, noisyGroup, msg, { incrementUnread: true })
+      await manager.publish(numericSession, { event: { type: 'message', conversation: noisyGroup, message: msg }, result: res })
+    }
+
+    // 上游 QQ 侧把 quietGroup 整会话读完，自动清理已读 + 2 条 @ 提及。
+    const readResult = await store.markRead(numericSession, quietGroup.id, m2.id, { clearMentions: true })
+    if (!readResult) throw new Error('missing read result')
+    expect(readResult.clearedMentionTlIds).toEqual([r1.projection[0].tlMessageId, r2.projection[0].tlMessageId])
+    await manager.publish(numericSession, {
+      event: { type: 'read', conversationId: quietGroup.id, upToMessageId: m2.id, clearMentions: true },
+      result: readResult,
+    })
+
+    const difference = await manager.getDifference(numericSession.platformSessionId, {
+      _: 'updates.getDifference', pts: offlineCursor.pts, date: offlineCursor.date, qts: 0,
+    }) as tl.updates.RawDifference
+    expect(difference._).toBe('updates.difference')
+    expect(difference.otherUpdates).toContainEqual({
+      _: 'updateReadChannelInbox',
+      channelId: quietChannelId,
+      maxId: r2.projection[0].tlMessageId,
+      stillUnreadCount: 0,
+      pts: 3,
+    })
+    expect(difference.otherUpdates).toContainEqual({
+      _: 'updateChannelReadMessagesContents',
+      channelId: quietChannelId,
+      messages: [r1.projection[0].tlMessageId, r2.projection[0].tlMessageId],
+    })
+  })
+
+  it('refreshes stillUnreadCount on replayed updateReadChannelInbox when newer channel messages arrived later', async () => {
+    const { store, manager } = await createHarness()
+    const group: IMConversation = { id: 'read-then-new', kind: 'group', title: 'Read Then New' }
+    const channelId = peerTlId(group.id)
+    const now = Math.floor(Date.now() / 1000)
+
+    const m1: IMMessage = {
+      id: 'm1', conversationId: group.id, senderId: 'alice', timestamp: now - 10,
+      content: { parts: [{ type: 'text', text: 'first' }] },
+    }
+    const r1 = await store.ingest(session, group, m1, { incrementUnread: true })
+    await manager.publish(session, { event: { type: 'message', conversation: group, message: m1 }, result: r1 })
+    const cursor = await manager.getState(session.platformSessionId)
+
+    const readResult = await store.markRead(session, group.id, m1.id)
+    if (!readResult) throw new Error('missing read result')
+    await manager.publish(session, {
+      event: { type: 'read', conversationId: group.id, upToMessageId: m1.id },
+      result: readResult,
+    })
+
+    const m2: IMMessage = {
+      id: 'm2', conversationId: group.id, senderId: 'bob', timestamp: now + 5,
+      content: { parts: [{ type: 'text', text: 'after read' }] },
+    }
+    const r2 = await store.ingest(session, group, m2, { incrementUnread: true })
+    await manager.publish(session, { event: { type: 'message', conversation: group, message: m2 }, result: r2 })
+
+    const difference = await manager.getDifference(session.platformSessionId, {
+      _: 'updates.getDifference', pts: cursor.pts, date: cursor.date, qts: 0,
+    }) as tl.updates.RawDifference
+    expect(difference.otherUpdates).toContainEqual({
+      _: 'updateReadChannelInbox',
+      channelId,
+      maxId: r1.projection[0].tlMessageId,
+      stillUnreadCount: 1,
+      pts: 3,
     })
   })
 })

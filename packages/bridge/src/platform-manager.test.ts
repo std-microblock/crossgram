@@ -778,6 +778,7 @@ describe('PlatformDataService', () => {
     const data = new PlatformDataService(
       platform, session, store, undefined, undefined,
       async (event) => {
+        if (event.type !== 'message') return
         recovered.push(event.message.id)
         await store.ingest(session, event.conversation, event.message)
       },
@@ -1125,6 +1126,7 @@ describe('PlatformDataService', () => {
     const data = new PlatformDataService(
       platform, session, store, undefined, undefined,
       async (event) => {
+        if (event.type !== 'message') return
         recovered.push(event.message.id)
         await store.ingest(session, event.conversation, event.message)
       },
@@ -1249,6 +1251,7 @@ describe('PlatformDataService', () => {
     const data = new PlatformDataService(
       platform, session, store, undefined, undefined,
       async (event) => {
+        if (event.type !== 'message') return
         recovered.push(event.message.id)
         await store.ingest(session, event.conversation, event.message)
       },
@@ -1716,5 +1719,50 @@ describe('PlatformRegistry', () => {
       .toMatchObject([{ platformId: 'static' }])
     expect(await database.get('mtproto_auth_binding', { authKeyId: '0011223344556677' }))
       .toMatchObject([{ platformId: 'static' }])
+  })
+
+  it('increments unreadCount for live incoming messages without double-counting recovery deliveries', async () => {
+    const database = await createDatabase()
+    const platform = new PushPlatform()
+    const store = new MessageStore(database)
+    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([[session.platformId, platform]]), store)
+    const conversation: IMConversation = { id: 'dm-unread', kind: 'direct', title: 'DM Unread' }
+    await manager.ensure(session)
+
+    await platform.emit({ type: 'message', conversation, message: incoming('m1', conversation.id) })
+    await platform.emit({ type: 'message', conversation, message: incoming('m2', conversation.id) })
+    await platform.emit({
+      type: 'message', delivery: 'recovery', conversation, message: incoming('m3', conversation.id),
+    })
+
+    expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]?.unreadCount).toBe(2)
+    await manager.stop()
+  })
+
+  it('publishes an upstream read recovery event when dialog refresh sees unreadCount drop to zero', async () => {
+    const database = await createDatabase()
+    const platform = new PushPlatform()
+    platform.capabilities.history = true
+    const store = new MessageStore(database)
+    const conversation: IMConversation = { id: 'qq-read-sync', kind: 'group', title: 'QQ Read Sync' }
+    const latest = incoming('m1', conversation.id)
+    await store.ingestDialogs(session, [{ conversation, unreadCount: 1, lastMessage: latest }])
+
+    platform.getDialogs = vi.fn(async () => ({
+      dialogs: [{ conversation, unreadCount: 0, lastMessage: latest }],
+    }))
+    const recovered: IMEvent[] = []
+    const data = new PlatformDataService(
+      platform, session, store, undefined, undefined,
+      async (event) => { recovered.push(event) },
+    )
+
+    await data.getDialogsPage({ limit: 100 })
+    await vi.waitFor(() => expect(recovered).toEqual([{
+      type: 'read',
+      conversationId: conversation.id,
+      upToMessageId: latest.id,
+      clearMentions: true,
+    }]))
   })
 })

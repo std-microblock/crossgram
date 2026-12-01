@@ -316,6 +316,11 @@ export interface WireTextPart {
         numericId?: string
       }
     | {
+        type: 'mention-all'
+        offset: number
+        length: number
+      }
+    | {
         type: 'qq-face'
         offset: number
         length: number
@@ -432,6 +437,14 @@ export interface WireRequestPage {
   nextCursor?: string
 }
 
+export interface WireReadEvent {
+  type: 'read'
+  conversation: WireConversation
+  upToMessageId: string
+  unreadCount: number
+  timestamp: number
+}
+
 export type WireEvent =
   | { type: 'message', conversation: WireConversation, message: WireMessage }
   | { type: 'message-edit', eventId: string, conversation: WireConversation, message: WireMessage }
@@ -445,6 +458,7 @@ export type WireEvent =
       transcript: string
       timestamp: number
     }
+  | WireReadEvent
   | WireNativeAvsdkEvent
   | {
       type: 'message-delete'

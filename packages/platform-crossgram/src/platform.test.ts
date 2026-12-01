@@ -4947,4 +4947,107 @@ describe('QQNTPlatform dialogs polling', () => {
     await platform.setConversationNotificationMask!(session, 'bare-group', 4)
     expect(platform.client.setNotificationMask).not.toHaveBeenCalled()
   })
+
+  it('maps upstream QQ read events and mention-all entities with QQ face offset preservation', async () => {
+    const platform = new QQNTPlatform()
+    let emitWire!: (event: import('./protocol.js').WireEvent) => Promise<void>
+    platform.client.subscribe = vi.fn(async (onEvent, signal) => {
+      emitWire = async (event) => { await onEvent(event, 'evt-1') }
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve()
+        else signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    })
+    platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
+    platform.client.getReactionCatalog = vi.fn(async () => ({
+      available: [{
+        key: '1:14',
+        presentation: { type: 'emoji' as const, emoticon: '🙂' },
+      }],
+      reactions: [],
+      maxSelected: 20,
+    }))
+    const events: import('@mtproto-relay/bridge').IMEvent[] = []
+    const unsubscribe = await platform.subscribe(session, (event) => { events.push(event) })
+
+    await emitWire({
+      type: 'message',
+      conversation: conversation('group-1'),
+      message: {
+        id: 'm-all',
+        conversationId: 'group-1',
+        senderId: 'alice',
+        timestamp: 100,
+        outgoing: false,
+        parts: [{
+          type: 'text',
+          text: '[微笑] @全体成员',
+          entities: [
+            { type: 'qq-face', offset: 0, length: 4, faceId: '14', faceType: 1 },
+            { type: 'mention-all', offset: 5, length: 5 },
+          ],
+        }],
+      },
+    })
+    await emitWire({
+      type: 'read',
+      conversation: { ...conversation('group-1'), unreadCount: 0 },
+      upToMessageId: 'm-all',
+      unreadCount: 0,
+      timestamp: 101,
+    })
+
+    expect(events[0]).toMatchObject({
+      type: 'message',
+      message: {
+        id: 'm-all',
+        content: {
+          parts: [{
+            type: 'text',
+            text: '🙂 @全体成员',
+            entities: [{ type: 'mention-all', offset: 3, length: 5 }],
+          }],
+        },
+      },
+    })
+    expect(events[1]).toEqual({
+      type: 'read',
+      conversationId: 'group-1',
+      upToMessageId: 'm-all',
+      clearMentions: true,
+    })
+    await unsubscribe()
+  })
+
+  it('emits an upstream read event when dialog polling observes unreadCount dropping to zero unless suppressed by local markRead', async () => {
+    vi.useFakeTimers()
+    const platform = new QQNTPlatform()
+    mockSubscribe(platform)
+    platform.client.markRead = vi.fn(async () => {})
+    let externalUnread = 2
+    let localUnread = 1
+    platform.client.getDialogs = vi.fn(async () => ({
+      conversations: [
+        { ...conversation('dm-external'), unreadCount: externalUnread },
+        { ...conversation('dm-local'), unreadCount: localUnread },
+      ],
+    }))
+    const events: import('@mtproto-relay/bridge').IMEvent[] = []
+    const unsubscribe = await platform.subscribe(session, (event) => { events.push(event) })
+    await vi.advanceTimersByTimeAsync(0)
+
+    // dm-local 由 Crossgram 自身调 markRead，轮询看到归零时不应冒充外部 QQ 已读；dm-external 应推送 read。
+    await platform.markRead(session, { conversationId: 'dm-local', messageId: 'm-dm-local' })
+    externalUnread = 0
+    localUnread = 0
+    await vi.advanceTimersByTimeAsync(15_000)
+
+    expect(events).toEqual([{
+      type: 'read',
+      conversationId: 'dm-external',
+      upToMessageId: 'dm-external-message',
+      clearMentions: true,
+    }])
+    await unsubscribe()
+  })
 })

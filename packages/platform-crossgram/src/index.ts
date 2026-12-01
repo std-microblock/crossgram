@@ -189,7 +189,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   readonly platformKind = 'qq'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    readState: { markRead: true, events: false },
+    readState: { markRead: true, events: true },
     // 群聊 msgSeq 连续；协议 36 起 /history 支持 beforeSeq 并返回原始 sequenceRange。
     sequenceHistory: 'group',
     send: {
@@ -252,6 +252,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   private readonly conversations = new Map<string, IMConversation<QQMediaLocator>>()
   private readonly savedMessagesConversationIds = new Map<string, string>()
   private readonly firstUnreadSeq = new Map<string, string>()
+  private readonly localMarkReadTimestamps = new Map<string, number>()
   /** 已读边界（首条未读之前的一条消息），按「会话 + 首条未读游标」缓存：QQ 只在按需拉取未读窗口时才给出它。 */
   private readonly readMarkers = new Map<string, { seq: string, message?: IMMessage<QQMediaLocator> }>()
   private readonly readMarkerLoads = new Map<string, Promise<void>>()
@@ -370,6 +371,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     })
     const controller = new AbortController()
     const knownLastMessageIds = new Map<string, string | undefined>()
+    const knownUnreadCounts = new Map<string, number>()
     const inFlightMessageKeys = new Set<string>()
     const leases = globalSubscriptionLeases()
     const leaseKey = session.platformSessionId
@@ -399,8 +401,8 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
 
     this.eventHandlers.set(session.platformSessionId, handler)
     running = Promise.all([
-      this.subscribeLoop(session, handler, knownLastMessageIds, inFlightMessageKeys, controller.signal),
-      this.subscribeDialogsLoop(session, handler, knownLastMessageIds, inFlightMessageKeys, controller.signal),
+      this.subscribeLoop(session, handler, knownLastMessageIds, knownUnreadCounts, inFlightMessageKeys, controller.signal),
+      this.subscribeDialogsLoop(session, handler, knownLastMessageIds, knownUnreadCounts, inFlightMessageKeys, controller.signal),
     ])
     started.resolve()
     return async () => {
@@ -416,6 +418,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     session: PlatformSession,
     handler: (event: IMEvent<QQMediaLocator>) => void | Promise<void>,
     knownLastMessageIds: Map<string, string | undefined>,
+    knownUnreadCounts: Map<string, number>,
     inFlightMessageKeys: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
@@ -504,8 +507,20 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
             )
             if (mapped.type === 'message') {
               const delivered = await this.dispatchMessage(session, handler, mapped, inFlightMessageKeys)
-              if (delivered) knownLastMessageIds.set(mapped.conversation.id, mapped.message.id)
+              if (delivered) {
+                knownLastMessageIds.set(mapped.conversation.id, mapped.message.id)
+                if (!mapped.message.outgoing) {
+                  knownUnreadCounts.set(
+                    mapped.conversation.id,
+                    (knownUnreadCounts.get(mapped.conversation.id) ?? 0) + 1,
+                  )
+                }
+                this.localMarkReadTimestamps.delete(`${platformSessionId}\0${mapped.conversation.id}`)
+              }
             } else {
+              if (mapped.type === 'read') {
+                knownUnreadCounts.set(mapped.conversationId, 0)
+              }
               await handler(mapped)
             }
             this.logger?.debug(
@@ -604,6 +619,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     session: PlatformSession,
     handler: (event: IMEvent<QQMediaLocator>) => void | Promise<void>,
     knownLastMessageIds: Map<string, string | undefined>,
+    knownUnreadCounts: Map<string, number>,
     inFlightMessageKeys: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
@@ -622,6 +638,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
             )
             for (const dialog of page.dialogs) {
               knownLastMessageIds.set(dialog.conversation.id, dialog.lastMessage?.id)
+              knownUnreadCounts.set(dialog.conversation.id, dialog.unreadCount)
             }
             cursor = page.nextCursor
             if (cursor && seenCursors.has(cursor)) break
@@ -638,26 +655,44 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
             const conversationId = dialog.conversation.id
             const previousId = knownLastMessageIds.get(conversationId)
             const known = knownLastMessageIds.has(conversationId)
+            const previousUnread = knownUnreadCounts.get(conversationId) ?? 0
             if (!dialog.lastMessage) {
               if (!known) knownLastMessageIds.set(conversationId, undefined)
+              knownUnreadCounts.set(conversationId, dialog.unreadCount)
               continue
             }
-            if (known && previousId === dialog.lastMessage.id) continue
-            const recovered = await this.recoverDialogMessages(
-              session, dialog.conversation, previousId, dialog.lastMessage,
-            )
-            for (const message of recovered) {
-              const originRequestId = message.metadata?.qqOriginRequestId
-              if (typeof originRequestId === 'string'
-                && this.originSessions.get(originRequestId) === platformSessionId) {
-                knownLastMessageIds.set(conversationId, message.id)
-                continue
+            if (!known || previousId !== dialog.lastMessage.id) {
+              const recovered = await this.recoverDialogMessages(
+                session, dialog.conversation, previousId, dialog.lastMessage,
+              )
+              for (const message of recovered) {
+                const originRequestId = message.metadata?.qqOriginRequestId
+                if (typeof originRequestId === 'string'
+                  && this.originSessions.get(originRequestId) === platformSessionId) {
+                  knownLastMessageIds.set(conversationId, message.id)
+                  continue
+                }
+                const delivered = await this.dispatchMessage(session, handler, {
+                  type: 'message', conversation: dialog.conversation, message,
+                }, inFlightMessageKeys)
+                if (delivered) {
+                  knownLastMessageIds.set(conversationId, message.id)
+                  this.localMarkReadTimestamps.delete(`${platformSessionId}\0${conversationId}`)
+                }
               }
-              const delivered = await this.dispatchMessage(session, handler, {
-                type: 'message', conversation: dialog.conversation, message,
-              }, inFlightMessageKeys)
-              if (delivered) knownLastMessageIds.set(conversationId, message.id)
             }
+            // 兜底捕获上游已读（兼容旧版 qqnt-bridge 或 WS 重连间隙错过的 read 事件）。
+            const localReadAt = this.localMarkReadTimestamps.get(`${platformSessionId}\0${conversationId}`)
+            const suppressedLocalRead = localReadAt !== undefined && Date.now() - localReadAt < 30_000
+            if (previousUnread > 0 && dialog.unreadCount === 0 && !suppressedLocalRead) {
+              await handler({
+                type: 'read',
+                conversationId,
+                upToMessageId: dialog.lastMessage.id,
+                clearMentions: true,
+              })
+            }
+            knownUnreadCounts.set(conversationId, dialog.unreadCount)
           }
         }
       } catch {
@@ -1079,6 +1114,10 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
 
   async markRead(session: PlatformSession, target: IMReadTarget): Promise<void> {
     if (isFilteredConversationId(target.conversationId)) return
+    this.localMarkReadTimestamps.set(
+      `${session.platformSessionId}\0${target.conversationId}`,
+      Date.now(),
+    )
     await this.client.markRead(
       await this.wireConversationId(session, target.conversationId), target.messageId,
     )
@@ -2368,6 +2407,14 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
         timestamp: input.timestamp,
       }
     }
+    if (input.type === 'read') {
+      return {
+        type: 'read',
+        conversationId: conversation.id,
+        upToMessageId: input.upToMessageId,
+        clearMentions: true,
+      }
+    }
     if (input.type === 'message-delete') return {
       type: 'message-delete',
       eventId: input.eventId,
@@ -2575,6 +2622,9 @@ function wireEventSummary(event: WireEvent): string {
   }
   if (event.type === 'voice-transcript') {
     return `type=voice-transcript conversation=${event.conversation.id} message=${event.messageId}`
+  }
+  if (event.type === 'read') {
+    return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId} unread=${event.unreadCount}`
   }
   if (event.type === 'message' || event.type === 'message-edit') {
     return `type=${event.type} conversation=${event.conversation.id} message=${event.message.id} sender=${event.message.senderId} outgoing=${Boolean(event.message.outgoing)} parts=${event.message.parts.length}`
@@ -3409,7 +3459,8 @@ function normalizeTextPart(
   reactionCatalog?: IMReactionContext,
 ): Extract<IMMessage<QQMediaLocator>['content']['parts'][number], { type: 'text' }> {
   const sourceFaces = part.entities?.filter((entity) => entity.type === 'qq-face') ?? []
-  const mentions = part.entities?.filter((entity) => entity.type === 'mention') ?? []
+  const mentions = part.entities?.filter((entity) =>
+    entity.type === 'mention' || entity.type === 'mention-all') ?? []
   if (!sourceFaces.length) {
     return {
       type: 'text', text: part.text,

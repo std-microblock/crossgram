@@ -4,7 +4,7 @@ import { RpcError, type ServerConnection } from '@mtproto-relay/mtproto'
 import {
   cardUrl, IMMediaUnavailableError, IMMessageSendRejectedError, IMMessageTargetUnavailableError,
   isArticleMessage, isServiceMessage, messageMentionsUser, messagePartText, messageText, serviceActionMembers,
-  serviceActionText, telegramMessageId, telegramReplyToMessageId,
+  serviceActionText, sessionNumericUserId, telegramMessageId, telegramReplyToMessageId,
   type IMConversation, type IMConversationMember, type IMConversationPermissions, type IMDialog, type IMDialogPage,
   type IMMedia, type IMMediaInput, type IMMediaUploadProbe,
   type IMEvent, type IMMessage, type IMMessageInput, type IMMessageServiceAction, type IMPlatform, type IMReactionActor, type IMReactionContext,
@@ -299,7 +299,6 @@ export class DialogRpc {
   private readonly _tlToMessage: BoundedMap<number, MessageRef>
   private readonly _messageOutgoingByTl: BoundedMap<number, boolean>
   private readonly _memoryMentionStates = new Map<string, Map<number, boolean>>()
-  private readonly _unreadMentionCounts = new Map<string, number>()
   private _nextMessageId = 1
   private _pts = 1
   private readonly _sentByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
@@ -513,12 +512,13 @@ export class DialogRpc {
     const projectionsMs = performance.now() - projectionsAt
     const materializeAt = performance.now()
     const drafts = await this._mainDrafts()
-    await this._preloadUnreadMentionCounts(all.map((dialog) => dialog.conversation.id))
+    const unreadMentionCounts = await this._preloadUnreadMentionCounts(all.map((dialog) => dialog.conversation.id))
     const materialized = await Promise.all(all.map((dialog) =>
       this._materializeDialog(
         dialog, drafts.get(dialog.conversation.id),
         this._effectiveFolderId(dialog.conversation, archivedPeerIds) || undefined,
         dialogProjections.get(dialog.conversation.id),
+        unreadMentionCounts,
       )))
     for (const item of materialized) {
       if (pinnedPeerIds.has(item.source.conversation.id)) item.dialog.pinned = true
@@ -668,11 +668,13 @@ export class DialogRpc {
         .flatMap((message) => message ? messageReferencedUserIds(message) : []),
     ]))
     const drafts = await this._mainDrafts()
-    await this._preloadUnreadMentionCounts(selected.map((dialog) => dialog.conversation.id))
+    const unreadMentionCounts = await this._preloadUnreadMentionCounts(selected.map((dialog) => dialog.conversation.id))
     const materialized = await Promise.all(selected.map((dialog) =>
       this._materializeDialog(
         dialog, drafts.get(dialog.conversation.id),
         this._effectiveFolderId(dialog.conversation, archivedPeerIds) || undefined,
+        undefined,
+        unreadMentionCounts,
       )))
     for (const item of materialized) {
       if (pinnedPeerIds.has(item.source.conversation.id)) item.dialog.pinned = true
@@ -1464,7 +1466,6 @@ export class DialogRpc {
     let changedIds: number[]
     if (this._store) {
       changedIds = await this._store.markMentionsRead(this._session.platformSessionId, conversationId)
-      this._unreadMentionCounts.set(conversationId, 0)
     } else {
       changedIds = []
       const states = this._memoryMentionStates.get(conversationId)
@@ -1495,9 +1496,58 @@ export class DialogRpc {
   ): Promise<tl.messages.RawAffectedMessages> {
     await this._hydratePeers()
     const conversationId = this._resolvePeer(req.peer)
-    this._markReadInBackground(conversationId, req.maxId, excludeConnection)
-    const state = await this._store?.getUpdateState(this._session.platformSessionId)
+    const published = await this._markRead(conversationId, req.maxId, excludeConnection)
+    const readUpdate = published && typeof published === 'object'
+      ? published.updates.find(
+          (update): update is tl.RawUpdateReadHistoryInbox => update._ === 'updateReadHistoryInbox',
+        )
+      : undefined
+    if (readUpdate) {
+      return { _: 'messages.affectedMessages', pts: readUpdate.pts, ptsCount: readUpdate.ptsCount }
+    }
+    const state = this._store ? await this._store.getUpdateState(this._session.platformSessionId) : undefined
     return { _: 'messages.affectedMessages', pts: state?.pts ?? this._pts, ptsCount: 0 }
+  }
+
+  async readMessageContents(
+    req: tl.messages.RawReadMessageContentsRequest,
+    excludeConnection?: ServerConnection,
+    publishMentionRead?: MentionReadPublisher,
+  ): Promise<tl.messages.RawAffectedMessages> {
+    await this._hydratePeers()
+    const idsByConversation = new Map<string, number[]>()
+    for (const tlMessageId of new Set(req.id)) {
+      if (!Number.isSafeInteger(tlMessageId) || tlMessageId <= 0) continue
+      const projected = this._store
+        ? await this._store.findProjectedByTlId(this._session.platformSessionId, tlMessageId, undefined, 'direct')
+        : undefined
+      const fallbackPeerId = this._tlToMessage.get(tlMessageId)?.peerId
+      const conversationId = projected?.source.conversationId
+        ?? (fallbackPeerId && this._conversations.get(fallbackPeerId)?.kind === 'direct'
+          ? fallbackPeerId
+          : undefined)
+      if (!conversationId) continue
+      const ids = idsByConversation.get(conversationId) ?? []
+      ids.push(tlMessageId)
+      idsByConversation.set(conversationId, ids)
+    }
+    let lastPublished: { pts: number, ptsCount: number } | undefined
+    let totalPtsCount = 0
+    for (const [conversationId, ids] of idsByConversation) {
+      const published = await this._markConversationMentionIdsRead(
+        conversationId, ids, excludeConnection, publishMentionRead,
+      )
+      if (published && published.ptsCount > 0) {
+        lastPublished = published
+        totalPtsCount += published.ptsCount
+      }
+    }
+    const state = await this._store?.getUpdateState(this._session.platformSessionId)
+    return {
+      _: 'messages.affectedMessages',
+      pts: lastPublished?.pts ?? state?.pts ?? this._pts,
+      ptsCount: totalPtsCount,
+    }
   }
 
   async getScheduledHistory(
@@ -2308,7 +2358,7 @@ export class DialogRpc {
   ): Promise<tl.TlObject> {
     await this._hydratePeers()
     const conversation = this._resolveChannel(req.channel)
-    this._markReadInBackground(conversation.id, req.maxId, excludeConnection)
+    await this._markRead(conversation.id, req.maxId, excludeConnection)
     return { _: 'boolTrue' } as unknown as tl.TlObject
   }
 
@@ -4655,6 +4705,7 @@ export class DialogRpc {
     storedDraft?: StoredDraft,
     folderId?: number,
     requestProjections: readonly MaterializedMessage[] = [],
+    preloadedUnreadMentions?: ReadonlyMap<string, number>,
   ) {
     source = await this._visibleDialog(source)
     const platformPeerId = source.conversation.id
@@ -4710,16 +4761,17 @@ export class DialogRpc {
     const topItem = top ?? (source.lastMessage && topMessage > 0
       ? { source: source.lastMessage, tlId: topMessage, ordinal: 0 }
       : undefined)
+    const preloadedCount = preloadedUnreadMentions?.get(platformPeerId)
     const createdUnreadMentions = topItem
-      ? await this._syncMentionStates(platformPeerId, [topItem], source.unreadCount > 0 ? 1 : 0)
+      ? await this._syncMentionStates(
+          platformPeerId, [topItem], source.unreadCount > 0 ? 1 : 0, preloadedCount,
+        )
       : 0
     let unreadMentionsCount: number
     if (this._store) {
-      const preloaded = this._unreadMentionCounts.get(platformPeerId)
-      unreadMentionsCount = preloaded === undefined
+      unreadMentionsCount = preloadedCount === undefined
         ? await this._store.countUnreadMentions(this._session.platformSessionId, platformPeerId)
-        : preloaded + createdUnreadMentions
-      this._unreadMentionCounts.set(platformPeerId, unreadMentionsCount)
+        : Math.max(0, preloadedCount + createdUnreadMentions)
     } else {
       unreadMentionsCount = [...(this._memoryMentionStates.get(platformPeerId)?.values() ?? [])]
         .filter((unread) => unread).length
@@ -5529,7 +5581,7 @@ export class DialogRpc {
   private _messageMentioned(source: IMMessage, replyToTlId?: number): boolean {
     return this._conversation(source.conversationId).kind !== 'direct'
       && source.outgoing !== true && (
-      messageMentionsUser(source, this._session.userId)
+      messageMentionsUser(source, this._session.userId, sessionNumericUserId(this._session))
       || (replyToTlId !== undefined && this._messageOutgoingByTl.get(replyToTlId) === true)
     )
   }
@@ -5554,23 +5606,24 @@ export class DialogRpc {
     ))?.[0]
   }
 
-  private async _preloadUnreadMentionCounts(conversationIds: readonly string[]): Promise<void> {
-    if (!this._store || !conversationIds.length) return
-    const counts = await this._store.countUnreadMentionsMany(
+  private async _preloadUnreadMentionCounts(
+    conversationIds: readonly string[],
+  ): Promise<ReadonlyMap<string, number>> {
+    if (!this._store || !conversationIds.length) return new Map()
+    return this._store.countUnreadMentionsMany(
       this._session.platformSessionId, conversationIds,
     )
-    for (const [conversationId, count] of counts) this._unreadMentionCounts.set(conversationId, count)
   }
 
   private async _syncMentionStates(
     conversationId: string,
     history: readonly MaterializedMessage[],
     unreadCount: number,
+    preloadedUnreadCount?: number,
   ): Promise<number> {
     if (this._conversation(conversationId).kind === 'direct') {
       if (this._store) {
-        const cachedCount = this._unreadMentionCounts.get(conversationId)
-        const unreadMentions = cachedCount ?? await this._store.countUnreadMentions(
+        const unreadMentions = preloadedUnreadCount ?? await this._store.countUnreadMentions(
           this._session.platformSessionId, conversationId,
         )
         for (const item of history) item.unreadMention = false
@@ -6754,7 +6807,7 @@ export class DialogRpc {
     displayConversationId: string,
     tlMessageId: number,
     excludeConnection?: ServerConnection,
-  ): Promise<void> {
+  ): Promise<PlatformEventPublishResult> {
     if (tlMessageId <= 0) return
     const projected = await this._findReadProjection(displayConversationId, tlMessageId)
     const ref = projected?.source ?? (() => {
@@ -6765,37 +6818,37 @@ export class DialogRpc {
     if (!ref) return
     const target = this._conversation(ref.conversationId)
     if (target.id !== displayConversationId && target.parentId !== displayConversationId) return
-    if (isLocalOnlyConversation(target)) {
-      await this._onLocalEvent?.(this._session, {
-        type: 'read', conversationId: target.id, upToMessageId: ref.id,
-      }, this._localDelivery(excludeConnection))
-      return
+    const localOnly = isLocalOnlyConversation(target)
+    if (!localOnly && (!this._platform.capabilities.readState?.markRead || !this._platform.markRead)) return
+    // 先发起上游已读上报但不阻塞其完成：本地 DB 与其它 Telegram 设备的已读同步必须立刻提交，
+    // 防止上游超时或抖动导致发起端已消红点而服务端/其它客户端永远停留在未读。
+    if (!localOnly) {
+      try {
+        void Promise.resolve(this._platform.markRead!(this._session, {
+          conversationId: target.id,
+          messageId: ref.id,
+        })).catch((error) => {
+          this._onTrace?.(
+            'upstream mark-read failed conversation=%s message=%s error=%s',
+            target.id,
+            ref.id,
+            error instanceof Error ? error.message : String(error),
+          )
+        })
+      } catch (error) {
+        this._onTrace?.(
+          'upstream mark-read failed conversation=%s message=%s error=%s',
+          target.id,
+          ref.id,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
     }
-    if (!this._platform.capabilities.readState?.markRead || !this._platform.markRead) return
-    await this._platform.markRead(this._session, {
-      conversationId: target.id,
-      messageId: ref.id,
-    })
-    await this._onLocalEvent?.(this._session, {
+    return this._onLocalEvent?.(this._session, {
       type: 'read',
       conversationId: target.id,
       upToMessageId: ref.id,
     }, this._localDelivery(excludeConnection))
-  }
-
-  private _markReadInBackground(
-    conversationId: string,
-    tlMessageId: number,
-    excludeConnection?: ServerConnection,
-  ): void {
-    void this._markRead(conversationId, tlMessageId, excludeConnection).catch((error) => {
-      this._onTrace?.(
-        'background mark-read failed conversation=%s message=%d error=%s',
-        conversationId,
-        tlMessageId,
-        error instanceof Error ? error.message : String(error),
-      )
-    })
   }
 
   private async _markMentionContentsRead(
@@ -6817,29 +6870,35 @@ export class DialogRpc {
       idsByConversation.set(target.id, ids)
     }
     for (const [conversationId, ids] of idsByConversation) {
-      let changedIds: number[]
-      if (this._store) {
-        changedIds = await this._store.markMentionIdsRead(
-          this._session.platformSessionId, conversationId, ids,
-        )
-        const count = this._unreadMentionCounts.get(conversationId)
-        if (changedIds.length && count !== undefined) {
-          this._unreadMentionCounts.set(conversationId, Math.max(0, count - changedIds.length))
-        }
-      } else {
-        changedIds = []
-        const states = this._memoryMentionStates.get(conversationId)
-        for (const id of ids) {
-          if (states?.get(id) === true) changedIds.push(id)
-          if (states?.has(id)) states.set(id, false)
-        }
-      }
-      if (changedIds.length) {
-        await this._publishMentionRead(
-          conversationId, changedIds, undefined, excludeConnection, publishMentionRead,
-        )
+      await this._markConversationMentionIdsRead(
+        conversationId, ids, excludeConnection, publishMentionRead,
+      )
+    }
+  }
+
+  private async _markConversationMentionIdsRead(
+    conversationId: string,
+    ids: readonly number[],
+    excludeConnection?: ServerConnection,
+    publishMentionRead?: MentionReadPublisher,
+  ): Promise<{ pts: number, ptsCount: number } | undefined> {
+    let changedIds: number[]
+    if (this._store) {
+      changedIds = await this._store.markMentionIdsRead(
+        this._session.platformSessionId, conversationId, ids,
+      )
+    } else {
+      changedIds = []
+      const states = this._memoryMentionStates.get(conversationId)
+      for (const id of ids) {
+        if (states?.get(id) === true) changedIds.push(id)
+        if (states?.has(id)) states.set(id, false)
       }
     }
+    if (!changedIds.length) return undefined
+    return this._publishMentionRead(
+      conversationId, changedIds, undefined, excludeConnection, publishMentionRead,
+    )
   }
 
   private async _publishMentionRead(

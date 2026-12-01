@@ -1157,6 +1157,16 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     (await requireBridgeSession(rpc)).dialogs.readHistory(
       req as tl.messages.RawReadHistoryRequest, rpc.connection,
     ))
+  rpc.register('messages.readMessageContents', async (rpc, req) => {
+    const state = await requireBridgeSession(rpc)
+    return state.dialogs.readMessageContents(
+      req as tl.messages.RawReadMessageContentsRequest,
+      rpc.connection,
+      (session, conversation, tlMessageIds, topMsgId, excludeConnection) => updates.publishMentionRead(
+        session, conversation, tlMessageIds, topMsgId, excludeConnection,
+      ),
+    )
+  })
   rpc.register('messages.getScheduledHistory', async (rpc, req) =>
     (await requireBridgeSession(rpc)).dialogs.getScheduledHistory(req as tl.messages.RawGetScheduledHistoryRequest))
   rpc.register('messages.getScheduledMessages', async (rpc, req) =>

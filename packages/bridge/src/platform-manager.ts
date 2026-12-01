@@ -428,7 +428,9 @@ export class PlatformSubscriptionManager {
     if (event.type === 'conversation') {
       await this._store.upsertConversation(session, event.conversation)
     } else if (event.type === 'message') {
-      const result = await this._store.ingest(session, event.conversation, event.message)
+      const result = await this._store.ingest(session, event.conversation, event.message, {
+        incrementUnread: event.delivery !== 'recovery',
+      })
       if (this._conversationMembers) {
         try {
           await this._conversationMembers.recordMessageMembers(
@@ -525,7 +527,12 @@ export class PlatformSubscriptionManager {
         result: stored.message,
       }, event.delivery === 'recovery' ? { ...options, forceDelivery: true } : options)
     } else if (event.type === 'read') {
-      const result = await this._store.markRead(session, event.conversationId, event.upToMessageId)
+      const result = await this._store.markRead(
+        session,
+        event.conversationId,
+        event.upToMessageId,
+        { clearMentions: event.clearMentions },
+      )
       if (result) return this._publishCommitted(eventCtx, session, { event, result }, options)
     } else if (event.type === 'voice-call') {
       return this._publishCommitted(eventCtx, session, { event }, options)
@@ -639,7 +646,7 @@ export class PlatformDataService {
     private readonly _onTrace?: (format: string, ...args: unknown[]) => void,
     now: () => number = () => performance.now(),
     private readonly _publishRecovered?: (
-      event: Extract<IMEvent, { type: 'message' }>,
+      event: Extract<IMEvent, { type: 'message' | 'read' }>,
       options?: PlatformEventDeliveryOptions,
     ) => Promise<unknown>,
   ) {
@@ -772,7 +779,14 @@ export class PlatformDataService {
     const persisted = new Map(stored.map((dialog) => [dialog.conversation.id, dialog]))
     for (const dialog of upstream) {
       const previous = persisted.get(dialog.conversation.id)
-      if (!previous || !dialog.lastMessage || dialog.lastMessage.id === previous.lastMessage?.id) continue
+      const hasNewerMessage = Boolean(
+        previous && dialog.lastMessage && dialog.lastMessage.id !== previous.lastMessage?.id,
+      )
+      const becameRead = Boolean(
+        previous && previous.unreadCount > 0 && dialog.unreadCount === 0
+        && (dialog.lastMessage ?? previous.lastMessage),
+      )
+      if (!hasNewerMessage && !becameRead) continue
       const revision = dialogRevision(dialog)
       if (this._dialogReconciliationRevisions.get(dialog.conversation.id) === revision) continue
       this._dialogReconciliationRevisions.set(dialog.conversation.id, revision)
@@ -805,29 +819,43 @@ export class PlatformDataService {
   }
 
   private async _recoverDialogMessages(dialog: IMDialog, stored: IMDialog | undefined): Promise<void> {
+    if (!stored || !this._publishRecovered) return
     const latest = dialog.lastMessage
-    if (!stored || !this._publishRecovered || !latest || latest.id === stored.lastMessage?.id) return
-    let recovered = [latest]
-    if (stored.lastMessage && this._platform.getHistory) {
-      try {
-        const page = await this._platform.getHistory(this._session, dialog.conversation, {
-          after: { id: stored.lastMessage.id, timestamp: stored.lastMessage.timestamp },
-          limit: 100,
-        })
-        recovered = [...page.messages, latest]
-      } catch (error) {
-        this._onTrace?.(
-          'dialog recovery history failed conversation=%s previous=%s latest=%s error=%s',
-          dialog.conversation.id, stored.lastMessage.id, latest.id, String(error),
-        )
+    if (latest && latest.id !== stored.lastMessage?.id) {
+      let recovered = [latest]
+      if (stored.lastMessage && this._platform.getHistory) {
+        try {
+          const page = await this._platform.getHistory(this._session, dialog.conversation, {
+            after: { id: stored.lastMessage.id, timestamp: stored.lastMessage.timestamp },
+            limit: 100,
+          })
+          recovered = [...page.messages, latest]
+        } catch (error) {
+          this._onTrace?.(
+            'dialog recovery history failed conversation=%s previous=%s latest=%s error=%s',
+            dialog.conversation.id, stored.lastMessage.id, latest.id, String(error),
+          )
+        }
+      }
+      const unique = [...new Map(recovered.map((message) => [message.id, message])).values()]
+        .sort((left, right) => left.timestamp - right.timestamp || left.id.localeCompare(right.id))
+      for (const message of unique) {
+        await this._publishRecovered({
+          type: 'message', delivery: 'recovery', conversation: dialog.conversation, message,
+        }, { forceDelivery: true })
       }
     }
-    const unique = [...new Map(recovered.map((message) => [message.id, message])).values()]
-      .sort((left, right) => left.timestamp - right.timestamp || left.id.localeCompare(right.id))
-    for (const message of unique) {
-      await this._publishRecovered({
-        type: 'message', delivery: 'recovery', conversation: dialog.conversation, message,
-      }, { forceDelivery: true })
+    // 上游列表检测到未读归零（如在手机 QQ 上读了消息）时，补发已读事件同步到其它在线/离线 Telegram 客户端。
+    if (stored.unreadCount > 0 && dialog.unreadCount === 0) {
+      const boundary = latest ?? stored.lastMessage
+      if (boundary) {
+        await this._publishRecovered({
+          type: 'read',
+          conversationId: dialog.conversation.id,
+          upToMessageId: boundary.id,
+          clearMentions: true,
+        })
+      }
     }
   }
 

@@ -125,4 +125,36 @@ describe('MemoryUpdateStore', () => {
     expect((await store.getSince('a', 0, 50)).map((row) => row.eventKey))
       .toEqual(['account-1', 'alpha-1', 'beta-1', 'quiet-1', 'alpha-2', 'pending'])
   })
+
+  it('returns recent pts-less channel updates without truncation by normal messages or account updates', async () => {
+    const store = new MemoryUpdateStore(new Context(), { retention: 100 })
+    const payload = { _: 'updates', updates: [], users: [], chats: [] }
+    const write = async (eventKey: string, scope: string, pts: number, ptsCount: number, seq: number, date: number) => {
+      await store.create({
+        eventKey, platformSessionId: 'a', scope, pts, ptsCount, seq, date,
+        published: true, claimedAt: null, payload: null,
+      })
+      await store.setPayload(eventKey, payload)
+    }
+
+    await write('acct-ptsless', 'account', 1, 0, 1, 100)
+    await write('ch10-read-old', 'channel:10', 2, 0, 2, 100)
+    for (let i = 1; i <= 30; i++) {
+      await write(`ch20-msg-${i}`, 'channel:20', i + 1, 1, 2 + i, 101)
+    }
+    await write('ch10-mention-read', 'channel:10', 2, 0, 40, 102)
+    await write('ch11-read', 'channel:11', 5, 0, 41, 103)
+    await store.create({
+      eventKey: 'ch11-pending', platformSessionId: 'a', scope: 'channel:11',
+      pts: 5, ptsCount: 0, seq: 42, date: 104, published: false, claimedAt: null, payload: null,
+    })
+
+    expect((await store.getPtslessChannelUpdatesSince('a', 100, 10)).map((row) => row.eventKey))
+      .toEqual(['ch10-read-old', 'ch10-mention-read', 'ch11-read'])
+    expect((await store.getPtslessChannelUpdatesSince('a', 102, 10)).map((row) => row.eventKey))
+      .toEqual(['ch10-mention-read', 'ch11-read'])
+    expect((await store.getPtslessChannelUpdatesSince('a', 100, 2)).map((row) => row.eventKey))
+      .toEqual(['ch10-mention-read', 'ch11-read'])
+    expect(await store.getPtslessChannelUpdatesSince('a', 100, 0)).toEqual([])
+  })
 })

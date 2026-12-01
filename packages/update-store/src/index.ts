@@ -46,6 +46,12 @@ export interface UpdateStoreBackend {
   getFirst(platformSessionId: string, scope: string): Promise<UpdateDelivery | undefined>
   getSince(platformSessionId: string, date: number, limit: number): Promise<UpdateDelivery[]>
   getChangedChannelScopes(platformSessionId: string, date: number): Promise<ChannelScopeUpdate[]>
+  /** 游标 `date` 之后不推进频道 `pts` 的频道级状态更新（如群已读、群提及已读）。 */
+  getPtslessChannelUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]>
   prune(platformSessionId: string, scope: string): Promise<void>
 }
 
@@ -80,6 +86,11 @@ export abstract class UpdateStore extends Service implements UpdateStoreBackend 
     platformSessionId: string,
     date: number,
   ): Promise<ChannelScopeUpdate[]>
+  abstract getPtslessChannelUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]>
   abstract prune(platformSessionId: string, scope: string): Promise<void>
 }
 

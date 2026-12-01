@@ -7,7 +7,7 @@ import type {
   TlMessagePartRow,
 } from './models.js'
 import {
-  isArticleMessage, isServiceMessage, messageText, telegramReplyToMessageId,
+  isArticleMessage, isServiceMessage, messageText, sessionNumericUserId, telegramReplyToMessageId,
   type IMConversation, type IMDialog, type IMMessage, type IMMessageContent, type IMMessageTarget, type IMRequest,
   type IMReactionActor, type IMReactionContext, type IMReactionDefinition,
   type IMUser, type JsonObject, type JsonValue, type PlatformSession,
@@ -214,6 +214,8 @@ export interface ReadResult {
   message: IMMessage
   tlMessageId: number
   unreadCount: number
+  /** 当上游整会话已读触发联动清理时，本次被标为已读的 @ 提及消息 TL ID 列表。 */
+  clearedMentionTlIds?: number[]
 }
 
 export interface ProjectedMessage {
@@ -234,6 +236,8 @@ export interface StoredMessageLookup {
 
 export interface IngestOptions {
   allocation?: 'live' | 'history'
+  /** 仅实时新消息入库时递增会话 `unreadCount`（跳过历史回填、恢复重放与编辑事件）。 */
+  incrementUnread?: boolean
 }
 
 interface HistoryIngestPrefetch {
@@ -436,10 +440,27 @@ export class MessageStore {
         ? await this._prefetchHistoryIngest(database, session, conversationRow, sources, now)
         : undefined
       const results: IngestResult[] = []
+      let unreadDelta = 0
       for (const source of sources) {
-        results.push(await this._ingestMessage(
+        const ingested = await this._ingestMessage(
           database, session, conversationRow, source, options, now, allocationCache, historyPrefetch,
-        ))
+        )
+        results.push(ingested)
+        if (
+          options.incrementUnread
+          && ingested.created
+          && source.outgoing !== true
+          && source.recalled !== true
+          && !isServiceMessage(source)
+        ) {
+          unreadDelta++
+        }
+      }
+      if (unreadDelta > 0) {
+        await database.set('mtproto_im_conversation', { id: conversationRow.id }, {
+          unreadCount: conversationRow.unreadCount + unreadDelta,
+          updatedAt: now,
+        })
       }
       return results
     }), options.allocation === 'history' ? 'history-ingest' : 'ingest', true)
@@ -779,6 +800,7 @@ export class MessageStore {
     session: PlatformSession,
     conversationId: string,
     upToMessageId: string,
+    options: { clearMentions?: boolean } = {},
   ): Promise<ReadResult | undefined> {
     return this._write(() => this._database.withTransaction(async (database) => {
       const [conversation] = await database.get('mtproto_im_conversation', {
@@ -797,28 +819,72 @@ export class MessageStore {
       const parts = await database.select('mtproto_tl_message_part', { messageId: message.id })
         .orderBy('ordinal').execute()
       if (!parts.length) return
-      const laterIncoming = conversation.platformConversationId === REQUEST_INBOX_CONVERSATION_ID
+      const tlMessageId = Math.max(...parts.map((part) => part.tlMessageId))
+      let effectiveBoundary = message
+      let nextReadInboxMaxMessageId = conversation.readInboxMaxMessageId ?? null
+      if (nextReadInboxMaxMessageId === null) {
+        nextReadInboxMaxMessageId = message.id
+      } else if (nextReadInboxMaxMessageId !== message.id) {
+        const [previousBoundary] = await database.get('mtproto_im_message', { id: nextReadInboxMaxMessageId })
+        if (
+          !previousBoundary
+          || message.timestamp > previousBoundary.timestamp
+          || (message.timestamp === previousBoundary.timestamp && message.id > previousBoundary.id)
+        ) {
+          nextReadInboxMaxMessageId = message.id
+        } else {
+          effectiveBoundary = previousBoundary
+        }
+      }
+      const isCountableUnreadRow = (candidate: IMMessageRow): boolean => {
+        if (candidate.metadata[STORED_RECALLED_KEY] === true) return false
+        return !isServiceMessage({ content: hydrateMessageContent(candidate.content) })
+      }
+      const rawLaterIncoming = conversation.platformConversationId === REQUEST_INBOX_CONVERSATION_ID
         ? (await database.get('mtproto_im_message', {
             conversationId: conversation.id,
             deleted: false,
             outgoing: false,
-          })).filter((candidate) => candidate.timestamp > message.timestamp
-            || (candidate.timestamp === message.timestamp && candidate.id > message.id))
+          })).filter((candidate) => candidate.timestamp > effectiveBoundary.timestamp
+            || (candidate.timestamp === effectiveBoundary.timestamp && candidate.id > effectiveBoundary.id))
         : await database.get('mtproto_im_message', {
             conversationId: conversation.id,
             deleted: false,
             outgoing: false,
-            timestamp: { $gt: message.timestamp },
+            timestamp: { $gt: effectiveBoundary.timestamp },
           })
+      const laterIncoming = rawLaterIncoming.filter(isCountableUnreadRow)
+      const now = new Date()
       await database.set('mtproto_im_conversation', { id: conversation.id }, {
         unreadCount: laterIncoming.length,
-        updatedAt: new Date(),
+        readInboxMaxMessageId: nextReadInboxMaxMessageId,
+        updatedAt: now,
       })
+      let clearedMentionTlIds: number[] | undefined
+      if (options.clearMentions) {
+        const mentionQuery = {
+          platformSessionId: session.platformSessionId,
+          conversationId: conversation.id,
+          unread: true,
+          tlMessageId: { $lte: tlMessageId },
+        }
+        const mentionRows = await database.get('mtproto_message_mention', mentionQuery)
+        if (mentionRows.length) {
+          await database.set('mtproto_message_mention', mentionQuery, {
+            unread: false,
+            updatedAt: now,
+          })
+          clearedMentionTlIds = mentionRows
+            .map((row) => row.tlMessageId)
+            .sort((left, right) => left - right)
+        }
+      }
       return {
         conversation: toConversation(conversation),
         message: await this._hydrateMessage(message),
-        tlMessageId: Math.max(...parts.map((part) => part.tlMessageId)),
+        tlMessageId,
         unreadCount: laterIncoming.length,
+        ...(clearedMentionTlIds?.length ? { clearedMentionTlIds } : {}),
       }
     }))
   }
@@ -1537,7 +1603,7 @@ export class MessageStore {
   /** 提及判定所需的上下文：账号自身 ID、会话类型、回复目标是否为自己发出的消息。 */
   private async _searchContext(
     database: Database,
-    session: Pick<PlatformSession, 'userId'>,
+    session: Pick<PlatformSession, 'userId'> & Partial<Pick<PlatformSession, 'metadata'>>,
     conversation: Pick<IMConversationRow, 'id' | 'kind'>,
     source: Pick<IMMessage, 'replyToId' | 'outgoing'>,
   ): Promise<MessageSearchContext> {
@@ -1553,6 +1619,7 @@ export class MessageStore {
     }
     return {
       selfUserId: session.userId,
+      selfNumericUserId: session.metadata ? sessionNumericUserId({ metadata: session.metadata }) : undefined,
       conversationKind: conversation.kind as IMConversation['kind'],
       repliesToSelf,
     }
@@ -1569,10 +1636,10 @@ export class MessageStore {
     const sessionIds = [...new Set(rows.map((row) => row.platformSessionId))]
     const conversationIds = [...new Set(rows.map((row) => row.conversationId))]
     const [sessions, conversations] = await Promise.all([
-      this._database.get('mtproto_platform_session', { id: { $in: sessionIds } }, ['id', 'userId']),
+      this._database.get('mtproto_platform_session', { id: { $in: sessionIds } }, ['id', 'userId', 'metadata']),
       this._database.get('mtproto_im_conversation', { id: { $in: conversationIds } }, ['id', 'kind']),
     ])
-    const selfIds = new Map(sessions.map((row) => [row.id, row.userId]))
+    const sessionsById = new Map(sessions.map((row) => [row.id, row]))
     const conversationsById = new Map(conversations.map((row) => [row.id, row]))
     await this._write(() => this._database.withTransaction(async (database) => {
       for (const row of rows) {
@@ -1582,8 +1649,12 @@ export class MessageStore {
           replyToId: storedReplyToId(row.metadata),
         } as IMMessage
         const conversation = conversationsById.get(row.conversationId) ?? { id: row.conversationId, kind: 'direct' }
+        const sessionRow = sessionsById.get(row.platformSessionId)
         const context = await this._searchContext(
-          database, { userId: selfIds.get(row.platformSessionId) ?? '' }, conversation, message,
+          database,
+          { userId: sessionRow?.userId ?? '', metadata: sessionRow?.metadata },
+          conversation,
+          message,
         )
         await database.set('mtproto_im_message', { id: row.id, searchKinds: null }, {
           searchText: messageSearchText(message),
@@ -2304,6 +2375,20 @@ export class MessageStore {
 
   async getChangedChannelScopes(platformSessionId: string, date: number) {
     return this._updateStore.getChangedChannelScopes(platformSessionId, date)
+  }
+
+  async getPtslessChannelUpdatesSince(platformSessionId: string, date: number, limit: number) {
+    return this._updateStore.getPtslessChannelUpdatesSince(platformSessionId, date, limit)
+  }
+
+  async listConversationUnreads(
+    platformSessionId: string,
+  ): Promise<Array<{ platformConversationId: string, unreadCount: number }>> {
+    return this._database.get(
+      'mtproto_im_conversation',
+      { platformSessionId },
+      ['platformConversationId', 'unreadCount'],
+    )
   }
 
   async getConversation(

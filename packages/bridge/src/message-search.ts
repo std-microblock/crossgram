@@ -1,7 +1,7 @@
 import type { tl } from '@mtcute/core'
 import { withAutoLinkEntities } from './message-entities.js'
 import {
-  cardUrl, isServiceMessage, messageText,
+  cardUrl, isServiceMessage, messageMentionsUser, messageText,
   type IMConversationKind, type IMMedia, type IMProjectableMessage,
 } from './platform.js'
 
@@ -31,6 +31,8 @@ export const SEARCH_KIND = {
 export interface MessageSearchContext {
   /** 当前账号的平台用户 ID，用于判定提及。 */
   selfUserId?: string
+  /** 当前账号的数字展示号（如 QQ 号），兼容上游仅回传数字 ID 的提及实体。 */
+  selfNumericUserId?: string
   conversationKind?: IMConversationKind
   /** 回复目标是自己发出的消息。 */
   repliesToSelf?: boolean
@@ -107,7 +109,10 @@ export function messageSearchKinds(
   if (
     context.conversationKind !== undefined && context.conversationKind !== 'direct'
     && !message.outgoing
-    && (context.repliesToSelf || (context.selfUserId !== undefined && mentionsUser(message, context.selfUserId)))
+    && (context.repliesToSelf || (
+      context.selfUserId !== undefined
+      && messageMentionsUser(message, context.selfUserId, context.selfNumericUserId)
+    ))
   ) kinds |= SEARCH_KIND.MENTION
   for (const part of message.content.parts) {
     if (part.type === 'media') kinds |= mediaSearchKind(part.media)
@@ -134,12 +139,6 @@ export function filterSearchKinds(filter: tl.TypeMessagesFilter): number | null 
     case 'inputMessagesFilterPhoneCalls': return SEARCH_KIND.PHONE_CALL
     default: return null
   }
-}
-
-function mentionsUser(message: IMProjectableMessage<unknown>, userId: string): boolean {
-  return message.content.parts.some((part) =>
-    part.type === 'text'
-    && part.entities?.some((entity) => entity.type === 'mention' && entity.userId === userId))
 }
 
 /** 按消息整体判定、只挂在首个分片上的类别。 */

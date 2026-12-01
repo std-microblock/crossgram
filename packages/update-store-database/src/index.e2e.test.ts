@@ -139,6 +139,40 @@ describe('DatabaseUpdateStore', () => {
     expect(await updateStore.getSince('a', 0, 0)).toEqual([])
   })
 
+  it('queries recent pts-less channel updates without scanning or being crowded out by messages', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'crossgram-update-store-'))
+    cleanups.push(() => rm(directory, { recursive: true, force: true }))
+    const { updateStore } = await start(join(directory, 'updates.sqlite'), 100)
+    const payload = { _: 'updates', updates: [], users: [], chats: [] }
+    const write = async (eventKey: string, scope: string, pts: number, ptsCount: number, seq: number, date: number) => {
+      await updateStore.create({
+        eventKey, platformSessionId: 'a', scope, pts, ptsCount, seq, date,
+        published: true, claimedAt: null, payload: null,
+      })
+      await updateStore.setPayload(eventKey, payload)
+    }
+
+    await write('acct-ptsless', 'account', 1, 0, 1, 100)
+    await write('ch10-read-1', 'channel:10', 2, 0, 2, 100)
+    for (let i = 1; i <= 25; i++) {
+      await write(`ch20-msg-${i}`, 'channel:20', i + 1, 1, 2 + i, 101)
+    }
+    await write('ch10-mention-read', 'channel:10', 2, 0, 40, 102)
+    await write('ch11-read', 'channel:11', 5, 0, 41, 103)
+    await updateStore.create({
+      eventKey: 'ch11-pending', platformSessionId: 'a', scope: 'channel:11',
+      pts: 5, ptsCount: 0, seq: 42, date: 104, published: false, claimedAt: null, payload: null,
+    })
+
+    expect((await updateStore.getPtslessChannelUpdatesSince('a', 100, 10)).map((row) => row.eventKey))
+      .toEqual(['ch10-read-1', 'ch10-mention-read', 'ch11-read'])
+    expect((await updateStore.getPtslessChannelUpdatesSince('a', 102, 10)).map((row) => row.eventKey))
+      .toEqual(['ch10-mention-read', 'ch11-read'])
+    expect((await updateStore.getPtslessChannelUpdatesSince('a', 100, 2)).map((row) => row.eventKey))
+      .toEqual(['ch10-mention-read', 'ch11-read'])
+    expect(await updateStore.getPtslessChannelUpdatesSince('a', 100, 0)).toEqual([])
+  })
+
   it('drops deliveries past the age cap and keeps the ones inside it', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'crossgram-update-store-'))
     cleanups.push(() => rm(directory, { recursive: true, force: true }))

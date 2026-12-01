@@ -10,7 +10,7 @@ import {
 } from './dialogs.js'
 import { toUser, type MessageStore } from './message-store.js'
 import {
-  cardUrl, messageMentionsUser, messagePartText, serviceActionMembers, telegramReplyToMessageId,
+  cardUrl, messageMentionsUser, messagePartText, serviceActionMembers, sessionNumericUserId, telegramReplyToMessageId,
   type IMConversation, type IMMessage, type IMPlatform, type IMReactionDefinition,
   type PlatformSession,
 } from './platform.js'
@@ -34,6 +34,8 @@ const PENDING_CHANNEL_POLL_TIMEOUT_SECONDS = 1
 // 客户端长期离线后重新连接时，全量加载错过的所有频道消息会导致内存溢出；
 // 这里只镜像一页，未覆盖到的变更频道再各自补一条最新消息，确保客户端在处理 updateChannelTooLong 前已知晓对应会话。
 const CHANNEL_MIRROR_PAGE = 100
+/** updates.getDifference 附带的频道级无 pts 状态更新（群已读、群提及已读）条数上限。 */
+const CHANNEL_SYNC_PAGE = 500
 
 /**
  * 频道差量允许连续补齐的最大落后条数。
@@ -603,8 +605,8 @@ export class UpdateManager {
     session: PlatformSession,
     committed: Extract<CommittedPlatformEvent, { event: { type: 'read' } }>,
     options: PlatformEventDeliveryOptions,
-  ): Promise<void> {
-    const { event, result } = committed
+  ): Promise<PlatformEventPublishResult> {
+    const { result } = committed
     const displayConversation = result.conversation.kind === 'channel' && result.conversation.parentId
       ? await this._store.getConversation(session.platformSessionId, result.conversation.parentId)
         ?? { id: result.conversation.parentId, kind: 'channel' as const, title: result.conversation.parentId }
@@ -614,44 +616,60 @@ export class UpdateManager {
       : stableId(peerTlSeed(session.platformSessionId, displayConversation.id))
     const eventKey = platformEventUpdateKey(session, committed)!
     let delivery = await this._store.getUpdateDelivery(eventKey)
+    const nowSeconds = Math.floor(Date.now() / 1000)
     delivery ??= await this._store.prepareUpdateDelivery(
       // 客户端仅用 updateReadChannelInbox 更新已读位置，不会将其纳入频道 pts 队列；若递增频道 pts 会造成后续消息前出现空洞。
       eventKey, session.platformSessionId, channelId === undefined ? 1 : 0,
-      result.message.timestamp, channelId,
+      nowSeconds, channelId,
     )
-    if (delivery.published) return
-
-    let update: tl.TypeUpdate
-    if (channelId !== undefined) {
-      update = {
-        _: 'updateReadChannelInbox', channelId,
-        maxId: result.tlMessageId, stillUnreadCount: result.unreadCount,
-        pts: delivery.pts,
+    let publishedPayload: tl.RawUpdates | undefined
+    if (!delivery.published) {
+      let update: tl.TypeUpdate
+      if (channelId !== undefined) {
+        update = {
+          _: 'updateReadChannelInbox', channelId,
+          maxId: result.tlMessageId, stillUnreadCount: result.unreadCount,
+          pts: delivery.pts,
+        }
+      } else {
+        const platform = this._registry.require(session.platformId)
+        const user = await this._store.getUser(session.platformId, displayConversation.id)
+          ?? await this._store.upsertUser(session, displayConversation.metadata?.bridgeOwned === true
+            ? { id: displayConversation.id, firstName: displayConversation.title }
+            : await platform.getUser?.(session, displayConversation.id)
+              ?? { id: displayConversation.id, firstName: displayConversation.title })
+        update = {
+          _: 'updateReadHistoryInbox', peer: { _: 'peerUser', userId: user.id },
+          maxId: result.tlMessageId, stillUnreadCount: result.unreadCount,
+          pts: delivery.pts, ptsCount: delivery.ptsCount,
+        }
       }
-    } else {
-      const platform = this._registry.require(session.platformId)
-      const user = await this._store.getUser(session.platformId, displayConversation.id)
-        ?? await this._store.upsertUser(session, displayConversation.metadata?.bridgeOwned === true
-          ? { id: displayConversation.id, firstName: displayConversation.title }
-          : await platform.getUser?.(session, displayConversation.id)
-            ?? { id: displayConversation.id, firstName: displayConversation.title })
-      update = {
-        _: 'updateReadHistoryInbox', peer: { _: 'peerUser', userId: user.id },
-        maxId: result.tlMessageId, stillUnreadCount: result.unreadCount,
-        pts: delivery.pts, ptsCount: delivery.ptsCount,
+      const payload: tl.RawUpdates = {
+        _: 'updates', updates: [update], users: [],
+        chats: channelId === undefined ? [] : [this._makeChat(session.platformSessionId, displayConversation)],
+        date: delivery.date, seq: delivery.seq,
       }
+      await this._store.setUpdatePayload(eventKey, updateToJson(payload))
+      if (await this._send(
+        session.platformSessionId, payload, options.excludeAuthKeyId, options.excludeConnection,
+      ) || options.deliveredViaRpc) {
+        await this._store.markUpdatePublished(eventKey)
+      }
+      publishedPayload = payload
     }
-    const payload: tl.RawUpdates = {
-      _: 'updates', updates: [update], users: [],
-      chats: channelId === undefined ? [] : [this._makeChat(session.platformSessionId, displayConversation)],
-      date: delivery.date, seq: delivery.seq,
+    if (result.clearedMentionTlIds?.length) {
+      const topMsgId = result.conversation.kind === 'channel' && result.conversation.parentId
+        ? await this._store.getOldestTlMessageId(session.platformSessionId, result.conversation.id)
+        : undefined
+      await this.publishMentionRead(
+        session,
+        displayConversation,
+        result.clearedMentionTlIds,
+        topMsgId,
+        options.excludeConnection,
+      )
     }
-    await this._store.setUpdatePayload(eventKey, updateToJson(payload))
-    if (await this._send(
-      session.platformSessionId, payload, options.excludeAuthKeyId, options.excludeConnection,
-    ) || options.deliveredViaRpc) {
-      await this._store.markUpdatePublished(eventKey)
-    }
+    return publishedPayload
   }
 
   private async _publishMessage(
@@ -797,7 +815,7 @@ export class UpdateManager {
       if (replied) replied = await this._store.preferContentReplyTarget(session.platformSessionId, replied)
       const mentioned = event.conversation.kind !== 'direct'
         && part.ordinal === 0 && projected.source.outgoing !== true && (
-        messageMentionsUser(projected.source, session.userId)
+        messageMentionsUser(projected.source, session.userId, sessionNumericUserId(session))
         || replied?.source.outgoing === true
       )
       if (part.ordinal === 0) {
@@ -1141,7 +1159,46 @@ export class UpdateManager {
     }
     // 频道 pts 独立于账号 pts，需按 date 聚合出变更过的频道作用域，不能逐条扫描完整日志。
     const channelScopes = await this._store.getChangedChannelScopes(platformSessionId, request.date)
-    if (!deliveries.length && !channelScopes.length && request.pts === state.pts) {
+    // 频道已读（updateReadChannelInbox）与频道提及已读（updateChannelReadMessagesContents）不推进频道 pts，
+    // 需在账号级 getDifference 中按 date 补发，否则离线/断连重连设备永远拉不到这些状态变更。
+    const ptslessChannelDeliveries = await this._store.getPtslessChannelUpdatesSince(
+      platformSessionId, request.date, CHANNEL_SYNC_PAGE,
+    )
+    const channelReadUpdates = new Map<number, tl.RawUpdateReadChannelInbox>()
+    const channelMentionReadUpdates = new Map<string, {
+      channelId: number
+      topMsgId?: number
+      messages: Set<number>
+    }>()
+    const channelSyncChats = new Map<string, tl.TypeChat>()
+    for (const delivery of ptslessChannelDeliveries) {
+      if (!delivery.payload) continue
+      const payload = updateFromJson(delivery.payload)
+      let matched = false
+      for (const update of payload.updates) {
+        if (update._ === 'updateReadChannelInbox') {
+          matched = true
+          const existing = channelReadUpdates.get(update.channelId)
+          if (!existing || update.maxId >= existing.maxId) {
+            channelReadUpdates.set(update.channelId, update)
+          }
+        } else if (update._ === 'updateChannelReadMessagesContents') {
+          matched = true
+          const key = `${update.channelId}:${update.topMsgId ?? 0}`
+          let bucket = channelMentionReadUpdates.get(key)
+          if (!bucket) {
+            bucket = { channelId: update.channelId, topMsgId: update.topMsgId, messages: new Set() }
+            channelMentionReadUpdates.set(key, bucket)
+          }
+          for (const msgId of update.messages) bucket.messages.add(msgId)
+        }
+      }
+      if (matched) {
+        for (const chat of payload.chats) channelSyncChats.set(`${chat._}:${chat.id}`, chat)
+      }
+    }
+    const hasChannelSyncUpdates = channelReadUpdates.size > 0 || channelMentionReadUpdates.size > 0
+    if (!deliveries.length && !channelScopes.length && !hasChannelSyncUpdates && request.pts === state.pts) {
       return { _: 'updates.differenceEmpty', date: state.date, seq: state.seq }
     }
     const requestedLimit = request.ptsLimit ?? request.ptsTotalLimit ?? 100
@@ -1182,23 +1239,64 @@ export class UpdateManager {
       for (const chat of payload.chats) chats.set(`${chat._}:${chat.id}`, chat)
       for (const user of payload.users) users.set(`${user._}:${user.id}`, user)
     }
-    const mirroredChannels = new Set<string>()
-    for (const delivery of await this._store.getChannelUpdateDeliveriesSince(
-      platformSessionId, request.date, CHANNEL_MIRROR_PAGE,
-    )) {
-      if (!delivery.payload || delivery.ptsCount <= 0) continue
-      mirroredChannels.add(delivery.scope)
-      mergeChannelPayload(delivery)
+    if (channelScopes.length) {
+      const mirroredChannels = new Set<string>()
+      for (const delivery of await this._store.getChannelUpdateDeliveriesSince(
+        platformSessionId, request.date, CHANNEL_MIRROR_PAGE,
+      )) {
+        if (!delivery.payload || delivery.ptsCount <= 0) continue
+        mirroredChannels.add(delivery.scope)
+        mergeChannelPayload(delivery)
+      }
+      for (const scope of channelScopes) {
+        if (mirroredChannels.has(scope.scope)) continue
+        const channelId = channelScopeId(scope.scope)
+        if (channelId === undefined) continue
+        const [delivery] = await this._store.getUpdateDeliveriesAfter(
+          platformSessionId, Math.max(0, scope.pts - 1), 1, channelId,
+        )
+        if (!delivery?.payload) continue
+        mergeChannelPayload(delivery)
+      }
     }
-    for (const scope of channelScopes) {
-      if (mirroredChannels.has(scope.scope)) continue
-      const channelId = channelScopeId(scope.scope)
-      if (channelId === undefined) continue
-      const [delivery] = await this._store.getUpdateDeliveriesAfter(
-        platformSessionId, Math.max(0, scope.pts - 1), 1, channelId,
-      )
-      if (!delivery?.payload) continue
-      mergeChannelPayload(delivery)
+    if (hasChannelSyncUpdates) {
+      const staleReadChannels = new Set<number>()
+      for (const [channelId, update] of channelReadUpdates) {
+        const latestPts = changedChannels.get(channelId)
+        if (latestPts !== undefined && latestPts > update.pts) staleReadChannels.add(channelId)
+      }
+      const currentUnreadByChannel = new Map<number, number>()
+      if (staleReadChannels.size) {
+        for (const row of await this._store.listConversationUnreads(platformSessionId)) {
+          const id = stableId(peerTlSeed(platformSessionId, row.platformConversationId))
+          if (staleReadChannels.has(id)) currentUnreadByChannel.set(id, row.unreadCount)
+        }
+      }
+      for (const [channelId, update] of channelReadUpdates) {
+        const latestPts = changedChannels.get(channelId)
+        if (latestPts !== undefined && latestPts > update.pts) {
+          otherUpdates.push({
+            ...update,
+            pts: latestPts,
+            stillUnreadCount: currentUnreadByChannel.get(channelId) ?? update.stillUnreadCount,
+          })
+        } else {
+          otherUpdates.push(update)
+        }
+      }
+      for (const bucket of channelMentionReadUpdates.values()) {
+        const messages = [...bucket.messages].sort((left, right) => left - right)
+        if (!messages.length) continue
+        otherUpdates.push({
+          _: 'updateChannelReadMessagesContents',
+          channelId: bucket.channelId,
+          ...(bucket.topMsgId !== undefined ? { topMsgId: bucket.topMsgId } : {}),
+          messages,
+        })
+      }
+      for (const [key, chat] of channelSyncChats) {
+        if (!chats.has(key)) chats.set(key, chat)
+      }
     }
     otherUpdates.push(...[...changedChannels].map(([channelId, pts]): tl.RawUpdateChannelTooLong => ({
       _: 'updateChannelTooLong', channelId, pts,
