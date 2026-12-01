@@ -423,11 +423,14 @@ export class StaticPlatform implements IMPlatform<StaticMediaLocator> {
   ): Promise<IMMessage<StaticMediaLocator>[]> {
     const sources = this._messages.get(this._requireConversation(from.id).id) ?? []
     const destination = this._requireConversation(to.id)
-    const forwarded = messageIds.map((id) => {
+    const forwarded = messageIds.map((id, index) => {
       const source = sources.find((message) => message.id === id || message.sourceIds?.includes(id))
       if (!source) throw new Error(`static forward source not found: ${id}`)
+      const stored = options.sourceMessages?.[index] as IMMessage<StaticMediaLocator> | undefined
       const output: IMMessage<StaticMediaLocator> = {
-        ...clone(source), id: this._messageId(destination.id), sourceIds: undefined,
+        ...clone(source),
+        ...(stored ? { content: clone(stored.content) } : {}),
+        id: this._messageId(destination.id), sourceIds: undefined,
         conversationId: destination.id, senderId: session.userId, timestamp: this._now(), outgoing: true,
         metadata: {
           ...(source.metadata ?? {}), forwardedFromConversationId: from.id,

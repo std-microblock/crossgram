@@ -1300,6 +1300,209 @@ describe('conversation kinds', () => {
     expect(() => roundTrip(forwarded)).not.toThrow()
   })
 
+  it('deduplicates multi-image album parts when forwarding with or without dropAuthor', async () => {
+    const albumMessage: IMMessage = {
+      id: 'qq-album-1',
+      conversationId: 'group',
+      senderId: 'alice',
+      timestamp: 50,
+      content: {
+        parts: [
+          { type: 'text', text: 'album caption' },
+          {
+            type: 'media',
+            media: { id: 'img-a', kind: 'image', name: 'a.jpg', mimeType: 'image/jpeg', size: 100, width: 640, height: 480 },
+          },
+          {
+            type: 'media',
+            media: { id: 'img-b', kind: 'image', name: 'b.jpg', mimeType: 'image/jpeg', size: 200, width: 800, height: 600 },
+          },
+        ],
+      },
+    }
+    const calls: Array<{ ids: readonly string[], options: import('./platform.js').IMForwardMessagesOptions | undefined }> = []
+    let sequence = 0
+    const albumPlatform: IMPlatform = {
+      ...platform,
+      async getDialogs() {
+        return { dialogs: conversations.map((conversation) => ({ conversation, unreadCount: 0 })) }
+      },
+      async getHistory(_session, target) {
+        if (target.id === 'group') return { messages: [albumMessage] }
+        return { messages: [] }
+      },
+      async forwardMessages(_session, _from, ids, to, options) {
+        calls.push({ ids: [...ids], options })
+        return ids.map((_id, index) => ({
+          id: `forwarded-album-${++sequence}`,
+          conversationId: to.id,
+          senderId: 'self',
+          outgoing: true,
+          timestamp: 100 + sequence,
+          content: options?.sourceMessages?.[index]?.content ?? albumMessage.content,
+        }))
+      },
+    }
+    const { rpc } = await createRpc(albumPlatform)
+    await rpc.getDialogs(dialogsRequest())
+    const groupPeer = { _: 'inputPeerChannel' as const, channelId: peerTlId('group'), accessHash: Long.ZERO }
+    const directId = await rpc.userTlId('direct')
+    const directPeer = { _: 'inputPeerUser' as const, userId: directId, accessHash: Long.ZERO }
+    const history = await rpc.getHistory(historyRequest(groupPeer)) as tl.messages.RawMessages
+    const albumTlIds = history.messages
+      .filter((message): message is tl.RawMessage => message._ === 'message')
+      .map((message) => message.id)
+      .sort((left, right) => left - right)
+    expect(albumTlIds).toHaveLength(2)
+
+    // 1. dropAuthor=true forwarding all 2 parts of one physical album must send 1 album (2 images), not 2 albums (4 images).
+    const copyForward = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: albumTlIds, randomId: [Long.fromNumber(501), Long.fromNumber(502)], dropAuthor: true,
+    }) as tl.RawUpdates
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.ids).toEqual(['qq-album-1'])
+    expect(calls[0]!.options?.dropAuthor).toBe(true)
+    expect(calls[0]!.options?.sourceMessages).toHaveLength(1)
+    expect(calls[0]!.options?.sourceMessages?.[0]?.content.parts).toHaveLength(3)
+    const copyMessages = copyForward.updates.filter(
+      (update): update is tl.RawUpdateNewMessage => update._ === 'updateNewMessage',
+    )
+    expect(copyMessages).toHaveLength(2)
+    expect((copyMessages[0]!.message as tl.RawMessage).groupedId)
+      .toEqual((copyMessages[1]!.message as tl.RawMessage).groupedId)
+    expect(copyForward.updates.filter((update) => update._ === 'updateMessageID')).toEqual([
+      { _: 'updateMessageID', id: copyMessages[0]!.message.id, randomId: Long.fromNumber(501) },
+      { _: 'updateMessageID', id: copyMessages[1]!.message.id, randomId: Long.fromNumber(502) },
+    ])
+
+    // 2. Native forward (dropAuthor omitted) of all 2 parts must pass a single physical ID (avoiding QQ merged forward).
+    const nativeForward = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: albumTlIds, randomId: [Long.fromNumber(503), Long.fromNumber(504)],
+    }) as tl.RawUpdates
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.ids).toEqual(['qq-album-1'])
+    expect(calls[1]!.options?.dropAuthor).toBeUndefined()
+    expect(nativeForward.updates.filter((update) => update._ === 'updateNewMessage')).toHaveLength(2)
+
+    // 3. Partial selection (only the 2nd image of the album) forces copy-forward with ONLY that 2nd image and no caption.
+    const partialForward = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: [albumTlIds[1]!], randomId: [Long.fromNumber(505)],
+    }) as tl.RawUpdates
+    expect(calls).toHaveLength(3)
+    expect(calls[2]!.ids).toEqual(['qq-album-1'])
+    expect(calls[2]!.options?.dropAuthor).toBe(true)
+    expect(calls[2]!.options?.sourceMessages?.[0]?.content.parts).toMatchObject([
+      { type: 'media', media: { id: 'img-b' } },
+    ])
+    expect(partialForward.updates.filter((update) => update._ === 'updateNewMessage')).toHaveLength(1)
+
+    // 4. dropMediaCaptions strips caption from the album while retaining both images.
+    const noCaptionForward = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: albumTlIds, randomId: [Long.fromNumber(506), Long.fromNumber(507)], dropMediaCaptions: true,
+    }) as tl.RawUpdates
+    expect(calls).toHaveLength(4)
+    expect(calls[3]!.ids).toEqual(['qq-album-1'])
+    expect(calls[3]!.options?.dropAuthor).toBe(true)
+    expect(calls[3]!.options?.sourceMessages?.[0]?.content.parts).toMatchObject([
+      { type: 'media', media: { id: 'img-a' } },
+      { type: 'media', media: { id: 'img-b' } },
+    ])
+    expect(noCaptionForward.updates.filter((update) => update._ === 'updateNewMessage')).toHaveLength(2)
+
+    // 5. Retrying the exact same forward randomIds reuses the in-flight/recent result without re-forwarding.
+    const retryForward = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: albumTlIds, randomId: [Long.fromNumber(506), Long.fromNumber(507)], dropMediaCaptions: true,
+    }) as tl.RawUpdates
+    expect(calls).toHaveLength(4)
+    expect(retryForward).toBe(noCaptionForward)
+  })
+
+  it('slices split physical messages per target and preserves pure text under dropMediaCaptions', async () => {
+    const splitMessage: IMMessage = {
+      id: 'phys-photo',
+      sourceIds: ['phys-photo', 'phys-file'],
+      conversationId: 'group',
+      senderId: 'alice',
+      timestamp: 60,
+      content: {
+        parts: [
+          { type: 'text', text: 'mixed caption' },
+          {
+            type: 'media',
+            media: { id: 'split-img', kind: 'image', name: 'pic.jpg', mimeType: 'image/jpeg', size: 100 },
+          },
+          {
+            type: 'media',
+            media: { id: 'split-doc', kind: 'file', name: 'doc.pdf', mimeType: 'application/pdf', size: 200 },
+          },
+        ],
+      },
+    }
+    const pureTextMessage: IMMessage = {
+      id: 'pure-text',
+      conversationId: 'group',
+      senderId: 'alice',
+      timestamp: 61,
+      content: { parts: [{ type: 'text', text: 'keep pure text' }] },
+    }
+    const calls: Array<{ ids: readonly string[], options: import('./platform.js').IMForwardMessagesOptions | undefined }> = []
+    let sequence = 0
+    const splitPlatform: IMPlatform = {
+      ...platform,
+      async getDialogs() {
+        return { dialogs: conversations.map((conversation) => ({ conversation, unreadCount: 0 })) }
+      },
+      async getHistory(_session, target) {
+        if (target.id === 'group') return { messages: [splitMessage, pureTextMessage] }
+        return { messages: [] }
+      },
+      async forwardMessages(_session, _from, ids, to, options) {
+        calls.push({ ids: [...ids], options })
+        return ids.map((_id, index) => ({
+          id: `forwarded-split-${++sequence}`,
+          conversationId: to.id,
+          senderId: 'self',
+          outgoing: true,
+          timestamp: 200 + sequence,
+          content: options?.sourceMessages?.[index]?.content ?? pureTextMessage.content,
+        }))
+      },
+    }
+    const { rpc } = await createRpc(splitPlatform)
+    await rpc.getDialogs(dialogsRequest())
+    const groupPeer = { _: 'inputPeerChannel' as const, channelId: peerTlId('group'), accessHash: Long.ZERO }
+    const directId = await rpc.userTlId('direct')
+    const directPeer = { _: 'inputPeerUser' as const, userId: directId, accessHash: Long.ZERO }
+    const history = await rpc.getHistory(historyRequest(groupPeer)) as tl.messages.RawMessages
+    const tlMessages = history.messages
+      .filter((message): message is tl.RawMessage => message._ === 'message')
+      .sort((left, right) => left.id - right.id)
+    expect(tlMessages).toHaveLength(3)
+
+    // Forwarding both parts of a split physical message + pure text with dropAuthor & dropMediaCaptions:
+    // each physical part receives ONLY its own media (no duplication), caption is stripped from media, pure text stays intact.
+    const forwarded = await rpc.forwardMessages({
+      _: 'messages.forwardMessages', fromPeer: groupPeer, toPeer: directPeer,
+      id: tlMessages.map((message) => message.id),
+      randomId: [Long.fromNumber(601), Long.fromNumber(602), Long.fromNumber(603)],
+      dropAuthor: true, dropMediaCaptions: true,
+    }) as tl.RawUpdates
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.ids).toEqual(['phys-photo', 'phys-file', 'pure-text'])
+    expect(calls[0]!.options?.sourceMessages?.map((message) => message.content.parts)).toMatchObject([
+      [{ type: 'media', media: { id: 'split-img' } }],
+      [{ type: 'media', media: { id: 'split-doc' } }],
+      [{ type: 'text', text: 'keep pure text' }],
+    ])
+    expect(forwarded.updates.filter((update) => update._ === 'updateNewMessage')).toHaveLength(3)
+  })
+
   it('preserves reply targets and mentions when delete-and-resend editing replaces a message', async () => {
     const actions = platform.capabilities.messageActions!
     const originalMode = actions.edit.mode

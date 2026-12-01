@@ -304,6 +304,7 @@ export class DialogRpc {
   private _pts = 1
   private readonly _sentByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
   private readonly _sentMediaByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
+  private readonly _forwardedByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
   private _selfId = 0
   private _selfUser?: IMUser
   private readonly _data?: PlatformDataService
@@ -3018,14 +3019,26 @@ export class DialogRpc {
     if (!this._store) throw new RpcError(500, 'MESSAGE_STORE_UNAVAILABLE')
     if (req.scheduleDate !== undefined) throw new RpcError(400, 'SCHEDULED_MESSAGES_UNAVAILABLE')
     if (req.id.length !== req.randomId.length) throw new RpcError(400, 'RANDOM_ID_INVALID')
+    if (!req.randomId.length) return this._forwardMessages(req, excludeConnection)
+    const randomKey = req.randomId.map((id) => id.toString()).join(':')
+    const existing = this._forwardedByRandomId.get(randomKey)
+    if (existing) return existing
+    const pending = this._forwardMessages(req, excludeConnection)
+    this._forwardedByRandomId.set(randomKey, pending)
+    return pending
+  }
+
+  private async _forwardMessages(
+    req: tl.messages.RawForwardMessagesRequest,
+    excludeConnection?: ServerConnection,
+  ): Promise<tl.TypeUpdates> {
+    if (!this._store) throw new RpcError(500, 'MESSAGE_STORE_UNAVAILABLE')
     await this._hydratePeers()
     const toId = this._resolveMessageTarget(req.toPeer, req.replyTo)
     this._assertWritableConversation(toId)
     let fromId = req.fromPeer._ === 'inputPeerEmpty'
       ? undefined
       : this._resolvePeer(req.fromPeer)
-    const sourceIds: string[] = []
-    const sourceMessages: IMMessage<any>[] = []
     const selected: Array<{ projected: ProjectedMessage, part: TlMessagePartRow }> = []
     for (const tlId of req.id) {
       const projected = await this._store.findProjectedByTlId(
@@ -3040,23 +3053,26 @@ export class DialogRpc {
       } else if (projected.source.conversationId !== fromId) {
         throw new RpcError(400, 'MSG_ID_INVALID')
       }
-      const ordinal = projected.parts.find((part) => part.tlMessageId === tlId)?.ordinal ?? 0
-      const part = projected.parts.find((candidate) => candidate.ordinal === ordinal)
+      const part = projected.parts.find((candidate) => candidate.tlMessageId === tlId)
       if (!part) throw new RpcError(400, 'MSG_ID_INVALID')
-      sourceIds.push(projected.source.sourceIds?.[ordinal] ?? projected.source.id)
-      sourceMessages.push(projected.source)
       selected.push({ projected, part })
     }
     if (!fromId) throw new RpcError(400, 'MSG_ID_INVALID')
     const systemPeer = await this._systemPeers?.resolve(this._session, toId)
     if (systemPeer) {
-      return this._forwardToSystemPeer(systemPeer, selected, req.randomId, excludeConnection)
+      return this._forwardToSystemPeer(
+        systemPeer, selected, req.randomId, excludeConnection, Boolean(req.dropMediaCaptions),
+      )
     }
+    // 一条平台多图消息会被投影成多条 Telegram 相册消息；需按物理消息去重合并，避免重复转发或错误触发合并转发。
+    const { sourceIds, sourceMessages, requiresCopy } = buildForwardTargets(
+      selected, Boolean(req.dropMediaCaptions),
+    )
     let forwarded: IMMessage<any>[]
     try {
       forwarded = await this._actions.forward(
         { id: fromId }, sourceIds, { id: toId }, {
-          dropAuthor: req.dropAuthor,
+          dropAuthor: requiresCopy ? true : req.dropAuthor,
           sourceMessages,
         },
       )
@@ -3114,8 +3130,9 @@ export class DialogRpc {
     selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
     randomIds: Long[],
     excludeConnection?: ServerConnection,
+    dropMediaCaptions = false,
   ): Promise<tl.TypeUpdates> {
-    const input = this._systemPeerForwardInput(selected)
+    const input = this._systemPeerForwardInput(selected, dropMediaCaptions)
     const sent = this._systemPeers!.makeOutgoing(this._session, resolution, input)
     const source: IMMessage = {
       ...sent,
@@ -3148,15 +3165,19 @@ export class DialogRpc {
 
   private _systemPeerForwardInput(
     selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
+    dropMediaCaptions = false,
   ): IMMessageInput {
     const parts: IMMessageInput['parts'] = []
     const textSources = new Set<string>()
+    const seenMedia = new Set<number>()
     for (const { projected, part } of selected) {
-      if (!textSources.has(projected.source.id)) {
+      const hasMedia = projected.media.length > 0
+      if (part.ordinal === 0 && !textSources.has(projected.source.id) && !(dropMediaCaptions && hasMedia)) {
         textSources.add(projected.source.id)
         parts.push(...projected.source.content.parts.flatMap((item) => item.type === 'text' ? [item] : []))
       }
-      if (part.mediaId === null) continue
+      if (part.mediaId === null || seenMedia.has(part.mediaId)) continue
+      seenMedia.add(part.mediaId)
       const stored = projected.media.find((media) => media.id === part.mediaId)
       const sourcePart = stored && projected.source.content.parts[stored.partIndex]
       if (!stored || sourcePart?.type !== 'media') throw new RpcError(400, 'MEDIA_INVALID')
@@ -7211,6 +7232,88 @@ function makeBotInfo(description: string | undefined): tl.RawBotInfo {
 
 function uniqueChats(chats: tl.TypeChat[]): tl.TypeChat[] {
   return [...new Map(chats.map((chat) => [chat.id, chat])).values()]
+}
+
+interface ForwardTargetGroup {
+  targetId: string
+  projected: ProjectedMessage
+  selectedParts: TlMessagePartRow[]
+  selectedOrdinals: Set<number>
+}
+
+function buildForwardTargets(
+  selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
+  dropMediaCaptions: boolean,
+): {
+  sourceIds: string[]
+  sourceMessages: IMMessage<any>[]
+  requiresCopy: boolean
+} {
+  const groups: ForwardTargetGroup[] = []
+  const byTarget = new Map<string, ForwardTargetGroup>()
+  for (const { projected, part } of selected) {
+    const targetId = projected.source.sourceIds?.[part.ordinal] ?? projected.source.id
+    const key = `${projected.source.id}\u0000${targetId}`
+    let group = byTarget.get(key)
+    if (!group) {
+      group = { targetId, projected, selectedParts: [], selectedOrdinals: new Set() }
+      byTarget.set(key, group)
+      groups.push(group)
+    }
+    if (!group.selectedOrdinals.has(part.ordinal)) {
+      group.selectedOrdinals.add(part.ordinal)
+      group.selectedParts.push(part)
+    }
+  }
+
+  const sourceIds: string[] = []
+  const sourceMessages: IMMessage<any>[] = []
+  let requiresCopy = false
+
+  for (const group of groups) {
+    const { targetId, projected, selectedParts, selectedOrdinals } = group
+    const targetParts = projected.parts.filter((candidate) =>
+      (projected.source.sourceIds?.[candidate.ordinal] ?? projected.source.id) === targetId,
+    )
+    const isPartial = selectedParts.length < targetParts.length
+    const isSplitMessage = projected.parts.length !== targetParts.length
+    const article = isArticleMessage(projected.source)
+    const selectedMediaPartIndices = new Set<number>()
+    for (const part of selectedParts) {
+      if (part.mediaId === null) continue
+      const mediaRow = projected.media.find((entry) => entry.id === part.mediaId)
+      if (mediaRow) selectedMediaPartIndices.add(mediaRow.partIndex)
+    }
+    const stripsCaption = dropMediaCaptions
+      && !article
+      && selectedMediaPartIndices.size > 0
+      && projected.source.content.parts.some((item) => item.type === 'text')
+
+    if (isPartial || stripsCaption) requiresCopy = true
+
+    sourceIds.push(targetId)
+    if (!isPartial && !isSplitMessage && !stripsCaption) {
+      sourceMessages.push(projected.source)
+      continue
+    }
+
+    const slicedParts = projected.source.content.parts.filter((part, partIndex) => {
+      if (part.type === 'media') return selectedMediaPartIndices.has(partIndex)
+      if (!selectedOrdinals.has(0)) return false
+      if (part.type === 'text' && stripsCaption) return false
+      return true
+    })
+
+    sourceMessages.push({
+      ...projected.source,
+      content: {
+        ...projected.source.content,
+        parts: slicedParts.length ? slicedParts : projected.source.content.parts,
+      },
+    })
+  }
+
+  return { sourceIds, sourceMessages, requiresCopy }
 }
 
 function mergeForwardUpdates(payloads: readonly tl.RawUpdates[]): tl.RawUpdates {

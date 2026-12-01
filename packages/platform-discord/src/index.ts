@@ -465,13 +465,14 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
     const source = await this.requireChannel(from.id)
     const target = await this.requireChannel(to.id)
     const output: IMMessage<DiscordMediaLocator>[] = []
-    for (const id of messageIds) {
-      const message = await source.messages.fetch(id)
+    for (const [index, id] of messageIds.entries()) {
       if (!options.dropAuthor && !options.replyToId) {
+        const message = await source.messages.fetch(id)
         output.push(this.mapMessage(await message.forward(target)))
         continue
       }
-      const mapped = this.mapMessage(message)
+      const stored = options.sourceMessages?.[index] as IMMessage<DiscordMediaLocator> | undefined
+      const mapped = stored ?? this.mapMessage(await source.messages.fetch(id))
       const parts: IMMessageInput['parts'] = []
       for (const part of mapped.content.parts) {
         if (part.type === 'text') {
