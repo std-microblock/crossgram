@@ -43,6 +43,13 @@ export class DialogFolderStore {
     return ordered
   }
 
+  /** 读取单个自定义文件夹定义；账号没有这个 `filterId` 时返回 `undefined`。 */
+  async getFilter(platformSessionId: string, filterId: number): Promise<StoredDialogFilter | undefined> {
+    const rows = await this._database.get('mtproto_dialog_filter', { platformSessionId, filterId })
+    const payload = rows[0]?.payload
+    return payload ? payload as unknown as StoredDialogFilter : undefined
+  }
+
   async putFilter(
     platformSessionId: string,
     filterId: number,

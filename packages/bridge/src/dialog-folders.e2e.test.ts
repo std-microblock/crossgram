@@ -1050,4 +1050,86 @@ describe('dialog folders RPC e2e', () => {
       _: 'messages.reorderPinnedDialogs', force: true, folderId: 2, order: [],
     })).rejects.toMatchObject({ code: 400, text: 'FOLDER_ID_INVALID' })
   })
+
+  it('serves a custom folder as its own dialog list', async () => {
+    const ctx = new Context()
+    const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+    await Promise.all(fibers)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    defineModels(ctx)
+    await ctx.database.prepared()
+    disposals.push(async () => {
+      for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
+    })
+    const dialogs = createDialog(
+      new DialogFolderStore(ctx.database), platform, new MessageStore(ctx.database),
+    )
+    const rpcHarness = rpcHarnessFor(dialogs)
+    const groupPeer = { _: 'inputPeerChannel' as const, channelId: peerChannelId('group-a'), accessHash: Long.ONE }
+    const channelPeer = { _: 'inputPeerChannel' as const, channelId: peerChannelId('channel-a'), accessHash: Long.ONE }
+    const peers = (page: any) => page.dialogs.map((dialog: tl.RawDialog) => dialog.peer)
+    const filter = (id: number, extra: Record<string, unknown>) => ({
+      _: 'dialogFilter' as const, id,
+      title: { _: 'textWithEntities' as const, text: `folder-${id}`, entities: [] },
+      pinnedPeers: [], includePeers: [], excludePeers: [],
+      ...extra,
+    })
+    // 先拉一次主列表，让会话的 Telegram id 映射就位（自定义文件夹用 id 描述成员）。
+    await roundTripRpc(rpcHarness, getDialogs())
+
+    // 只勾「群组」：文件夹里只有群。
+    await roundTripRpc(rpcHarness, {
+      _: 'messages.updateDialogFilter', id: 2, filter: filter(2, { groups: true, excludeArchived: true }),
+    })
+    expect(peers(await roundTripRpc(rpcHarness, getDialogs(2)))).toEqual([
+      { _: 'peerChannel', channelId: peerChannelId('group-a') },
+    ])
+
+    // 一个类型都不勾、只给包含列表：只有被包含的会话属于该文件夹。
+    await roundTripRpc(rpcHarness, {
+      _: 'messages.updateDialogFilter', id: 3, filter: filter(3, { includePeers: [channelPeer] }),
+    })
+    expect(peers(await roundTripRpc(rpcHarness, getDialogs(3)))).toEqual([
+      { _: 'peerChannel', channelId: peerChannelId('channel-a') },
+    ])
+
+    // `exclude_read` 只留未读会话。
+    await roundTripRpc(rpcHarness, {
+      _: 'messages.updateDialogFilter',
+      id: 4, filter: filter(4, { excludeRead: true, includePeers: [groupPeer, channelPeer] }),
+    })
+    expect(peers(await roundTripRpc(rpcHarness, getDialogs(4)))).toEqual([
+      { _: 'peerChannel', channelId: peerChannelId('group-a') },
+    ])
+
+    // 未定义的 `folder_id` 与官方一致地报错，而不是静默返回空列表。
+    expect(await roundTripRpc(rpcHarness, getDialogs(5)))
+      .toMatchObject({ _: 'mt_rpc_error', errorCode: 400, errorMessage: 'FOLDER_ID_INVALID' })
+    expect(await roundTripRpc(rpcHarness, { _: 'messages.getPinnedDialogs', folderId: 5 }))
+      .toMatchObject({ _: 'mt_rpc_error', errorCode: 400, errorMessage: 'FOLDER_ID_INVALID' })
+
+    // 客户端用 `messages.getPeerDialogs(inputDialogPeerFolder)` 重建整个文件夹。
+    const refreshed = await roundTripRpc(rpcHarness, {
+      _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeerFolder', folderId: 2 }],
+    })
+    expect(peers(refreshed)).toEqual([{ _: 'peerChannel', channelId: peerChannelId('group-a') }])
+
+    // 置顶会话在该文件夹里置顶返回，并且 `getPinnedDialogs` 只给属于它的置顶。
+    await dialogs.toggleDialogPin({
+      _: 'messages.toggleDialogPin', pinned: true, peer: { _: 'inputDialogPeer', peer: groupPeer },
+    })
+    const firstPage = await roundTripRpc(rpcHarness, getDialogs(2))
+    expect(firstPage.dialogs).toMatchObject([{ pinned: true, peer: { _: 'peerChannel', channelId: peerChannelId('group-a') } }])
+    const pinned = await roundTripRpc(rpcHarness, { _: 'messages.getPinnedDialogs', folderId: 2 })
+    expect(pinned.dialogs).toMatchObject([{ _: 'dialog', pinned: true }])
+    // 其他文件夹的置顶不会漏进来：channel-a 不在 folder 2 里。
+    expect(peers(await roundTripRpc(rpcHarness, { _: 'messages.getPinnedDialogs', folderId: 3 })))
+      .toEqual([])
+
+    // 归档会话默认被 `exclude_archived` 排除。
+    await roundTripRpc(rpcHarness, {
+      _: 'folders.editPeerFolders', folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 1 }],
+    })
+    expect((await roundTripRpc(rpcHarness, getDialogs(2))).dialogs).toEqual([])
+  })
 })
