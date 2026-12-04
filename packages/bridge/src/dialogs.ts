@@ -180,6 +180,21 @@ interface QQGroupMsgMaskPolicy {
   folderId: 0 | 1
 }
 
+/** `dialogFilter` 里按会话类型筛选的四个勾选项（`bots` 属于联系人维度的一个特例）。 */
+interface DialogFilterKinds {
+  contacts: boolean
+  nonContacts: boolean
+  groups: boolean
+  broadcasts: boolean
+  bots: boolean
+}
+
+/** 自定义文件夹的成员判定；`unreadCount` 用于 `excludeRead`，非会话场景传 0 即视为已读。 */
+type DialogFilterMatcher = (
+  conversation: IMConversation,
+  unreadCount: number,
+) => boolean | Promise<boolean>
+
 /** 保留 `metadata` 使内置系统 bot 在加载后仍具备 `bot` 标记与用户名。 */
 function directConversationUser(conversation: IMConversation): IMUser {
   return {
@@ -424,13 +439,20 @@ export class DialogRpc {
       ? undefined
       : this._resolveKnownInputPeer(req.offsetPeer)
     const requestedFolderId = req.folderId
-    if (requestedFolderId !== undefined && requestedFolderId !== 0 && requestedFolderId !== 1) {
+    if (requestedFolderId !== undefined && requestedFolderId < 0) {
       throw new RpcError(400, 'FOLDER_ID_INVALID')
     }
-    const folderId = requestedFolderId as 0 | 1 | undefined
     const archivedPeerIds = await this._dialogFolders?.archivedPeerIds(
       this._session.platformSessionId,
     ) ?? new Set<string>()
+    // `folder_id > 1` 是客户端建的自定义文件夹：它由 `messages.dialogFilters` 下发，
+    // 成员按定义里的包含/排除规则求值；没有对应定义时与官方一致地报错。
+    const customFolderMatches = requestedFolderId !== undefined && requestedFolderId > 1
+      ? await this._customFolderMatcher(requestedFolderId, archivedPeerIds)
+      : undefined
+    const folderId = customFolderMatches
+      ? undefined
+      : requestedFolderId as 0 | 1 | undefined
     // 置顶会话不混入分页流（首屏前置返回或由 getPinnedDialogs 单独拉取）；按置顶数多拉一些，
     // 剔除后仍凑满一页，否则 Android 把短页当作到底、Desktop 遇到全是置顶的空页会停止翻页
     const pinnedPeerIds = new Set(await this._dialogFolders?.pinnedPeerIds(
@@ -443,22 +465,25 @@ export class DialogRpc {
     }
     // Android 拉取全局对话列表时不传 `folder_id`，并期望归档会话带 `dialog.folder_id=1` 一并返回；
     // 若过滤掉会导致单页不满，被客户端误判为已到底而不再翻页。显式传 0/1 时才按文件夹过滤。
-    const unscoped = folderId === undefined
+    const unscoped = folderId === undefined && !customFolderMatches
       ? await this._loadDialogPage(query)
       : undefined
     // QQ 群消息屏蔽可将群移入归档，需始终按实际文件夹扫描；其他平台在无归档覆盖时直接走原生分页。
-    const initialMain = !unscoped && this._platform.platformKind !== 'qq' && folderId === 0 && !archivedPeerIds.size
+    const initialMain = !unscoped && !customFolderMatches
+      && this._platform.platformKind !== 'qq' && folderId === 0 && !archivedPeerIds.size
       ? await this._loadDialogPage(query)
       : undefined
     const needsFolderFiltering = initialMain?.dialogs.some((dialog) =>
       this._effectiveFolderId(dialog.conversation, archivedPeerIds) !== 0)
     const loaded = unscoped ?? (initialMain && !needsFolderFiltering
       ? initialMain
-      : await this._loadDialogFolderPage(query, folderId as 0 | 1, archivedPeerIds))
+      : customFolderMatches
+        ? await this._loadMatchingDialogPage(query, customFolderMatches)
+        : await this._loadDialogFolderPage(query, folderId as 0 | 1, archivedPeerIds))
     const loadMs = performance.now() - loadAt
     // 保持上游顺序以免末尾 offsetPeer 错位
     const folderPinned = pinnedPeerIds.size
-      ? await this._pinnedDialogs(folderId, archivedPeerIds, loaded.dialogs)
+      ? await this._pinnedDialogs(folderId, archivedPeerIds, loaded.dialogs, customFolderMatches)
       : []
     const firstPage = req.offsetPeer._ === 'inputPeerEmpty' && !req.offsetId && !req.offsetDate
     const leadingPinned = firstPage && !req.excludePinned ? folderPinned : []
@@ -608,6 +633,16 @@ export class DialogRpc {
           for (const dialog of loaded) {
             if (this._effectiveFolderId(dialog.conversation, archivedPeerIds) !== requested.folderId) continue
             if (!seen.has(dialog.conversation.id)) selected.push(dialog)
+            seen.add(dialog.conversation.id)
+          }
+        } else if (requested.folderId > 1) {
+          // 自定义文件夹：按定义求值后返回成员，上限一条普通会话页，避免一次灌进整份列表。
+          const matches = await this._customFolderMatcher(requested.folderId, archivedPeerIds)
+          for (const dialog of loaded) {
+            if (selected.length >= 100) break
+            if (seen.has(dialog.conversation.id)) continue
+            if (!await matches(dialog.conversation, dialog.unreadCount)) continue
+            selected.push(dialog)
             seen.add(dialog.conversation.id)
           }
         }
@@ -1907,13 +1942,19 @@ export class DialogRpc {
   }
 
   async getPinnedDialogs(folderId = 0): Promise<tl.messages.RawPeerDialogs> {
-    if (folderId !== 0 && folderId !== 1) throw new RpcError(400, 'FOLDER_ID_INVALID')
     await this._hydratePeers()
-    const archive = folderId === 0 ? await this._archiveFolderDialog() : undefined
     const archivedPeerIds = await this._dialogFolders?.archivedPeerIds(
       this._session.platformSessionId,
     ) ?? new Set<string>()
-    const pinned = await this._pinnedDialogs(folderId, archivedPeerIds)
+    // 负数文件夹不存在；`folder_id > 1` 的自定义文件夹没有定义时，`_customFolderMatcher` 同样报 FOLDER_ID_INVALID。
+    if (folderId < 0) throw new RpcError(400, 'FOLDER_ID_INVALID')
+    const customFolderMatches = folderId > 1
+      ? await this._customFolderMatcher(folderId, archivedPeerIds)
+      : undefined
+    const archive = folderId === 0 ? await this._archiveFolderDialog() : undefined
+    const pinned = await this._pinnedDialogs(
+      customFolderMatches ? undefined : folderId as 0 | 1, archivedPeerIds, [], customFolderMatches,
+    )
     const materialized = await this._materializePeerDialogs(
       pinned, archivedPeerIds, new Set(pinned.map((dialog) => dialog.conversation.id)),
     )
@@ -1963,7 +2004,14 @@ export class DialogRpc {
   private async _reorderPinnedDialogs(
     req: tl.messages.RawReorderPinnedDialogsRequest,
   ): Promise<tl.RawUpdatePinnedDialogs> {
-    if (req.folderId !== 0 && req.folderId !== 1) throw new RpcError(400, 'FOLDER_ID_INVALID')
+    if (req.folderId < 0) throw new RpcError(400, 'FOLDER_ID_INVALID')
+    // 自定义文件夹的置顶排序也要接受：客户端在该文件夹里排序时会带上它的 `folder_id`。
+    const customFolderMatches = req.folderId > 1
+      ? await this._customFolderMatcher(
+        req.folderId,
+        await this._dialogFolders?.archivedPeerIds(this._session.platformSessionId) ?? new Set<string>(),
+      )
+      : undefined
     const folderId = req.folderId as 0 | 1
     // 客户端同步对话时会发送此请求；无存储时没有可排序的置顶，返回错误会让 Android 无限重试
     if (!this._dialogFolders) return { _: 'updatePinnedDialogs', folderId: folderId || undefined, order: [] }
@@ -1975,13 +2023,19 @@ export class DialogRpc {
       return [this._resolvePeer(entry.peer)]
     })
     const archivedPeerIds = await this._dialogFolders.archivedPeerIds(this._session.platformSessionId)
-    const previous = (await this._dialogFolders.pinnedPeerIds(this._session.platformSessionId))
-      .filter((peerId) => this._effectiveFolderId(this._conversation(peerId), archivedPeerIds) === folderId)
+    const pinned = await this._dialogFolders.pinnedPeerIds(this._session.platformSessionId)
+    const previous: string[] = []
+    for (const peerId of pinned) {
+      const matches = customFolderMatches
+        ? await customFolderMatches(this._conversation(peerId), 0)
+        : this._effectiveFolderId(this._conversation(peerId), archivedPeerIds) === folderId
+      if (matches) previous.push(peerId)
+    }
     const next = await this._dialogFolders.reorderPinnedPeers(
       this._session.platformSessionId, order, previous, req.force === true,
     )
     return {
-      _: 'updatePinnedDialogs', folderId: folderId || undefined,
+      _: 'updatePinnedDialogs', folderId: req.folderId || undefined,
       order: [
         ...(folderId === 0 && req.order.some((entry) => entry._ === 'inputDialogPeerFolder')
           ? [{ _: 'dialogPeerFolder' as const, folderId: 1 }]
@@ -1998,6 +2052,7 @@ export class DialogRpc {
     folderId: 0 | 1 | undefined,
     archivedPeerIds: ReadonlySet<string>,
     loaded: readonly IMDialog[] = [],
+    customFolderMatches?: DialogFilterMatcher,
   ): Promise<IMDialog[]> {
     const pinnedPeerIds = await this._dialogFolders?.pinnedPeerIds(this._session.platformSessionId) ?? []
     if (!pinnedPeerIds.length) return []
@@ -2008,14 +2063,19 @@ export class DialogRpc {
         byId.set(dialog.conversation.id, dialog)
       }
     }
-    return pinnedPeerIds.flatMap((peerId) => {
+    const selected: IMDialog[] = []
+    for (const peerId of pinnedPeerIds) {
       const dialog = byId.get(peerId)
-      if (!dialog) return []
-      if (folderId !== undefined && this._effectiveFolderId(dialog.conversation, archivedPeerIds) !== folderId) return []
+      if (!dialog) continue
+      const matches = customFolderMatches
+        ? await customFolderMatches(dialog.conversation, dialog.unreadCount)
+        : folderId === undefined || this._effectiveFolderId(dialog.conversation, archivedPeerIds) === folderId
+      if (!matches) continue
       this._conversations.set(peerId, dialog.conversation)
       this._peerId(peerId)
-      return [dialog]
-    })
+      selected.push(dialog)
+    }
+    return selected
   }
 
   async getContacts(): Promise<tl.contacts.RawContacts> {
@@ -5179,10 +5239,79 @@ export class DialogRpc {
       ?? (archivedPeerIds.has(conversation.id) ? 1 : 0)
   }
 
+  /**
+   * 自定义文件夹（`messages.dialogFilter`）的成员判定。
+   *
+   * 规则与官方一致：`pinnedPeers`/`includePeers` 里的会话无条件属于该文件夹，`excludePeers`
+   * 里的永不属；其余按勾选的联系人/非联系人/群组/频道/Bot 类型筛选，一个都没勾时文件夹只含
+   * 上面两类显式列出的会话（客户端把「只选指定会话」的文件夹就是这种形态）。
+   */
+  private async _customFolderMatcher(
+    folderId: number,
+    archivedPeerIds: ReadonlySet<string>,
+  ): Promise<DialogFilterMatcher> {
+    const filter = await this._dialogFolders?.getFilter(this._session.platformSessionId, folderId)
+    if (!filter) throw new RpcError(400, 'FOLDER_ID_INVALID')
+    const included = new Set([...filter.pinnedPeerIds, ...filter.includePeerIds])
+    const excluded = new Set(filter.excludePeerIds)
+    const kinds: DialogFilterKinds = {
+      contacts: filter.contacts === true,
+      nonContacts: filter.nonContacts === true,
+      groups: filter.groups === true,
+      broadcasts: filter.broadcasts === true,
+      bots: filter.bots === true,
+    }
+    const anyKind = kinds.contacts || kinds.nonContacts || kinds.groups || kinds.broadcasts || kinds.bots
+    return async (conversation, unreadCount) => {
+      if (excluded.has(conversation.id)) return false
+      if (!included.has(conversation.id)) {
+        // 一个类型都没勾时文件夹只有显式包含的会话，不能退化成「全都要」。
+        if (!anyKind) return false
+        if (!this._dialogFilterKindMatches(conversation, kinds)) return false
+      }
+      if (filter.excludeArchived === true
+        && this._effectiveFolderId(conversation, archivedPeerIds) === 1) return false
+      if (filter.excludeRead === true && unreadCount <= 0) return false
+      if (filter.excludeMuted === true) {
+        const settings = await this._peerNotifySettings(conversation.id)
+        if ((settings.muteUntil ?? 0) > Math.floor(Date.now() / 1000)) return false
+      }
+      return true
+    }
+  }
+
+  private _dialogFilterKindMatches(
+    conversation: import('./platform.js').IMConversation,
+    kinds: DialogFilterKinds,
+  ): boolean {
+    if (conversation.kind === 'direct') {
+      const isBot = conversation.metadata?.bot === true
+        || this._platformUsers.get(conversation.id)?.metadata?.bot === true
+      if (isBot) return kinds.bots
+      return this._contactUserIds.has(conversation.id) ? kinds.contacts : kinds.nonContacts
+    }
+    if (conversation.kind === 'channel') return conversation.parentId === undefined
+      ? kinds.broadcasts : kinds.groups
+    if (conversation.kind === 'group') {
+      // 平台把广播频道也报成 group 时按 `metadata.broadcast` 区分。
+      return conversation.metadata?.broadcast === true ? kinds.broadcasts : kinds.groups
+    }
+    return false
+  }
+
   private async _loadDialogFolderPage(
     query: { limit?: number, afterId?: string },
     folderId: 0 | 1,
     archivedPeerIds: ReadonlySet<string>,
+  ): Promise<IMDialogPage> {
+    return this._loadMatchingDialogPage(query, (conversation) =>
+      this._effectiveFolderId(conversation, archivedPeerIds) === folderId)
+  }
+
+  /** 按谓词扫描上游会话分页；`countAll` 的平台（QQ）需要数完全部会话才能给出文件夹总数。 */
+  private async _loadMatchingDialogPage(
+    query: { limit?: number, afterId?: string },
+    matches: (conversation: import('./platform.js').IMConversation, unreadCount: number) => boolean | Promise<boolean>,
   ): Promise<IMDialogPage> {
     const limit = Math.max(1, query.limit ?? 100)
     const selected: IMDialog[] = []
@@ -5202,10 +5331,12 @@ export class DialogRpc {
         break
       }
       scanned += page.dialogs.length
-      const matches = page.dialogs.filter((dialog) =>
-        this._effectiveFolderId(dialog.conversation, archivedPeerIds) === folderId)
-      matching += matches.length
-      if (selected.length < limit) selected.push(...matches.slice(0, limit - selected.length))
+      const matched: IMDialog[] = []
+      for (const dialog of page.dialogs) {
+        if (await matches(dialog.conversation, dialog.unreadCount)) matched.push(dialog)
+      }
+      matching += matched.length
+      if (selected.length < limit) selected.push(...matched.slice(0, limit - selected.length))
       const lastId = page.dialogs.at(-1)!.conversation.id
       const hasMore = Boolean(page.nextCursor)
         || (page.total !== undefined && scanned < page.total)
