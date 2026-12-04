@@ -72,6 +72,7 @@ import {
   ActiveSessionStore, createAuthorizationReservationQueue, registerActiveSessionRpc,
 } from './active-sessions.js'
 import { MtprotoBridgeService, type BridgeSessionState } from './bridge-service.js'
+import { VirtualForwardSources } from './virtual-forward.js'
 import { BridgeManagementError, BridgeManagementService } from './management-service.js'
 import { registerGroupFilesMiniApp } from './group-files-miniapp.js'
 import { MessageProjectionPipeline } from './message-projection.js'
@@ -90,6 +91,7 @@ export * from './postgres-search.js'
 export * from './detached-message-projection.js'
 export * from './message-store.js'
 export * from './message-actions.js'
+export * from './virtual-forward.js'
 export * from './platform-manager.js'
 export * from './upload-manager.js'
 export * from './update-manager.js'
@@ -242,6 +244,9 @@ export const Config = z.object({
 
 export function apply(ctx: Context, config: BridgeConfig = {}): void {
   const generation = {}
+  // 合成 peer（例如合并转发的聊天记录）的转发内容来源；插件注册后，各会话的
+  // `DialogRpc` 共用同一个注册表。
+  const virtualForward = new VirtualForwardSources()
   const platforms = new IMPlatformService(ctx)
   const stickerProviders = new IMStickerService(ctx)
   const resources = new TelegramResourceService(ctx)
@@ -623,6 +628,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     () => { void scheduledDispatcher?.rescan() },
     conversationMembers,
     linkPreviews,
+    virtualForward,
   )
   const requireBridgeSession: typeof resolveBridgeSession = async (rpcContext, ...rest) => {
     const state = await resolveBridgeSession(rpcContext, ...rest)
@@ -654,7 +660,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     })
     return () => scheduledDispatcher!.stop()
   }, 'mtproto-bridge.scheduled-messages')
-  new MtprotoBridgeService(ctx, requireBridgeSession, dcId)
+  new MtprotoBridgeService(ctx, requireBridgeSession, dcId, virtualForward)
   registerGroupFilesMiniApp(ctx, platforms, requireBridgeSession, config.groupFilesMiniApp)
 
   const reserveAuthorization = createAuthorizationReservationQueue()
@@ -1795,6 +1801,7 @@ export function createSessionResolver(
   onScheduledChange?: () => void,
   conversationMembers?: ConversationMemberStore,
   linkPreviews?: LinkPreviewService,
+  virtualForward?: VirtualForwardSources,
 ) {
   const projection = messageProjection ?? new MessageProjectionPipeline(ctx)
   const loading = new Map<string, Promise<BridgeSessionState>>()
@@ -1865,6 +1872,10 @@ export function createSessionResolver(
       dialogFolders,
       systemPeers,
       messageProjection: projection,
+      // 合成 peer 的解析绑定到本会话的状态，注册表本身保持无状态。
+      virtualForward: virtualForward && {
+        resolve: (fromPeer, messageIds) => virtualForward.resolve(state, fromPeer, messageIds),
+      },
       sendEchoes,
       scheduled,
       onScheduledChange,
