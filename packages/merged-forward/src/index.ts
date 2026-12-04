@@ -10,6 +10,8 @@ import {
   type IMMessageSnapshot,
   type MessageProjectionInput,
   type MessageProjectionResult,
+  type VirtualForwardContent,
+  type VirtualForwardMessage,
 } from '@mtproto-relay/bridge'
 import { RpcError, type ServerRpcContext } from '@mtproto-relay/mtproto'
 
@@ -377,6 +379,46 @@ export class MergedForwardProjection {
     return next()
   }
 
+  /**
+   * 客户端在聊天记录里点「转发」时给出的内容。
+   *
+   * 聊天记录是合成 peer：它的消息只按需投影出来，从未落库，所以 `forwardMessages`
+   * 找不到来源会直接报 `PEER_ID_INVALID`，客户端只能把本地占位画成发送失败。这里把
+   * 选中的归档消息原样交给 bridge 按复制语义重发。
+   */
+  async forwardContent(
+    state: BridgeSessionState,
+    fromPeer: tl.TypeInputPeer,
+    messageIds: readonly number[],
+  ): Promise<VirtualForwardContent | undefined> {
+    if (fromPeer._ !== 'inputPeerChat') return
+    const record = await this.lookup(state, fromPeer.chatId)
+    if (!record) return
+    const snapshots = await this.loadSnapshots(state, record)
+    const ranks = transcriptRanks(snapshots)
+    const byRank = new Map<number, IMMessageSnapshot>()
+    for (const snapshot of snapshots) byRank.set(ranks.get(snapshot.id) ?? 0, snapshot)
+    // 只有真正投影出来的消息才能转发：客户端缓存的旧 ID 不该被当成某条消息。
+    const projected = await this.materialize(state, record)
+    const rendered = new Set(projected.messages.map((message) => message.id))
+    // 适配器在 locator 里留了归档来源会话时就用它，否则退回转发自身的标识。
+    const conversation = { id: archivedConversationId(record.bundle.locator) ?? record.bundle.id }
+    const messages: VirtualForwardMessage[] = []
+    for (const tlId of messageIds) {
+      const rank = transcriptMessageRank(tlId)
+      const snapshot = rank === undefined ? undefined : byRank.get(rank)
+      // 不是这份聊天记录里的消息：聊天记录是只读的，不能假装转发成功。
+      if (!snapshot || !rendered.has(tlId)) throw new RpcError(400, 'MSG_ID_INVALID')
+      // 一条归档消息会拆成多个 part，一起选中时只复制一次。
+      if (messages.some((entry) => entry.sourceId === snapshot.id)) continue
+      messages.push({
+        sourceId: snapshot.id,
+        source: { ...snapshot, conversationId: conversation.id },
+      })
+    }
+    return messages.length ? { conversation, messages } : undefined
+  }
+
   makeLink(record: BundleRecord, messageId?: number): string {
     return `https://t.me/bridgebundle_${record.chatId}${messageId ? `/${messageId}` : ''}`
   }
@@ -631,6 +673,9 @@ export function apply(ctx: Context): void {
     return result
   } as never, { prepend: true })
   ctx.effect(() => () => projection.clear(), 'mergedForward.clear')
+  ctx.effect(() => ctx.mtprotoBridge.registerForwardSource({
+    resolve: (state, fromPeer, messageIds) => projection.forwardContent(state, fromPeer, messageIds),
+  }), 'mergedForward.forwardSource')
 }
 
 async function routeMergedForwardRpc(
@@ -975,6 +1020,20 @@ const TRANSCRIPT_MESSAGE_ID_STRIDE = 1000
 /** 按归档时间序分配消息 ID，满足客户端用 `offset_id`/`max_id`/`min_id` 游标分页及同秒消息排序。 */
 export function transcriptMessageId(rank: number, ordinal: number): number {
   return TRANSCRIPT_MESSAGE_ID_BASE + rank * TRANSCRIPT_MESSAGE_ID_STRIDE + ordinal
+}
+
+/** 聊天记录消息 ID 对应的归档序号；不是聊天记录里的 ID 时返回 `undefined`。 */
+export function transcriptMessageRank(messageId: number): number | undefined {
+  const offset = messageId - TRANSCRIPT_MESSAGE_ID_BASE
+  if (!Number.isSafeInteger(offset) || offset < 0) return
+  return Math.floor(offset / TRANSCRIPT_MESSAGE_ID_STRIDE)
+}
+
+/** 适配器在 bundle locator 里记下的归档来源会话。 */
+function archivedConversationId(locator: unknown): string | undefined {
+  if (!locator || typeof locator !== 'object') return
+  const value = (locator as { conversationId?: unknown }).conversationId
+  return typeof value === 'string' && value ? value : undefined
 }
 
 function chronologicalSnapshots(snapshots: readonly IMMessageSnapshot[]): IMMessageSnapshot[] {

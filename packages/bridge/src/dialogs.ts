@@ -51,6 +51,7 @@ import {
 import type { MessageProjectionPipeline } from './message-projection.js'
 import type { SendEchoes } from './send-echoes.js'
 import type { SpeechPipeline } from './speech.js'
+import type { VirtualForwardContent, VirtualForwardResolver } from './virtual-forward.js'
 import { convertRichMessage, markdownRichMessage, type RichMediaReference, type ResolvedRichMedia } from './rich-message.js'
 
 type GetDialogsRequest = tl.messages.RawGetDialogsRequest
@@ -303,6 +304,8 @@ export interface DialogRpcOptions {
   conversationMembers?: ConversationMemberStore
   /** Builds Telegram link previews for messages whose text carries a bare URL. */
   linkPreviews?: LinkPreviewService
+  /** Content of peers the relay projects instead of storing, e.g. merged-forward transcripts. */
+  virtualForward?: VirtualForwardResolver
 }
 
 export class DialogRpc {
@@ -378,6 +381,7 @@ export class DialogRpc {
   private readonly _onScheduledChange?: () => void
   private readonly _conversationMembers?: ConversationMemberStore
   private readonly _linkPreviews?: LinkPreviewService
+  private readonly _virtualForward?: VirtualForwardResolver
 
   constructor(
     private readonly _platform: IMPlatform<any>,
@@ -390,7 +394,7 @@ export class DialogRpc {
       onLocalEvent, authKeyId, onTrace, drafts, onDraftUpdate,
       notificationSettings, authenticatedSelfId, blockedPeers, dialogFolders,
       systemPeers, messageProjection, sendEchoes, scheduled, onScheduledChange,
-      conversationMembers, linkPreviews,
+      conversationMembers, linkPreviews, virtualForward,
     } = options
     this._uploads = uploads
     this._onTransferProgress = onTransferProgress
@@ -414,6 +418,7 @@ export class DialogRpc {
     this._onScheduledChange = onScheduledChange
     this._conversationMembers = conversationMembers
     this._linkPreviews = linkPreviews
+    this._virtualForward = virtualForward
     this._actions = new PlatformMessageActions(_platform, _session)
     // 有 `MessageStore` 时淘汰旧条目并由数据库兜底；无存储模式不可淘汰，避免重用已分配的 ID。
     const messageIndexLimit = store ? MAX_CACHED_MESSAGE_INDEX_ENTRIES : Number.POSITIVE_INFINITY
@@ -3154,38 +3159,56 @@ export class DialogRpc {
     await this._hydratePeers()
     const toId = this._resolveMessageTarget(req.toPeer, req.replyTo)
     this._assertWritableConversation(toId)
+    // 合成 peer（合并转发的聊天记录就是其中一种）的消息没有落库，`_resolvePeer`
+    // 认不出来。先问投影它的插件要存档内容，拿到就按复制语义转发。
+    const virtual = req.fromPeer._ === 'inputPeerEmpty'
+      ? undefined
+      : await this._virtualForward?.resolve(req.fromPeer, req.id)
     let fromId = req.fromPeer._ === 'inputPeerEmpty'
       ? undefined
-      : this._resolvePeer(req.fromPeer)
+      : virtual ? virtual.conversation.id : this._resolvePeer(req.fromPeer)
     const selected: Array<{ projected: ProjectedMessage, part: TlMessagePartRow }> = []
-    for (const tlId of req.id) {
-      const projected = await this._store.findProjectedByTlId(
-        this._session.platformSessionId,
-        tlId,
-        fromId,
-        fromId === undefined ? 'direct' : undefined,
-      )
-      if (!projected) throw new RpcError(400, 'MSG_ID_INVALID')
-      if (fromId === undefined) {
-        fromId = projected.source.conversationId
-      } else if (projected.source.conversationId !== fromId) {
-        throw new RpcError(400, 'MSG_ID_INVALID')
+    if (virtual) {
+      if (!virtual.messages.length) throw new RpcError(400, 'MSG_ID_INVALID')
+    } else {
+      for (const tlId of req.id) {
+        const projected = await this._store.findProjectedByTlId(
+          this._session.platformSessionId,
+          tlId,
+          fromId,
+          fromId === undefined ? 'direct' : undefined,
+        )
+        if (!projected) throw new RpcError(400, 'MSG_ID_INVALID')
+        if (fromId === undefined) {
+          fromId = projected.source.conversationId
+        } else if (projected.source.conversationId !== fromId) {
+          throw new RpcError(400, 'MSG_ID_INVALID')
+        }
+        const part = projected.parts.find((candidate) => candidate.tlMessageId === tlId)
+        if (!part) throw new RpcError(400, 'MSG_ID_INVALID')
+        selected.push({ projected, part })
       }
-      const part = projected.parts.find((candidate) => candidate.tlMessageId === tlId)
-      if (!part) throw new RpcError(400, 'MSG_ID_INVALID')
-      selected.push({ projected, part })
     }
     if (!fromId) throw new RpcError(400, 'MSG_ID_INVALID')
     const systemPeer = await this._systemPeers?.resolve(this._session, toId)
     if (systemPeer) {
       return this._forwardToSystemPeer(
-        systemPeer, selected, req.randomId, excludeConnection, Boolean(req.dropMediaCaptions),
+        systemPeer,
+        virtual
+          ? this._virtualForwardInput(virtual, Boolean(req.dropMediaCaptions))
+          : this._systemPeerForwardInput(selected, Boolean(req.dropMediaCaptions)),
+        req.randomId, excludeConnection,
       )
     }
     // 一条平台多图消息会被投影成多条 Telegram 相册消息；需按物理消息去重合并，避免重复转发或错误触发合并转发。
-    const { sourceIds, sourceMessages, requiresCopy } = buildForwardTargets(
-      selected, Boolean(req.dropMediaCaptions),
-    )
+    // 合成 peer 没有平台消息可以原生转发，永远走复制。
+    const { sourceIds, sourceMessages, requiresCopy } = virtual
+      ? {
+          sourceIds: virtual.messages.map((message) => message.sourceId),
+          sourceMessages: virtual.messages.map((message) => message.source),
+          requiresCopy: true,
+        }
+      : buildForwardTargets(selected, Boolean(req.dropMediaCaptions))
     let forwarded: IMMessage<any>[]
     try {
       forwarded = await this._actions.forward(
@@ -3245,12 +3268,10 @@ export class DialogRpc {
 
   private async _forwardToSystemPeer(
     resolution: SystemPeerResolution,
-    selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
+    input: IMMessageInput,
     randomIds: Long[],
     excludeConnection?: ServerConnection,
-    dropMediaCaptions = false,
   ): Promise<tl.TypeUpdates> {
-    const input = this._systemPeerForwardInput(selected, dropMediaCaptions)
     const sent = this._systemPeers!.makeOutgoing(this._session, resolution, input)
     const source: IMMessage = {
       ...sent,
@@ -3301,6 +3322,37 @@ export class DialogRpc {
       if (!stored || sourcePart?.type !== 'media') throw new RpcError(400, 'MEDIA_INVALID')
       parts.push({ type: 'media', media: this._mediaInputFromOrigin(sourcePart.media) })
     }
+    return { parts }
+  }
+
+  /**
+   * 合成 peer 的内容按复制语义变成一条发送内容。贴纸、卡片这类合成 peer 才有
+   * 原样重发能力的部件留给适配器的复制转发去处理，这里只覆盖文本与媒体。
+   */
+  private _virtualForwardInput(
+    content: VirtualForwardContent,
+    dropMediaCaptions: boolean,
+  ): IMMessageInput {
+    const parts: IMMessageInput['parts'] = []
+    for (const { source } of content.messages) {
+      const media = source.content.parts.filter((part) => part.type === 'media')
+      if (!(dropMediaCaptions && media.length)) {
+        for (const part of source.content.parts) {
+          // 卡片与嵌套转发只有一句可读的标题，复制成文本比丢掉更接近原意。
+          if (part.type === 'card' || part.type === 'message-bundle') {
+            const text = messagePartText(part)
+            if (text) parts.push({ type: 'text', text })
+            continue
+          }
+          if (part.type === 'text') parts.push({ ...part })
+        }
+      }
+      for (const part of media) {
+        if (part.type !== 'media') continue
+        parts.push({ type: 'media', media: this._mediaInputFromOrigin(part.media) })
+      }
+    }
+    if (!parts.length) throw new RpcError(400, 'MESSAGE_FORWARD_FORBIDDEN')
     return { parts }
   }
 

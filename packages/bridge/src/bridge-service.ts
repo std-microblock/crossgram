@@ -4,6 +4,7 @@ import type { DialogRpc } from './dialogs.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
 import type { StickerRpc } from './sticker-rpc.js'
 import type { MessageProjectionPipeline } from './message-projection.js'
+import { VirtualForwardSources, type VirtualForwardSource } from './virtual-forward.js'
 
 export interface BridgeSessionState {
   generation: object
@@ -28,11 +29,18 @@ export class MtprotoBridgeService extends Service {
     private readonly _resolveSession: BridgeSessionResolver,
     /** Data centre this bridge advertises for its own synthetic media locations. */
     readonly dcId = 1,
+    /** Peers the relay only projects, so plugins can make their messages forwardable. */
+    readonly virtualForward = new VirtualForwardSources(),
   ) {
     super(ctx, 'mtprotoBridge')
   }
 
   resolveSession(rpc: ServerRpcContext): Promise<BridgeSessionState> {
     return this._resolveSession(rpc)
+  }
+
+  /** Register forwarded content for a peer this plugin projects instead of the platform. */
+  registerForwardSource(source: VirtualForwardSource): () => void {
+    return this.virtualForward.register(source)
   }
 }
