@@ -14,6 +14,7 @@ import { DialogFolderStore } from './dialog-folders.js'
 import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
+import { MUTE_FOREVER, NotificationSettingsStore } from './notification-settings.js'
 import type { IMDialog, IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness, type CordisRpcTestHarness } from './rpc-test-harness.js'
 
@@ -742,7 +743,7 @@ describe('dialog folders RPC e2e', () => {
     expect(archiveDialogs.dialogs).toEqual([])
   })
 
-  it('uses QQ group masks as transient folder overrides from the first query', async () => {
+  it('seeds folder placement from QQ group masks and keeps later archive moves', async () => {
     const ctx = new Context()
     const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
     await Promise.all(fibers)
@@ -760,8 +761,10 @@ describe('dialog folders RPC e2e', () => {
       { conversation: { id: 'mask-unspecified', kind: 'group', title: 'Unspecified', metadata: { qqGroupMsgMask: 0 } }, unreadCount: 0 },
       { conversation: { id: 'mask-shield', kind: 'group', title: 'Shield', metadata: { qqGroupMsgMask: 3 } }, unreadCount: 0 },
     ]
+    const maskWrites: Array<{ conversationId: string, mask: number }> = []
     const targetPlatform: IMPlatform = {
       ...platform,
+      platformKind: 'qq',
       async getDialogs(_session, query) {
         const start = query?.afterId
           ? maskedDialogs.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
@@ -770,6 +773,12 @@ describe('dialog folders RPC e2e', () => {
         return { dialogs: maskedDialogs.slice(Math.max(0, start), Math.max(0, start) + limit), total: maskedDialogs.length }
       },
       async getHistory() { return { messages: [] } },
+      // QQ 侧真的改了群助手收纳状态，下一次拉列表会带回新的 mask。
+      async setConversationNotificationMask(_session, conversationId, mask) {
+        maskWrites.push({ conversationId, mask })
+        const dialog = maskedDialogs.find((entry) => entry.conversation.id === conversationId)
+        if (dialog) dialog.conversation.metadata = { qqGroupMsgMask: mask }
+      },
     }
     const folders = new DialogFolderStore(ctx.database)
     const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
@@ -779,8 +788,8 @@ describe('dialog folders RPC e2e', () => {
     const ids = (result: any) => result.dialogs.map((dialog: tl.RawDialog) =>
       (dialog.peer as tl.RawPeerChannel).channelId)
 
-    const initialMain = await roundTripRpc(rpcHarness, getDialogs(0))
-    expect(ids(initialMain)).toEqual([
+    // mask 是初始来源：群助手（2）进归档，其余留主列表。
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(0)))).toEqual([
       peerChannelId('mask-notify'), peerChannelId('mask-receive'),
       peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
     ])
@@ -794,28 +803,116 @@ describe('dialog folders RPC e2e', () => {
       folderPeers: [
         { _: 'inputFolderPeer', peer: peer('mask-notify'), folderId: 1 },
         { _: 'inputFolderPeer', peer: peer('mask-assistant'), folderId: 0 },
-        { _: 'inputFolderPeer', peer: peer('mask-receive'), folderId: 1 },
-        { _: 'inputFolderPeer', peer: peer('mask-unspecified'), folderId: 1 },
-        { _: 'inputFolderPeer', peer: peer('mask-shield'), folderId: 1 },
       ],
     })
-    const main = await roundTripRpc(rpcHarness, getDialogs(0))
-    expect(ids(main)).toEqual([peerChannelId('mask-notify'), peerChannelId('mask-receive')])
-    const archive = await roundTripRpc(rpcHarness, getDialogs(1))
-    expect(ids(archive)).toEqual([
-      peerChannelId('mask-assistant'), peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+    // 归档 mask 1 的群要进归档；取消归档 mask 2 的群会写回 NOTIFY 并留在主列表。
+    expect(maskWrites).toEqual([
+      { conversationId: 'mask-notify', mask: 2 },
+      { conversationId: 'mask-assistant', mask: 1 },
     ])
-    expect(archive.dialogs[0]).toMatchObject({ folderId: 1 })
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(0)))).toEqual([
+      peerChannelId('mask-assistant'), peerChannelId('mask-receive'),
+      peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+    ])
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(1)))).toEqual([peerChannelId('mask-notify')])
 
-    const peerMain = await roundTripRpc(rpcHarness, {
+    // QQ 侧稍后把同一个群的 mask 刷回 RECEIVE（群里被移出群助手、群资料刷新），
+    // 已归档的群不能被扔回主列表——这是「归档几小时后自己出来」的主线。
+    maskedDialogs[0]!.conversation.metadata = { qqGroupMsgMask: 4 }
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(0)))).toEqual([
+      peerChannelId('mask-assistant'), peerChannelId('mask-receive'),
+      peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+    ])
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(1)))).toEqual([peerChannelId('mask-notify')])
+
+    // 归档记录是持久状态：换一个进程重新读仍然在归档里。
+    const resumed = rpcHarnessFor(createDialog(folders, targetPlatform))
+    expect(ids(await roundTripRpc(resumed, getDialogs(1)))).toEqual([peerChannelId('mask-notify')])
+    const peerMain = await roundTripRpc(resumed, {
       _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeerFolder', folderId: 0 }],
     })
-    expect(ids(peerMain)).toEqual([peerChannelId('mask-notify'), peerChannelId('mask-receive')])
-    const peerArchive = await roundTripRpc(rpcHarness, {
+    expect(ids(peerMain)).toEqual([
+      peerChannelId('mask-assistant'), peerChannelId('mask-receive'),
+      peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+    ])
+    const peerArchive = await roundTripRpc(resumed, {
       _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeerFolder', folderId: 1 }],
     })
     expect(peerArchive.dialogs).toHaveLength(1)
     expect(peerArchive.dialogs[0]).toMatchObject({ _: 'dialogFolder', folder: { id: 1 } })
+  })
+
+  it('keeps an archived QQ group in the assistant mask when Telegram muting changes', async () => {
+    const ctx = new Context()
+    const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+    await Promise.all(fibers)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    defineModels(ctx)
+    await ctx.database.prepared()
+    disposals.push(async () => {
+      for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
+    })
+
+    const group: IMDialog['conversation'] = {
+      id: 'mute-group', kind: 'group', title: 'Mute group', metadata: { qqGroupMsgMask: 1 },
+    }
+    const maskWrites: number[] = []
+    const targetPlatform: IMPlatform = {
+      ...platform,
+      platformKind: 'qq',
+      async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
+      async getHistory() { return { messages: [] } },
+      async setConversationNotificationMask(_session, _conversationId, mask) {
+        maskWrites.push(mask)
+        group.metadata = { qqGroupMsgMask: mask }
+      },
+    }
+    const folders = new DialogFolderStore(ctx.database)
+    const dialogs = new DialogRpc(targetPlatform, session, undefined, {
+      dcId: 1,
+      dialogFolders: folders,
+      notificationSettings: new NotificationSettingsStore(ctx.database, true),
+    } as any)
+    const rpcHarness = rpcHarnessFor(dialogs)
+    rpcHarness.register('account.updateNotifySettings', async (_context, request) => {
+      await dialogs.updateNotifySettings(request as tl.account.RawUpdateNotifySettingsRequest)
+      return { _: 'boolTrue' }
+    })
+    const ids = (result: any) => result.dialogs.map((dialog: tl.RawDialog) =>
+      (dialog.peer as tl.RawPeerChannel).channelId)
+    const groupPeer = {
+      _: 'inputPeerChannel' as const, channelId: peerChannelId('mute-group'), accessHash: Long.ONE,
+    }
+    const notifySettings = (muteUntil: number) => ({
+      _: 'account.updateNotifySettings' as const,
+      peer: { _: 'inputNotifyPeer' as const, peer: groupPeer },
+      settings: { _: 'inputPeerNotifySettings' as const, muteUntil },
+    })
+
+    await roundTripRpc(rpcHarness, getDialogs(0))
+    await roundTripRpc(rpcHarness, {
+      _: 'folders.editPeerFolders',
+      folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 1 }],
+    })
+    expect(maskWrites).toEqual([2])
+
+    // Telegram 里给已归档的群开/关静音，都不能把 QQ 的群助手收纳改成 RECEIVE/NOTIFY，
+    // 否则群助手一松手，客户端下次拉列表就会把它挪回主列表。
+    await roundTripRpc(rpcHarness, notifySettings(MUTE_FOREVER))
+    expect(maskWrites).toEqual([2])
+    await roundTripRpc(rpcHarness, notifySettings(0))
+    expect(maskWrites).toEqual([2])
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(1)))).toEqual([peerChannelId('mute-group')])
+
+    // 取消归档之后静音同步照旧：静音写 RECEIVE，取消静音写 NOTIFY。
+    await roundTripRpc(rpcHarness, {
+      _: 'folders.editPeerFolders',
+      folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 0 }],
+    })
+    expect(maskWrites).toEqual([2, 1])
+    expect(ids(await roundTripRpc(rpcHarness, getDialogs(0)))).toEqual([peerChannelId('mute-group')])
+    await roundTripRpc(rpcHarness, notifySettings(MUTE_FOREVER))
+    expect(maskWrites).toEqual([2, 1, 4])
   })
 
   it('pins dialogs through TL, keeps them out of paginated pages, and survives restarts', async () => {
