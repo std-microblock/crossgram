@@ -218,7 +218,13 @@ const QQ_GROUP_MSG_MASK = {
   RECEIVE: 4,
 } as const
 
-/** QQ 群消息提醒策略映射：`NOTIFY` 留主列表，`ASSISTANT` 进归档，`RECEIVE` 留主列表且静音；其余保持本地状态。 */
+/**
+ * QQ 群消息提醒策略映射：`NOTIFY` 留主列表，`ASSISTANT`（群助手）进归档，`RECEIVE`
+ * 留主列表且静音；`UNSPECIFIED`/`SHIELD` 保持本地状态。
+ *
+ * 这里只是会话位置的**初始来源**，不是权威：用户在 Telegram 里归档/取消归档会写
+ * `mtproto_dialog_folder_peer`，那之后由记录决定（见 `_effectiveFolderId`）。
+ */
 const QQ_GROUP_MSG_MASK_POLICIES: Readonly<Record<number, QQGroupMsgMaskPolicy>> = {
   [QQ_GROUP_MSG_MASK.NOTIFY]: { muteUntil: 0, folderId: 0 },
   [QQ_GROUP_MSG_MASK.ASSISTANT]: { muteUntil: MUTE_FOREVER, folderId: 1 },
@@ -5235,8 +5241,12 @@ export class DialogRpc {
     conversation: import('./platform.js').IMConversation,
     archivedPeerIds: ReadonlySet<string>,
   ): 0 | 1 {
-    return qqGroupMsgMaskPolicy(conversation)?.folderId
-      ?? (archivedPeerIds.has(conversation.id) ? 1 : 0)
+    // 显式归档优先：库里有归档记录就算归档，QQ 消息设置只在没有记录时决定位置。
+    // 反过来（mask 优先）会让归档变成一阵风：归档时 QQ 侧 mask 还没载入、写回失败，
+    // 或者被群资料刷新覆盖成 1/4，此后任意一次拉列表都会把群扔回主列表，而且归档记录
+    // 再也不生效——表现就是「归档了，几小时后自己出来，之后再也归档不进去」。
+    if (archivedPeerIds.has(conversation.id)) return 1
+    return qqGroupMsgMaskPolicy(conversation)?.folderId ?? 0
   }
 
   /**
@@ -6836,7 +6846,7 @@ export class DialogRpc {
     await this._notificationSettings?.update(
       this._session.platformSessionId, target, req.settings,
     )
-    // 将静音状态反向同步为 QQ 群消息提醒策略（仅写回 `NOTIFY`/`RECEIVE`，不写回 `ASSISTANT`/`SHIELD`）。
+    // 将静音状态反向同步为 QQ 群消息提醒策略（仅写回 `ASSISTANT`/`NOTIFY`/`RECEIVE`，不写回 `SHIELD`）。
     if (target.type === 'peer') {
       await this._syncQqGroupMsgMask(target.peerId, req.settings.muteUntil)
     }
@@ -6848,8 +6858,15 @@ export class DialogRpc {
     if (conversation?.kind !== 'group') return
     if (typeof conversation.metadata?.qqGroupMsgMask !== 'number') return
     if (!this._platform.setConversationNotificationMask) return
+    // 已归档的群只能停在 `ASSISTANT`：静音写 `RECEIVE`、取消静音写 `NOTIFY` 都会把它
+    // 顶出群助手，客户端下次拉列表就把它挪回主列表（「改通知设置后归档没了」）。
+    const archived = await this._dialogFolders?.archivedPeerIds(this._session.platformSessionId)
+    const isArchived = archived?.has(peerId) ?? false
     const isMuted = muteUntil !== undefined && muteUntil !== 0
-    const mask = isMuted ? QQ_GROUP_MSG_MASK.RECEIVE : QQ_GROUP_MSG_MASK.NOTIFY
+    const mask = isArchived
+      ? QQ_GROUP_MSG_MASK.ASSISTANT
+      : isMuted ? QQ_GROUP_MSG_MASK.RECEIVE : QQ_GROUP_MSG_MASK.NOTIFY
+    if (conversation.metadata.qqGroupMsgMask === mask) return
     try {
       await this._platform.setConversationNotificationMask(this._session, peerId, mask)
       this._conversations.set(peerId, {
