@@ -16,7 +16,7 @@ export interface QQMediaLocator {
   md5?: string
   sha?: string
   sha3?: string
-  /** 前 10 MiB 的 MD5，解析私聊文件 CDN 直链时必填。 */
+  /** 前 10 MiB 的 MD5；解析私聊离线文件直链优先使用它，缺失时回退到 `fileSubId` 或 `md5`。 */
   file10MMd5?: string
   /** QQ 原始 CDN URL；bridge 协议 v15 可直接替换其中过期的 RKey。 */
   originImageUrl?: string

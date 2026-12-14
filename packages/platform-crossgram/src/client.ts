@@ -2193,6 +2193,7 @@ const RETRYABLE_DIRECT_URL_RETCODE = /"retcode"\s*:\s*-28030\b/u
 function directUrlIdentity(locator: QQMediaLocator): string {
   return JSON.stringify([
     locator.chatType, locator.peerUid, locator.fileUuid ?? '', locator.file10MMd5 ?? '',
+    locator.fileSubId ?? '', locator.fileBizId ?? null,
     locator.videoCodecFormat ?? null, locator.originImageUrl ?? '', locator.imageSpec ?? null,
     locator.avatarUin ?? '',
     locator.avatarUrl ?? '',

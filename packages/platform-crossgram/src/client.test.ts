@@ -1217,6 +1217,35 @@ describe('QQNTClient streaming transport', () => {
     expect(second.toString()).toBe('efgh')
   })
 
+  it('forwards fileSubId and fileBizId and isolates direct-URL cache keys by them', async () => {
+    const requests: Array<Record<string, unknown>> = []
+    const fetch = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'http://bridge.invalid/v1/files/direct-url') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        requests.push(body)
+        return new Response(JSON.stringify({
+          url: `http://cdn.qq.example/${String(body.fileSubId)}`, expiresAt: Date.now() + 60_000,
+        }), { headers: { 'content-type': 'application/json' } })
+      }
+      if (url === 'http://cdn.qq.example/sub-a') return new Response('aaaa')
+      if (url === 'http://cdn.qq.example/sub-b') return new Response('bbbb')
+      return new Response('unexpected', { status: 500 })
+    })
+    const client = new QQNTClient({ endpoint: 'http://bridge.invalid/v1', fetch })
+    const base = {
+      messageId: 'mf-file', elementId: 'mf-elem', chatType: 1 as const, peerUid: 'u_friend',
+      kind: 'file' as const, fileName: 'slides.pptx', fileUuid: 'offline-uuid', fileBizId: 3,
+    }
+
+    expect((await collect(client.downloadFile({ ...base, fileSubId: 'sub-a' }))).toString()).toBe('aaaa')
+    expect((await collect(client.downloadFile({ ...base, fileSubId: 'sub-b' }))).toString()).toBe('bbbb')
+    expect(requests).toEqual([
+      expect.objectContaining({ fileUuid: 'offline-uuid', fileSubId: 'sub-a', fileBizId: 3 }),
+      expect.objectContaining({ fileUuid: 'offline-uuid', fileSubId: 'sub-b', fileBizId: 3 }),
+    ])
+  })
+
   it('reuses a file direct URL until the bridge-provided expiry and then refreshes it', async () => {
     let now = 1_800_000_000_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)

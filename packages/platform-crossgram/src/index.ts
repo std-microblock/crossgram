@@ -2517,15 +2517,24 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     return output
   }
 
+  private findKnownConversation(conversationId: string): IMConversation<QQMediaLocator> | undefined {
+    const direct = this.conversations.get(conversationId)
+    if (direct) return direct
+    for (const conversation of this.conversations.values()) {
+      if (conversation.metadata?.qqConversationId === conversationId) return conversation
+    }
+  }
+
   private rebaseMultiForwardMedia(
     message: IMMessage<QQMediaLocator>,
     locator: WireMultiForwardLocator,
+    outer = this.findKnownConversation(locator.conversationId),
   ): IMMessage<QQMediaLocator> {
-    const outer = this.conversations.get(locator.conversationId)
     const chatType = outer?.metadata?.chatType
     const peerUid = outer?.metadata?.qqPeerUid
-    if ((chatType !== 1 && chatType !== 2) || typeof peerUid !== 'string' || !peerUid) return message
-    const physicalChatType: 1 | 2 = chatType === 1 ? 1 : 2
+    if ((chatType !== 1 && chatType !== 2 && chatType !== 8 && chatType !== 134)
+      || typeof peerUid !== 'string' || !peerUid) return message
+    const physicalChatType: 1 | 2 = chatType === 2 ? 2 : 1
 
     let changed = false
     const parts = message.content.parts.map((part) => {
@@ -2593,9 +2602,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     session: PlatformSession,
     locator: WireMultiForwardLocator,
   ): Promise<IMMedia<QQMediaLocator> | undefined> {
-    const known = [...this.conversations.values()].find((conversation) =>
-      conversation.id === locator.conversationId
-      || conversation.metadata?.qqConversationId === locator.conversationId)
+    const known = this.findKnownConversation(locator.conversationId)
     if (known?.avatar) return known.avatar
     const conversation = await this.getConversation(session, locator.conversationId)
       .catch(() => null)
@@ -2622,13 +2629,22 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     locator: WireMultiForwardLocator,
   ): Promise<IMMessageSnapshot<QQMediaLocator>[]> {
     const reactionWarmup = this.ensureReactionCatalog().catch(() => undefined)
-    const messages = (await this.loadMultiForwardMessages(locator))
-      .filter((message) => !this.isFilteredGrayTip(message))
+    const knownOuter = this.findKnownConversation(locator.conversationId)
+    const outerConversationPromise = knownOuter
+      ? Promise.resolve(knownOuter)
+      : this.getConversation(session, locator.conversationId).catch(() => null)
+    const [rawMessages, outerConversation] = await Promise.all([
+      this.loadMultiForwardMessages(locator),
+      outerConversationPromise,
+    ])
+    const messages = rawMessages.filter((message) => !this.isFilteredGrayTip(message))
     const senders = new Map<string, Promise<IMUser<QQMediaLocator> | null>>()
     await waitAtMost(reactionWarmup, REACTION_CATALOG_GRACE_MS)
     if (messages.some(wireMessageHasQQFace)) await reactionWarmup
     return Promise.all(messages.map(async (message) => {
-      let mapped = this.rebaseMultiForwardMedia(this.mapMessage(message), locator)
+      let mapped = this.rebaseMultiForwardMedia(
+        this.mapMessage(message), locator, outerConversation ?? undefined,
+      )
       if (!mapped.sender) {
         let pending = senders.get(message.senderId)
         if (!pending) {

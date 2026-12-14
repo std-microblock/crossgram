@@ -1653,6 +1653,114 @@ describe('QQNT remote media routing E2E', () => {
     expect(multiForwardRequests).toBe(1)
   })
 
+  it('rebases a private merged-forward offline file on a cold conversation cache while preserving fileSubId and fileBizId', async () => {
+    const file = Buffer.from('PK\x03\x04merged-forward-pptx-bytes')
+    const fileUuid = '0123456789abcdef0123456789abcdef_11111111-2222-3333-4444-555555555555'
+    const fileSubId = 'D6EA-synthetic-offline-file-sub-id-token'
+    const resolverLocators: Array<Record<string, unknown>> = []
+    let conversationRequests = 0
+    let server: ReturnType<typeof createServer> | undefined
+    server = createServer(async (request, response) => {
+      if (request.method === 'GET' && request.url === '/v1/reactions/catalog') {
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({ available: [], reactions: [], maxSelected: 20 }))
+        return
+      }
+      if (request.method === 'GET' && request.url === '/v1/conversations/u_friend') {
+        conversationRequests++
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({
+          id: 'u_friend', kind: 'direct', title: 'Friend',
+          peerUid: 'u_friend', peerUin: '10002', chatType: 1,
+        }))
+        return
+      }
+      if (request.method === 'POST' && request.url === '/v1/messages/multi-forward') {
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({ messages: [{
+          id: 'archived-offline-msg', conversationId: '284840486',
+          senderId: 'alice', sender: { id: 'alice', name: 'Alice' }, timestamp: 100, outgoing: false,
+          parts: [{
+            type: 'media',
+            media: {
+              id: 'archived-offline-elem', kind: 'file', name: 'slides.pptx', size: file.length,
+              locator: {
+                messageId: 'archived-offline-msg', elementId: 'archived-offline-elem', chatType: 2,
+                peerUid: '284840486', kind: 'file', fileName: 'slides.pptx',
+                fileSize: String(file.length), filePath: '', fileUuid, fileSubId, fileBizId: 3,
+              },
+            },
+          }],
+        }] }))
+        return
+      }
+      if (request.method === 'POST' && request.url === '/v1/files/direct-url') {
+        const chunks: Buffer[] = []
+        for await (const chunk of request) chunks.push(Buffer.from(chunk))
+        const locator = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+        resolverLocators.push(locator)
+        if (locator.chatType !== 1 || locator.peerUid !== 'u_friend'
+          || locator.fileSubId !== fileSubId || locator.fileBizId !== 3) {
+          response.writeHead(404, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ error: 'direct URL is unavailable' }))
+          return
+        }
+        const address = server!.address()
+        if (!address || typeof address === 'string') throw new Error('missing test server address')
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({
+          url: `http://127.0.0.1:${address.port}/cdn/private-merged-file`, expiresAt: Date.now() + 60_000,
+        }))
+        return
+      }
+      if (request.method === 'GET' && request.url === '/cdn/private-merged-file') {
+        if (request.headers.range === 'bytes=0-1') {
+          response.writeHead(206, {
+            'content-range': `bytes 0-1/${file.length}`,
+            'content-length': '2',
+          })
+          response.end(file.subarray(0, 2))
+          return
+        }
+        response.writeHead(200, { 'content-length': String(file.length) })
+        response.end(file)
+        return
+      }
+      response.writeHead(404).end('not found')
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('missing test server address')
+    disposals.push(async () => {
+      if (!server?.listening) return
+      const closed = new Promise<void>((resolve, reject) => {
+        server!.close((error) => error ? reject(error) : resolve())
+      })
+      server.closeAllConnections()
+      await closed
+    })
+
+    // 冷缓存直接加载合并转发（不先调 getDialogs），应通过 getConversation 重定基到私聊会话。
+    const platform = new QQNTPlatform({ endpoint: `http://127.0.0.1:${address.port}/v1` })
+    const snapshots = await platform.messageBundles.load(session, {
+      conversationId: 'u_friend', rootMessageId: 'merged-root-offline',
+    })
+    const part = snapshots[0]?.content.parts[0]
+    if (part?.type !== 'media') throw new Error('private merged-forward file was not mapped')
+
+    const direct = await platform.resolveMediaUrl(session, part.media)
+    expect(direct).toMatchObject({
+      url: `http://127.0.0.1:${address.port}/cdn/private-merged-file`,
+      supportsRange: true,
+    })
+    expect(await collect(platform.downloadMedia(session, part.media))).toEqual(file)
+    expect(conversationRequests).toBe(1)
+    expect(resolverLocators).toEqual([expect.objectContaining({
+      chatType: 1, peerUid: 'u_friend', fileUuid, fileSubId, fileBizId: 3,
+    })])
+  })
+
   it('projects an animated QQ reaction into a non-empty Telegram document and serves its bytes', async () => {
     const cachePath = await mkdtemp(join(tmpdir(), 'qqnt-reaction-http-e2e-'))
     temporaryDirectories.push(cachePath)
