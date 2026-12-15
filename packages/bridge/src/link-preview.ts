@@ -4,6 +4,8 @@ import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { join } from 'node:path'
 import type { tl } from '@mtcute/core'
+import { parseHTML, preview, type PreviewResult } from 'linkpeek'
+import { createPinnedFetch } from 'linkpeek/node'
 import Long from 'long'
 import { imageDimensions } from './image-dimensions.js'
 import { findTextUrls } from './message-entities.js'
@@ -41,6 +43,12 @@ const MAX_CONCURRENT_FETCHES = 4
 const MAX_PHOTO_BYTES_CACHED = 16 * 1024 * 1024
 const MAX_PHOTO_ENTRIES = 128
 const USER_AGENT = 'Mozilla/5.0 (compatible; crossgram-link-preview/1.0; +https://github.com/std-microblock/crossgram)'
+/**
+ * Resolves each host once, refuses private answers and connects to the address
+ * it checked, so a name cannot pass `assertPublicUrl` and then resolve to a
+ * private address for the request itself (DNS rebinding).
+ */
+const pinnedFetch = createPinnedFetch()
 
 export interface LinkPreviewOptions {
   enabled?: boolean
@@ -501,8 +509,8 @@ function makeLinkPreviewPhoto(entry: LinkPreviewEntry, dcId: number): tl.TypePho
 }
 
 async function fetchLinkPreview(url: URL, options: FetchOptions): Promise<LinkPreviewEntry> {
-  const { html, finalUrl } = await fetchHtml(url, options)
-  const metadata = parsePreviewMetadata(html, finalUrl)
+  const { page, finalUrl } = await fetchHtml(url, options)
+  const metadata = previewMetadata(page, finalUrl)
   const previewUrl = safeUrl(metadata.canonicalUrl) ?? finalUrl
   const entry: LinkPreviewEntry = {
     url: url.href,
@@ -520,11 +528,11 @@ async function fetchLinkPreview(url: URL, options: FetchOptions): Promise<LinkPr
   return entry
 }
 
-async function fetchHtml(initial: URL, options: FetchOptions): Promise<{ html: string, finalUrl: URL }> {
+async function fetchHtml(initial: URL, options: FetchOptions): Promise<{ page: PreviewResult, finalUrl: URL }> {
   let current = initial
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     await assertPublicUrl(current, options.allowPrivateHosts)
-    const response = await fetch(current, {
+    const response = await (options.allowPrivateHosts ? fetch : pinnedFetch)(current, {
       redirect: 'manual',
       signal: AbortSignal.timeout(options.timeoutMs),
       headers: {
@@ -546,7 +554,14 @@ async function fetchHtml(initial: URL, options: FetchOptions): Promise<{ html: s
     if (!contentType.includes('text/html') && !contentType.includes('application/xhtml+xml')) {
       throw new Error('link preview response is not an HTML document')
     }
-    return { html: new TextDecoder('utf-8').decode(await readCappedBody(response, options.maxHtmlBytes)), finalUrl: current }
+    // linkpeek reads this response (no second request) up to </head>, in the charset from the
+    // header, a BOM or <meta charset>.
+    const page = await preview(current.href, {
+      fetch: async () => response,
+      maxBytes: options.maxHtmlBytes,
+      allowPrivateIPs: options.allowPrivateHosts,
+    })
+    return { page, finalUrl: current }
   }
   throw new Error('link preview redirect loop')
 }
@@ -564,7 +579,7 @@ async function fetchThumbnail(
   }
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     await assertPublicUrl(current, options.allowPrivateHosts)
-    const response = await fetch(current, {
+    const response = await (options.allowPrivateHosts ? fetch : pinnedFetch)(current, {
       redirect: 'manual',
       signal: AbortSignal.timeout(options.timeoutMs),
       headers: { accept: 'image/*', 'user-agent': USER_AGENT },
@@ -605,9 +620,8 @@ async function storeThumbnail(
 /**
  * Rejects anything that is not a public HTTP(S) destination: file handlers,
  * loopback, RFC1918, CGNAT, link-local and private IPv6 are off limits. Host
- * names are resolved first, so a DNS record cannot smuggle a private address in
- * (a name that resolves between the check and the request is still possible;
- * `fetch` has no API to pin the resolved address).
+ * names are resolved first, so a DNS record cannot smuggle a private address in;
+ * the request itself goes through `pinnedFetch`, which connects to a checked address.
  */
 export async function assertPublicUrl(url: URL, allowPrivateHosts = false): Promise<void> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -695,85 +709,24 @@ function expandIPv6(value: string): number[] | undefined {
     : numbers
 }
 
-/**
- * Reads OpenGraph, Twitter card and plain HTML fallbacks out of a page. The
- * parser is deliberately forgiving: pages in the wild nest tags, quote
- * attributes either way, and wrap the whole document in comments.
- */
+/** Reads OpenGraph, Twitter card and plain HTML fallbacks out of a page. */
 export function parsePreviewMetadata(html: string, url: URL): LinkPreviewMetadata {
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/<(script|style|template|svg)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
-  const metas = new Map<string, string>()
-  for (const tag of cleaned.matchAll(/<meta\b[^>]*>/giu)) {
-    const attributes = parseAttributes(tag[0])
-    const key = (attributes.get('property') ?? attributes.get('name') ?? attributes.get('itemprop') ?? '')
-      .trim().toLowerCase()
-    const content = attributes.get('content')
-    if (!key || !content || metas.has(key)) continue
-    metas.set(key, decodeEntities(content))
-  }
-  const title = firstText([metas.get('og:title'), metas.get('twitter:title'), htmlTitle(cleaned)], MAX_TITLE_CHARS)
-  const description = firstText([
-    metas.get('og:description'), metas.get('description'), metas.get('twitter:description'),
-  ], MAX_DESCRIPTION_CHARS)
-  const siteName = firstText([metas.get('og:site_name'), metas.get('application-name')], MAX_TITLE_CHARS)
-    ?? displayUrlOf(url)
-  const imageUrl = firstText([
-    metas.get('og:image:secure_url'), metas.get('og:image'), metas.get('og:image:url'),
-    metas.get('twitter:image'), metas.get('twitter:image:src'),
-  ], 2_048)
-  const canonicalUrl = canonicalLink(cleaned)
-  const resolved = safeUrl(canonicalUrl, url)
+  return previewMetadata(parseHTML(html, url.href), url)
+}
+
+function previewMetadata(page: PreviewResult, url: URL): LinkPreviewMetadata {
+  const title = firstText([page.title ?? undefined], MAX_TITLE_CHARS)
+  const description = firstText([page.description ?? undefined], MAX_DESCRIPTION_CHARS)
+  const siteName = firstText([page.siteName], MAX_TITLE_CHARS) ?? displayUrlOf(url)
+  const resolved = safeUrl(page.canonicalUrl)
   return {
     ...(title ? { title } : {}),
     ...(description ? { description } : {}),
     ...(siteName ? { siteName } : {}),
-    ...(imageUrl ? { imageUrl: resolveHttpUrl(imageUrl, url) } : {}),
+    ...(page.image ? { imageUrl: page.image } : {}),
     ...(resolved ? { canonicalUrl: resolved.href } : {}),
     displayUrl: displayUrlOf(resolved ?? url),
   }
-}
-
-function htmlTitle(html: string): string | undefined {
-  const match = /<title\b[^>]*>([\s\S]*?)<\/title>/iu.exec(html)
-  return match ? decodeEntities(match[1]!) : undefined
-}
-
-function canonicalLink(html: string): string | undefined {
-  for (const tag of html.matchAll(/<link\b[^>]*>/giu)) {
-    const attributes = parseAttributes(tag[0])
-    if (attributes.get('rel')?.toLowerCase() !== 'canonical') continue
-    const href = attributes.get('href')
-    if (href) return decodeEntities(href)
-  }
-}
-
-function parseAttributes(tag: string): Map<string, string> {
-  const attributes = new Map<string, string>()
-  for (const match of tag.matchAll(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gu)) {
-    const name = match[1]!.toLowerCase()
-    if (!attributes.has(name)) attributes.set(name, match[2] ?? match[3] ?? match[4] ?? '')
-  }
-  return attributes
-}
-
-function decodeEntities(value: string): string {
-  return value.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos|nbsp);/gu, (whole, entity: string) => {
-    switch (entity.toLowerCase()) {
-      case 'amp': return '&'
-      case 'lt': return '<'
-      case 'gt': return '>'
-      case 'quot': return '"'
-      case 'apos': return "'"
-      case 'nbsp': return ' '
-      default: break
-    }
-    const code = entity.startsWith('#x') || entity.startsWith('#X')
-      ? Number.parseInt(entity.slice(2), 16)
-      : entity.startsWith('#') ? Number.parseInt(entity.slice(1), 10) : Number.NaN
-    return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
-  })
 }
 
 function firstText(candidates: Array<string | undefined>, limit: number): string | undefined {
@@ -783,10 +736,6 @@ function firstText(candidates: Array<string | undefined>, limit: number): string
     if (!normalized) continue
     return normalized.length > limit ? `${normalized.slice(0, limit - 1).trimEnd()}…` : normalized
   }
-}
-
-function resolveHttpUrl(value: string, base: URL): string | undefined {
-  return safeUrl(value, base)?.href
 }
 
 function safeUrl(value: string | undefined, base?: URL): URL | undefined {

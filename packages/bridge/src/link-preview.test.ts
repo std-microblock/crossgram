@@ -1,4 +1,6 @@
+import dns from 'node:dns'
 import { createServer, type Server } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -101,7 +103,7 @@ describe('parsePreviewMetadata', () => {
   it('falls back to the document title and the host name', () => {
     const parsed = parsePreviewMetadata('<html><head><title>  Plain   page </title></head></html>', new URL('https://www.example.org/x/'))
     expect(parsed.title).toBe('Plain page')
-    expect(parsed.siteName).toBe('example.org/x')
+    expect(parsed.siteName).toBe('example.org')
     expect(parsed.imageUrl).toBeUndefined()
   })
 
@@ -112,6 +114,11 @@ describe('parsePreviewMetadata', () => {
       <meta property="og:title" content="real">
     </head></html>`
     expect(parsePreviewMetadata(html, new URL('https://example.com/')).title).toBe('real')
+  })
+
+  it('decodes every named entity', () => {
+    const html = '<html><head><meta property="og:title" content="Caf&eacute; &mdash; Men&uuml; &hellip;"></head></html>'
+    expect(parsePreviewMetadata(html, new URL('https://example.com/')).title).toBe('Café — Menü …')
   })
 })
 
@@ -255,6 +262,53 @@ describe('LinkPreviewService', () => {
     expect(service.media(source, 1)).toBeUndefined()
   })
 
+  it.each([
+    ['the content-type header', 'text/html; charset=gbk', ''],
+    ['a <meta charset> tag', 'text/html', '<meta charset="gbk">'],
+  ])('decodes a GBK page whose charset is in %s', async (_where, contentType, meta) => {
+    // "你好" in GBK.
+    const title = Buffer.from([0xc4, 0xe3, 0xba, 0xc3])
+    const base = await serve((_url, response) => {
+      response.setHeader('content-type', contentType)
+      response.end(Buffer.concat([Buffer.from(`<html><head>${meta}<title>`), title, Buffer.from('</title></head></html>')]))
+    })
+    const service = new LinkPreviewService({ cachePath: '', allowPrivateHosts: true })
+    const source = message([{ type: 'text', text: `${base}/gbk` }])
+    await service.previewFor(source, 1)
+    expect(await waitFor(() => service.media(source, 1))).toMatchObject({ webpage: { title: '你好' } })
+  })
+
+  it('still builds the card when the page is longer than maxHtmlBytes', async () => {
+    const base = await serve((_url, response) => {
+      response.setHeader('content-type', 'text/html; charset=utf-8')
+      response.end(`<html><head><title>Big page</title></head><body>${'x'.repeat(600 * 1024)}</body></html>`)
+    })
+    const service = new LinkPreviewService({ cachePath: '', allowPrivateHosts: true })
+    const source = message([{ type: 'text', text: `${base}/big` }])
+    await service.previewFor(source, 1)
+    expect(await waitFor(() => service.media(source, 1))).toMatchObject({ webpage: { title: 'Big page' } })
+  })
+
+  it('connects only to the address it checked, so DNS rebinding cannot reach a private host', async () => {
+    let hits = 0
+    const base = await serve((_url, response) => {
+      hits += 1
+      response.setHeader('content-type', 'text/html')
+      response.end('<html><head><title>internal admin</title></head></html>')
+    })
+    const port = new URL(base).port
+    // The first answer for the name is public; every later one points at the loopback server.
+    let answers = 0
+    const restore = patchDns('rebind.test', () => (answers++ === 0 ? '93.184.216.34' : '127.0.0.1'))
+    disposals.push(async () => restore())
+    const service = new LinkPreviewService({ cachePath: '', timeoutMs: 1_000 })
+    const source = message([{ type: 'text', text: `http://rebind.test:${port}/admin` }])
+    await service.previewFor(source, 1)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(service.media(source, 1)).toBeUndefined()
+    expect(hits).toBe(0)
+  })
+
   it('renders nothing for a disabled service', async () => {
     const service = new LinkPreviewService({ enabled: false })
     const source = message([{ type: 'text', text: 'https://example.com/a' }])
@@ -270,6 +324,30 @@ describe('makeLinkPreviewMedia', () => {
     }, 1)).toBeUndefined()
   })
 })
+
+/** Answers lookups of `hostname` from `address()`, in both the promise and the callback resolver. */
+function patchDns(hostname: string, address: () => string): () => void {
+  const original = { lookup: dns.lookup, promises: dns.promises.lookup }
+  const answer = () => ({ address: address(), family: 4 })
+  dns.promises.lookup = (async (name: string, options?: unknown) => {
+    if (name !== hostname) return (original.promises as (...args: unknown[]) => unknown)(name, options)
+    const record = answer()
+    return (options as { all?: boolean } | undefined)?.all ? [record] : record
+  }) as typeof dns.promises.lookup
+  dns.lookup = ((name: string, options: unknown, callback?: unknown) => {
+    const done = (typeof options === 'function' ? options : callback) as (...args: unknown[]) => void
+    if (name !== hostname) return (original.lookup as (...args: unknown[]) => void)(name, options, callback)
+    const record = answer()
+    const all = typeof options === 'object' && (options as { all?: boolean } | null)?.all
+    process.nextTick(() => all ? done(null, [record]) : done(null, record.address, record.family))
+  }) as typeof dns.lookup
+  syncBuiltinESMExports()
+  return () => {
+    dns.lookup = original.lookup
+    dns.promises.lookup = original.promises
+    syncBuiltinESMExports()
+  }
+}
 
 function webPageOf(media: unknown): tl.RawWebPage {
   return (media as tl.RawMessageMediaWebPage).webpage as tl.RawWebPage
