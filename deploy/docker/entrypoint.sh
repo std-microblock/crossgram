@@ -3,7 +3,7 @@ set -eu
 
 install_dir=${CROSSGRAM_INSTALL_DIR:-/opt/crossgram}
 runtime_dir=$install_dir/.runtime
-template=$install_dir/deploy/docker/app.docker.yml
+template=$install_dir/deploy/app.production.yml
 runtime_config=${CROSSGRAM_RUNTIME_CONFIG:-$runtime_dir/app.yml}
 
 : "${CROSSGRAM_STATE_DIR:=/var/lib/crossgram}"
@@ -62,7 +62,7 @@ fi
 
 [ -f "$runtime_config" ] || fail "$runtime_config does not exist"
 
-node "$install_dir/deploy/migrate-runtime-config.mjs" "$runtime_config"
+CROSSGRAM_STATE_DIR="$CROSSGRAM_STATE_DIR" node "$install_dir/deploy/migrate-runtime-config.mjs" "$runtime_config"
 
 echo "Starting Crossgram from $runtime_config (public host $CROSSGRAM_PUBLIC_HOST:$CROSSGRAM_PORT)"
 # Avoid the extra ~90 MB Node process corepack and yarn would add.

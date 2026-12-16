@@ -3,13 +3,12 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
-import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
+import { parseArgs as parseCliArgs, promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
-const DEFAULT_TD_REPOSITORY = resolve(dirname(fileURLToPath(import.meta.url)), '../../td')
-const DEFAULT_OUTPUT = resolve(dirname(fileURLToPath(import.meta.url)), '../packages/mtproto/schema/api')
+const DEFAULT_TD_REPOSITORY = resolve(import.meta.dirname, '../../td')
+const DEFAULT_OUTPUT = resolve(import.meta.dirname, '../packages/mtproto/schema/api')
 const DEFAULT_SCHEMA_PATH = 'td/generate/scheme/telegram_api.tl'
 const DEFAULT_VERSION_PATH = 'td/telegram/Version.h'
 
@@ -30,28 +29,32 @@ export function normalizeSchema(value) {
 }
 
 export function parseArgs(argv) {
+  const args = argv[0] === '--' ? argv.slice(1) : argv
+  const { values } = parseCliArgs({
+    args,
+    strict: true,
+    allowPositionals: false,
+    options: {
+      out: { type: 'string' },
+      'td-repo': { type: 'string' },
+      ref: { type: 'string', default: 'HEAD' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      'schema-path': { type: 'string', default: DEFAULT_SCHEMA_PATH },
+      'version-path': { type: 'string', default: DEFAULT_VERSION_PATH },
+      help: { type: 'boolean', default: false },
+    },
+  })
   const options = {
-    out: DEFAULT_OUTPUT,
-    tdRepo: DEFAULT_TD_REPOSITORY,
-    ref: 'HEAD',
-    from: 1,
-    to: null,
-    schemaPath: DEFAULT_SCHEMA_PATH,
-    versionPath: DEFAULT_VERSION_PATH,
+    out: values.out !== undefined ? resolve(values.out) : DEFAULT_OUTPUT,
+    tdRepo: values['td-repo'] !== undefined ? resolve(values['td-repo']) : DEFAULT_TD_REPOSITORY,
+    ref: values.ref,
+    from: values.from !== undefined ? positiveInt(values.from, '--from') : 1,
+    to: values.to !== undefined ? positiveInt(values.to, '--to') : null,
+    schemaPath: values['schema-path'],
+    versionPath: values['version-path'],
   }
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
-    if (arg === '--') continue
-    else if (arg === '--out') options.out = resolve(argv[++i])
-    else if (arg === '--td-repo') options.tdRepo = resolve(argv[++i])
-    else if (arg === '--ref') options.ref = argv[++i]
-    else if (arg === '--from') options.from = positiveInt(argv[++i], '--from')
-    else if (arg === '--to') options.to = positiveInt(argv[++i], '--to')
-    else if (arg === '--schema-path') options.schemaPath = argv[++i]
-    else if (arg === '--version-path') options.versionPath = argv[++i]
-    else if (arg === '--help') return { ...options, help: true }
-    else throw new Error(`unknown argument: ${arg}`)
-  }
+  if (values.help) return { ...options, help: true }
   if (options.to !== null && options.to < options.from) throw new Error('--to must not be lower than --from')
   return options
 }
@@ -97,8 +100,13 @@ export async function extractSnapshots(options) {
 
 async function atomicWrite(path, data) {
   const temporary = `${path}.tmp-${process.pid}`
-  await writeFile(temporary, data)
-  await rename(temporary, path)
+  try {
+    await writeFile(temporary, data)
+    await rename(temporary, path)
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
 }
 
 export async function syncSchemas(options) {
@@ -110,6 +118,7 @@ export async function syncSchemas(options) {
   for (const snapshot of snapshots) {
     const file = `layer-${snapshot.layer}.tl`
     const sha256 = createHash('sha256').update(snapshot.schema).digest('hex')
+    const bytes = Buffer.byteLength(snapshot.schema)
     await atomicWrite(resolve(options.out, file), snapshot.schema)
     records.push({
       requestedLayer: snapshot.layer,
@@ -117,9 +126,9 @@ export async function syncSchemas(options) {
       sourceCommit: snapshot.commit,
       file,
       sha256,
-      bytes: Buffer.byteLength(snapshot.schema),
+      bytes,
     })
-    process.stdout.write(`layer ${snapshot.layer} <- ${snapshot.commit.slice(0, 12)} (${snapshot.schema.length} bytes)\n`)
+    process.stdout.write(`layer ${snapshot.layer} <- ${snapshot.commit.slice(0, 12)} (${bytes} bytes)\n`)
   }
 
   const sourceRevision = (await git(options.tdRepo, ['rev-parse', options.ref])).trim()
@@ -154,7 +163,7 @@ function printHelp() {
   process.stdout.write('  --out PATH           schema output directory\n')
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   try {
     const options = parseArgs(process.argv.slice(2))
     if (options.help) printHelp()

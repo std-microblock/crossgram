@@ -1,17 +1,14 @@
 import { addPublicKey } from '@mtcute/core/utils.js'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { MemoryStorage, TelegramClient, type User } from '@mtcute/node'
+import { MemoryStorage, TelegramClient } from '@mtcute/node'
 import { approveLoginToken } from './approval.js'
 import {
   archiveCredentials,
-  credentialsExist,
   readCredentialSession,
   resolveE2eProfile,
-  secureCredentialFiles,
   writeCredentialSession,
 } from './profile.js'
 import type {
-  E2eClientEvent,
   OpenE2eClientOptions,
   OpenedE2eClient,
   ResolvedE2eProfile,
@@ -25,20 +22,21 @@ export async function openE2eClient(options: OpenE2eClientOptions = {}): Promise
     credentials: profile.paths.credentials,
   })
   if (options.fresh) await archiveCredentials(profile.paths, options.onEvent)
-  const hadCredentials = await credentialsExist(profile.paths)
+  const savedSession = await readCredentialSession(profile.paths)
   try {
-    return await openOnce(profile, options)
+    return await openOnce(profile, options, savedSession)
   } catch (error) {
-    if (!hadCredentials || !profile.config.approval || !isStaleSessionError(error)) throw error
+    if (!savedSession || !profile.config.approval || !isStaleSessionError(error)) throw error
     options.onEvent?.({ event: 'auth-retry', reason: errorMessage(error) })
     await archiveCredentials(profile.paths, options.onEvent)
-    return openOnce(profile, options)
+    return openOnce(profile, options, undefined)
   }
 }
 
 async function openOnce(
   profile: ResolvedE2eProfile,
   options: OpenE2eClientOptions,
+  savedSession: string | undefined,
 ): Promise<OpenedE2eClient> {
   addPublicKey(new NodeCryptoProvider(), profile.config.publicKeyPem, false)
   const dc = { id: 1, ipAddress: profile.config.host, port: profile.config.port }
@@ -59,17 +57,14 @@ async function openOnce(
     },
   })
   const controller = new AbortController()
-  const timeoutMs = options.timeoutMs ?? 45_000
-  const timer = setTimeout(() => controller.abort(new Error(`MTProto authentication timed out after ${timeoutMs}ms`)), timeoutMs)
-  timer.unref()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(options.timeoutMs ?? 45_000)])
   let approvalFailure: unknown
   let approvalQueue = Promise.resolve()
   try {
-    const savedSession = await readCredentialSession(profile.paths)
     const user = await client.start({
       session: savedSession,
       sessionForce: true,
-      abortSignal: controller.signal,
+      abortSignal: signal,
       qrCodeHandler: (url, expires) => {
         const approval = profile.config.approval
         if (!approval) {
@@ -90,8 +85,7 @@ async function openOnce(
     await approvalQueue
     if (approvalFailure) throw approvalFailure
     await writeCredentialSession(profile.paths, await client.exportSession())
-    await secureCredentialFiles(profile.paths)
-    options.onEvent?.(authenticatedEvent(user))
+    options.onEvent?.({ event: 'authenticated', userId: user.id })
     return {
       client,
       user,
@@ -101,24 +95,13 @@ async function openOnce(
           await writeCredentialSession(profile.paths, await client.exportSession())
         } finally {
           await client.destroy()
-          await secureCredentialFiles(profile.paths)
         }
       },
     }
   } catch (error) {
     await approvalQueue.catch(() => {})
     await client.destroy().catch(() => {})
-    await secureCredentialFiles(profile.paths)
     throw approvalFailure ?? error
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-function authenticatedEvent(user: User): E2eClientEvent {
-  return {
-    event: 'authenticated',
-    userId: user.id,
   }
 }
 

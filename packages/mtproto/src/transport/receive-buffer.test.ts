@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Bytes } from '@fuman/io'
-import { MAX_RETAINED_RECEIVE_BYTES, reclaimReceiveBuffer } from './receive-buffer.js'
+import { MAX_RETAINED_RECEIVE_BYTES, reclaimReceiveBuffer } from './server-obfuscation.js'
 
 describe('receive buffer reclamation', () => {
   it('reuses ordinary drained buffers and resets both cursors', () => {

@@ -4,7 +4,7 @@ import type { tl } from '@mtcute/core'
 import Long from 'long'
 import type { ServerRpcContext } from './context.js'
 import { isRpcRequestObject, unwrapRpcRequest } from './protocol.js'
-import { invokeRpc, registerRpcRoute } from './router.js'
+import { RpcRouter, invokeRpc } from './router.js'
 
 function makeContext(): ServerRpcContext {
   return {
@@ -22,8 +22,9 @@ function makeContext(): ServerRpcContext {
 describe('Cordis RPC routing', () => {
   it('returns METHOD_NOT_IMPLEMENTED for unregistered methods', async () => {
     const ctx = new Context()
+    const router = new RpcRouter()
 
-    await expect(invokeRpc(ctx, makeContext(), {
+    await expect(invokeRpc(ctx, router, makeContext(), {
       _: 'help.getNearestDc',
     } as tl.RpcMethod)).resolves.toEqual({
       _: 'mt_rpc_error',
@@ -93,12 +94,13 @@ describe('Cordis RPC routing', () => {
 
   it('does not erase a retained layer for later unwrapped calls', async () => {
     const ctx = new Context()
+    const router = new RpcRouter()
     const context = { ...makeContext(), apiLayer: 224 }
-    const dispose = registerRpcRoute(ctx, 'help.getAppConfig', async (rpc) => ({
+    const dispose = router.register(ctx, 'help.getAppConfig', async (rpc) => ({
       _: 'help.appConfig', hash: rpc.apiLayer ?? 0, config: { _: 'jsonObject', value: [] },
     }))
 
-    const result = await invokeRpc(ctx, context, {
+    const result = await invokeRpc(ctx, router, context, {
       _: 'help.getAppConfig', hash: 0,
     } as tl.RpcMethod) as tl.help.RawAppConfig
 

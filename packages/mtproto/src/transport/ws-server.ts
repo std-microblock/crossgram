@@ -1,7 +1,18 @@
 import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http'
+import type { Server as NetServer } from 'node:net'
 import { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
-import type { ServerTransportSocket } from './server-socket.js'
+import type { ServerTransportSocket } from './server-connection.js'
+
+export function listenNetServer(server: NetServer, host: string, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+}
 
 /**
  * 将 WebSocket 连接桥接为 MTProto 传输层所需的 `Duplex` 字节流。
@@ -21,8 +32,7 @@ export class WebSocketBridge extends Duplex implements ServerTransportSocket {
     this.remotePort = request.socket.remotePort
     this._ws.on('message', (data: Buffer, isBinary: boolean) => {
       if (this._ended || !isBinary) return
-      // ws 会在回调返回后复用底层 buffer，异步解码前需拷贝一份
-      if (!this.push(new Uint8Array(data))) this._ws.pause()
+      if (!this.push(data)) this._ws.pause()
     })
     this._ws.on('close', () => this._endStream())
     this._ws.on('error', () => this._endStream())
@@ -56,10 +66,6 @@ export class WebSocketBridge extends Duplex implements ServerTransportSocket {
   override _read(): void {
     this._ws.resume()
   }
-
-  setNoDelay(): void {}
-  setKeepAlive(): void {}
-  setTimeout(): void {}
 }
 
 export interface WebSocketServerHandle {
@@ -76,29 +82,17 @@ export async function listenWebSocketServer(
     response.writeHead(426, { 'content-type': 'text/plain' })
     response.end('WebSocket required')
   })
+  await listenNetServer(httpServer, options.host, options.port)
   const wss = new WebSocketServer({ server: httpServer })
   wss.on('connection', (ws, request) => onConnection(new WebSocketBridge(ws, request)))
-
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error) => reject(error)
-    httpServer.once('error', onError)
-    httpServer.listen(options.port, options.host, () => {
-      httpServer.off('error', onError)
-      resolve()
-    })
-  })
 
   const address = httpServer.address()
   return {
     port: address && typeof address === 'object' ? address.port : options.port,
     close: async () => {
       for (const client of wss.clients) client.terminate()
-      await new Promise<void>((resolve) => {
-        wss.close(() => resolve())
-      })
-      await new Promise<void>((resolve) => {
-        httpServer.close(() => resolve())
-      })
+      await new Promise<void>((resolve) => { wss.close(() => resolve()) })
+      await new Promise<void>((resolve) => { httpServer.close(() => resolve()) })
     },
   }
 }

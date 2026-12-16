@@ -7,10 +7,6 @@
   ],
   "license": "MIT",
   "workspaces": [
-    "external/*",
-    "external/*/external/*",
-    "external/*/external/*/packages/*",
-    "external/*/packages/*",
     "packages/*"
   ],
   "resolutions": {
@@ -91,7 +87,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cordiverse/boilerplate.git"
+    "url": "git+https://github.com/std-microblock/crossgram.git"
   },
   "packageManager": "yarn@4.18.1"
 }

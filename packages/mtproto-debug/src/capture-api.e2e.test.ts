@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import WebUI from 'cordis-webui-react'
 import { describe, expect, it } from 'vitest'
 import type { MtprotoDebugEvent } from '@mtproto-relay/mtproto'
@@ -13,6 +14,7 @@ describe('MTProto capture HTTP API e2e', () => {
     await Promise.resolve(disposeMtproto as any)
     const fibers = [
       ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
+      ctx.plugin(Timer),
       ctx.plugin(WebUI, { uiPath: '', apiPath: '/api' }),
       ctx.plugin(debug, { maxEvents: 100 }),
     ]

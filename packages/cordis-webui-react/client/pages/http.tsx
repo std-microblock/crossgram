@@ -12,12 +12,8 @@ import {
   PageHeader,
   useAction,
 } from '../components.js'
-import {
-  pageSlice,
-  parseHeaders,
-  readResponse,
-  safeHttpURL,
-} from './admin-model.js'
+import { pageSlice, readResponse } from '../utils.js'
+import { parseHeaders, safeHttpURL } from './admin-model.js'
 export default function HttpPage(props: PageProps) {
   const rpc = useRpc<Data>(props.entryId),
     connection = useConnection()

@@ -64,6 +64,3 @@ export function safeHttpURL(value: string): string {
     throw new Error('Use an HTTP or HTTPS URL without embedded credentials')
   return url.href
 }
-/** Bounded decoding prevents giant responses from freezing the interface. */
-
-export { pageSlice, displayValue, readResponse } from '../utils.js'

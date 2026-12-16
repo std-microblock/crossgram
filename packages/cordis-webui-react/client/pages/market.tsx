@@ -11,7 +11,7 @@ import {
   useAsync,
 } from '../components.js'
 import { Icon } from '../icons.js'
-import { pageSlice } from './admin-model.js'
+import { pageSlice } from '../utils.js'
 export default function MarketPage(props: PageProps) {
   const rpc = useRpc<Data>(props.entryId),
     connection = useConnection(),

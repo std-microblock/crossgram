@@ -31,10 +31,10 @@ describe('Crossgram Linux deployment', () => {
     for (const file of ['app.yml', 'deploy/app.production.yml']) {
       const source = readFileSync(join(root, file), 'utf8')
       expect(source, file).toContain("name: 'cordis-webui-react'")
+      expect(source, file).toContain("name: 'cordis-webui-react/server'")
       expect(source, file).not.toContain("'@cordisjs/plugin-webui'")
       expect(source, file).not.toContain('@cordisjs/plugin-server-webui')
     }
-    expect(readFileSync(join(root, 'app.yml'), 'utf8')).toContain("name: 'cordis-webui-react/server'")
   })
 
   it('runs as an unprivileged hardened systemd service with persistent state', () => {
@@ -51,19 +51,22 @@ describe('Crossgram Linux deployment', () => {
     const config = readFileSync(join(root, 'deploy', 'app.production.yml'), 'utf8')
     expect(config).toContain('host: 0.0.0.0')
     expect(config).toContain('serverHost: __CROSSGRAM_PUBLIC_HOST__')
-    expect(config).toContain('/var/lib/crossgram/data/rsa-key.json')
+    expect(config).toContain('__CROSSGRAM_STATE_DIR__/data/rsa-key.json')
     expect(config).toContain("name: '@mtproto-relay/merged-forward'")
     expect(config).toContain("name: '@mtproto-relay/platform-admin-bot'")
     expect(config).toContain("name: '@mtproto-relay/telegram-bot-api'")
     expect(config).toContain("name: '@mtproto-relay/qq-flash-transfer-bot'")
     expect(config).toContain("name: '@mtproto-relay/debug-scripts'")
-    expect(config).toContain('root: /var/lib/crossgram/debug-scripts')
-    expect(config).toContain('results: /var/lib/crossgram/debug-results')
+    expect(config).toContain('root: __CROSSGRAM_STATE_DIR__/debug-scripts')
+    expect(config).toContain('results: __CROSSGRAM_STATE_DIR__/debug-results')
     expect(config).toContain('verifierSecret: ${TELEGRAM_BOT_TOKEN_VERIFIER_SECRET}')
     expect(config).toContain("name: '@mtproto-relay/mtproto-statistics'")
     expect(config).toContain("name: '@mtproto-relay/history-backfill'")
-    expect(config).toContain("name: '@mtproto-relay/update-store-database'")
+    expect(config).toContain("name: '@mtproto-relay/update-store'")
+    expect(config).not.toContain('@mtproto-relay/update-store-database')
+    expect(config).not.toContain('mediaCachePath')
     expect(config).toContain("name: 'cordis-webui-react'")
+    expect(config).toContain("name: 'cordis-webui-react/server'")
     expect(config).not.toContain("'@cordisjs/plugin-webui'")
     expect(config).not.toContain('@cordisjs/plugin-server-webui')
     expect(config).toContain("name: '@cordisjs/plugin-loader-webui'")
@@ -83,6 +86,9 @@ describe('Crossgram Linux deployment', () => {
     expect(installer).toContain('chown "$service_user:$service_user" "$runtime_config"')
     expect(installer).toContain('chmod 0600 "$runtime_config"')
     expect(installer).not.toContain('> "$runtime_config"')
+    for (const placeholder of new Set(config.match(/__CROSSGRAM_[A-Z_]+__/g) ?? [])) {
+      expect(installer, `install.sh must substitute ${placeholder}`).toContain(placeholder)
+    }
     const provisioner = readFileSync(join(root, 'deploy', 'provision-postgres.sh'), 'utf8')
     expect(provisioner).toContain('CROSSGRAM_POSTGRES_PASSWORD')
     expect(provisioner).toContain('CREATE DATABASE')
@@ -273,5 +279,15 @@ describe('Crossgram Linux deployment', () => {
     expect(renamed).toBe(
       `- id: webui\n  name: 'cordis-webui-react'\n  config:\n    sessionExpiry: 604800000\n- id: webui-server-monitor\n  name: 'cordis-webui-react/server'\n`,
     )
+  })
+
+  it('migrates update-store-database to update-store and respects stateDir', () => {
+    const source = `- id: update-store\n  name: '@mtproto-relay/update-store-database'\n  config:\n    retention: 10000\n`
+    const migrated = migrateRuntimeConfig(source, { stateDir: '/srv/crossgram/' })
+    expect(migrated).toContain("- id: update-store\n  name: '@mtproto-relay/update-store'\n  config:\n    retention: 10000")
+    expect(migrated).not.toContain('update-store-database')
+    expect(migrated).toContain('root: /srv/crossgram/debug-scripts')
+    expect(migrated).toContain('results: /srv/crossgram/debug-results')
+    expect(migrateRuntimeConfig(migrated, { stateDir: '/srv/crossgram' })).toBe(migrated)
   })
 

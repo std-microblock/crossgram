@@ -124,5 +124,12 @@ describe('capture paging and lazy details', () => {
     expect(queryCapture(data, { beforeId: 1 }).events).toEqual([])
     expect(queryCapture(data, { afterId: 4 }).events).toEqual([])
     expect(queryCapture(data, { id: 2 }).events[0]).toBe(events[1])
+
+    const lazy: CapturedMtprotoEvent = {
+      id: 9, timestamp: 9_000, direction: 'client->server', phase: 'message',
+      connectionId: 'conn-lazy', name: 'auth.check', payload: { secret: 'NeedleValue' }, searchText: '',
+    }
+    expect(queryCapture({ ...data, events: [lazy] }, { grep: 'needlevalue' }).events).toEqual([lazy])
+    expect(lazy.searchText).toBe('')
   })
 })

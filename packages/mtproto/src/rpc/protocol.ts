@@ -3,6 +3,8 @@ import type Long from 'long'
 import type { MtprotoClientInfo, ServerRpcContext } from './context.js'
 import { RpcError, RpcErrors, isRpcError, toRpcError } from './errors.js'
 
+export type Awaitable<T> = T | Promise<T>
+
 /**
  * 裸 `Vector<X>` RPC 返回值（`0x1cb5c415` + 数量 + 元素，无外层包装对象），
  * 用于 `users.getUsers`、旧版 `messages.getDialogFilters` 等接口。
@@ -66,9 +68,7 @@ export function unwrapRpcRequest(request: tl.RpcMethod): UnwrappedRpcRequest {
       const wrapper = req as unknown as { layer: number, query: tl.RpcMethod }
       if (Number.isInteger(wrapper.layer) && wrapper.layer > 0) apiLayer = wrapper.layer
       req = wrapper.query
-      continue
-    }
-    if (method === 'initConnection') {
+    } else if (method === 'initConnection') {
       const wrapper = req as unknown as tl.RawInitConnectionRequest<tl.RpcMethod>
       clientInfo = {
         apiId: wrapper.apiId,
@@ -80,33 +80,27 @@ export function unwrapRpcRequest(request: tl.RpcMethod): UnwrappedRpcRequest {
         langCode: wrapper.langCode,
       }
       req = wrapper.query
-      continue
-    }
-    if (method === 'invokeWithoutUpdates') {
-      req = (req as unknown as { query: tl.RpcMethod }).query
-      continue
-    }
-    if (method === 'invokeAfterMsg') {
+    } else if (method === 'invokeAfterMsg') {
       const wrapper = req as unknown as { msgId: Long, query: tl.RpcMethod }
       afterMessageIds.push(wrapper.msgId)
       req = wrapper.query
-      continue
-    }
-    if (method === 'invokeAfterMsgs') {
+    } else if (method === 'invokeAfterMsgs') {
       const wrapper = req as unknown as { msgIds: Long[], query: tl.RpcMethod }
       afterMessageIds.push(...wrapper.msgIds)
       req = wrapper.query
-      continue
-    }
-    if (method === 'invokeWithMessagesRange' || method === 'invokeWithTakeout') {
+    } else if (
+      method === 'invokeWithoutUpdates'
+      || method === 'invokeWithMessagesRange'
+      || method === 'invokeWithTakeout'
+    ) {
       req = (req as unknown as { query: tl.RpcMethod }).query
-      continue
+    } else {
+      return { request: req, apiLayer, clientInfo, afterMessageIds }
     }
-    return { request: req, apiLayer, clientInfo, afterMessageIds }
   }
 }
 
-export type RpcHandler = (ctx: ServerRpcContext, request: tl.RpcMethod) => Promise<RpcResult>
+export type RpcHandler = (ctx: ServerRpcContext, request: tl.RpcMethod) => Awaitable<RpcResult | undefined>
 
 export { RpcError, RpcErrors, toRpcError, isRpcError }
 export type { ServerRpcContext }

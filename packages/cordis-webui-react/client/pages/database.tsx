@@ -13,7 +13,8 @@ import {
   useAction,
   useAsync,
 } from '../components.js'
-import { displayValue, parseCell, primaryKey } from './admin-model.js'
+import { displayValue } from '../utils.js'
+import { parseCell, primaryKey } from './admin-model.js'
 const EMPTY_TABLES: TableInfo[] = []
 export default function DatabasePage(props: PageProps) {
   const rpc = useRpc<Data>(props.entryId),

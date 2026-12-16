@@ -7,15 +7,13 @@ import Long from 'long'
 import { __tlReaderMapWithCompat, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import {
-  collectNewestEntriesById,
   CURRENT_API_LAYER,
   getApiLayerReaderMap,
   getApiLayerResponseAdapter,
   getApiLayerWriterMap,
-  getHistoricalApiLayerReaderMap,
   resolveApiSchemaLayer,
-  resolveApiSchemaProfile,
 } from './api-layer.js'
+import generatedHistoricalReaderMap from './generated-historical-reader-map.js'
 
 const schemaDirectory = fileURLToPath(new URL('../../schema/api/', import.meta.url))
 const schemaManifest = JSON.parse(readFileSync(resolve(schemaDirectory, 'manifest.json'), 'utf8'))
@@ -44,28 +42,11 @@ const message = {
 } as tl.RawMessage & { toId: { _: 'peerUser', userId: number } }
 
 describe('API layer response writers', () => {
-  it('loads the pre-generated historical reader union once', () => {
-    const first = getHistoricalApiLayerReaderMap()
-    const second = getHistoricalApiLayerReaderMap()
+  it('exposes the pre-generated historical reader union', () => {
     const legacyGetHistory = constructorFromLocalSchema(105, 'messages.getHistory')
 
-    expect(first).toBe(second)
-    expect(Object.keys(first)).toHaveLength(3_660)
-    expect(first[legacyGetHistory]).toBeTypeOf('function')
-  })
-
-  it('keeps only the newest definition for each historical constructor ID', () => {
-    const oldestOnly = { id: 1, name: 'oldest-only' }
-    const replaced = { id: 2, name: 'old-definition' }
-    const replacement = { id: 2, name: 'new-definition' }
-    const newestOnly = { id: 3, name: 'newest-only' }
-    const layers = new Map([
-      [100, [oldestOnly, replaced]],
-      [200, [replacement, newestOnly]],
-    ])
-
-    expect(collectNewestEntriesById([100, 200], layer => layers.get(layer) ?? []))
-      .toEqual([oldestOnly, replacement, newestOnly])
+    expect(Object.keys(generatedHistoricalReaderMap)).toHaveLength(3_660)
+    expect(generatedHistoricalReaderMap[legacyGetHistory]).toBeTypeOf('function')
   })
 
   it.each([
@@ -194,7 +175,7 @@ describe('API layer response writers', () => {
       return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true)
     }
 
-    expect(resolveApiSchemaProfile(224)).toBe('tdlib-history')
+    expect(resolveApiSchemaLayer(224)).toBe(224)
     expect(constructor(message)).toBe(0x3ae56482)
     expect(constructor(dialog)).toBe(0xfc89f7f3)
     expect(constructor(full)).toBe(0x06cbe645)
@@ -214,7 +195,7 @@ describe('API layer response writers', () => {
     }
     const bytes = TlBinaryWriter.serializeObject(getApiLayerWriterMap(__tlWriterMap, 223), full)
     const constructor = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true)
-    expect(resolveApiSchemaProfile(223)).toBe('tdlib-history')
+    expect(resolveApiSchemaLayer(223)).toBe(223)
     expect(constructor).toBe(0xa02bc13e)
     expect(constructor).toBe(constructorFromLocalSchema(223, 'userFull'))
   })

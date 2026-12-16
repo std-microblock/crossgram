@@ -1,11 +1,20 @@
 import { chmodSync, chownSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-const requiredPlugins = [
-  `- id: merged-forward
+const DEFAULT_STATE_DIR = '/var/lib/crossgram'
+
+function getRequiredPlugins(stateDir) {
+  const dir = stateDir.replace(/\/+$/, '') || '/'
+  return [
+    {
+      name: '@mtproto-relay/merged-forward',
+      block: `- id: merged-forward
   name: '@mtproto-relay/merged-forward'
 `,
-  `- id: platform-admin-bot
+    },
+    {
+      name: '@mtproto-relay/platform-admin-bot',
+      block: `- id: platform-admin-bot
   name: '@mtproto-relay/platform-admin-bot'
   config:
     allowedPlatformSessionIds: []
@@ -13,29 +22,42 @@ const requiredPlugins = [
     showLoginCodes: true
     webuiUrl: ''
 `,
-  `- id: telegram-bot-api
+    },
+    {
+      name: '@mtproto-relay/telegram-bot-api',
+      block: `- id: telegram-bot-api
   name: '@mtproto-relay/telegram-bot-api'
   config:
     verifierSecret: \${TELEGRAM_BOT_TOKEN_VERIFIER_SECRET}
 `,
-  `- id: qq-flash-transfer-bot
+    },
+    {
+      name: '@mtproto-relay/qq-flash-transfer-bot',
+      block: `- id: qq-flash-transfer-bot
   name: '@mtproto-relay/qq-flash-transfer-bot'
 `,
-  `- id: debug-scripts
+    },
+    {
+      name: '@mtproto-relay/debug-scripts',
+      block: `- id: debug-scripts
   name: '@mtproto-relay/debug-scripts'
   config:
-    root: /var/lib/crossgram/debug-scripts
-    results: /var/lib/crossgram/debug-results
+    root: ${dir}/debug-scripts
+    results: ${dir}/debug-results
     ttl: 1800000
 `,
-]
+    },
+  ]
+}
 
 const LEGACY_WEBUI_ENGINE = '@cordisjs/plugin-webui'
-const LEGACY_REACT_ENGINE = 'cordis-webui-solidjs'
+const LEGACY_SOLID_ENGINE = 'cordis-webui-solidjs'
 const WEBUI_ENGINE = 'cordis-webui-react'
 const LEGACY_WEBUI_MONITOR = '@cordisjs/plugin-server-webui'
-const LEGACY_REACT_MONITOR = 'cordis-webui-solidjs/server'
+const LEGACY_SOLID_MONITOR = 'cordis-webui-solidjs/server'
 const WEBUI_MONITOR = 'cordis-webui-react/server'
+const LEGACY_UPDATE_STORE = '@mtproto-relay/update-store-database'
+const UPDATE_STORE = '@mtproto-relay/update-store'
 
 /**
  * Point the WebUI group at the React implementation. The engine keeps its entry id and any
@@ -45,15 +67,15 @@ const WEBUI_MONITOR = 'cordis-webui-react/server'
  */
 export function migrateWebuiPlugin(source) {
   let next = renameEntry(source, LEGACY_WEBUI_ENGINE, WEBUI_ENGINE)
-  next = renameEntry(next, LEGACY_REACT_ENGINE, WEBUI_ENGINE)
+  next = renameEntry(next, LEGACY_SOLID_ENGINE, WEBUI_ENGINE)
   next = renameEntry(next, LEGACY_WEBUI_MONITOR, WEBUI_MONITOR)
-  next = renameEntry(next, LEGACY_REACT_MONITOR, WEBUI_MONITOR)
+  next = renameEntry(next, LEGACY_SOLID_MONITOR, WEBUI_MONITOR)
   if (!hasEntry(next, WEBUI_ENGINE) || hasEntry(next, WEBUI_MONITOR)) return next
   const lines = next.split('\n')
   const engineName = lines.findIndex((line) => entryName(line) === WEBUI_ENGINE)
   if (engineName < 0) return next
-  let itemStart = engineName
-  while (itemStart > 0 && !lines[itemStart].trimStart().startsWith('- id:')) itemStart--
+  const itemStart = findPluginItemStart(lines, engineName)
+  if (itemStart < 0) return next
   const indent = /^\s*/.exec(lines[itemStart])?.[0] ?? ''
   let itemEnd = findPluginItemEnd(lines, itemStart, indent)
   while (itemEnd > itemStart && lines[itemEnd - 1]?.trim() === '') itemEnd--
@@ -87,13 +109,16 @@ function hasEntry(source, name) {
   return source.split('\n').some((line) => entryName(line) === name)
 }
 
-export function migrateRuntimeConfig(source) {
+export function migrateRuntimeConfig(
+  source,
+  { stateDir = process.env.CROSSGRAM_STATE_DIR || DEFAULT_STATE_DIR } = {},
+) {
   source = migrateDatabaseDriver(source)
   source = migrateWebuiPlugin(source)
-  const missing = requiredPlugins.filter((plugin) => {
-    const name = /^\s*name:\s*(.+)$/m.exec(plugin)?.[1]
-    return name && !new RegExp(`^\\s*name:\\s*${escapeRegExp(name)}\\s*$`, 'm').test(source)
-  })
+  source = renameEntry(source, LEGACY_UPDATE_STORE, UPDATE_STORE)
+  const missing = getRequiredPlugins(stateDir)
+    .filter(({ name }) => !hasEntry(source, name))
+    .map(({ block }) => block)
   return missing.length ? `${source}${source.endsWith('\n') ? '' : '\n'}${missing.join('')}` : source
 }
 
@@ -164,22 +189,20 @@ function findPluginItemEnd(lines, start, indent) {
   return lines.length
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-export function migrateRuntimeConfigFile(path) {
-  const previous = statSync(path)
+export function migrateRuntimeConfigFile(path, options) {
+  const isRoot = process.getuid?.() === 0
+  const previous = isRoot ? statSync(path) : undefined
   const source = readFileSync(path, 'utf8')
-  const migrated = migrateRuntimeConfig(source)
+  const migrated = migrateRuntimeConfig(source, options)
   if (migrated === source) return false
 
   const temporary = `${path}.tmp-${process.pid}`
   try {
     writeFileSync(temporary, migrated, { encoding: 'utf8', mode: 0o600 })
-    // Updates run as root, but the Cordis process runs as `crossgram` and must
-    // retain read access to its root-managed runtime config after an atomic rename.
-    chownSync(temporary, previous.uid, previous.gid)
+    if (previous) {
+      // Preserve original ownership across the atomic rename when running as root.
+      chownSync(temporary, previous.uid, previous.gid)
+    }
     renameSync(temporary, path)
     chmodSync(path, 0o600)
   } finally {
@@ -194,6 +217,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error('Usage: node migrate-runtime-config.mjs <app.yml>')
     process.exitCode = 2
   } else if (migrateRuntimeConfigFile(path)) {
-    console.log(`Added required Crossgram bot plugins to ${path}`)
+    console.log(`Migrated runtime config: ${path}`)
   }
 }

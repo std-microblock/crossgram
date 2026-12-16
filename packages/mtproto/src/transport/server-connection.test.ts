@@ -1,15 +1,15 @@
 import { EventEmitter } from 'node:events'
 import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest'
+import { Context } from 'cordis'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { LogManager } from '@mtcute/core/utils.js'
-import { NodePlatform } from '@mtcute/node'
 import type { Socket } from 'node:net'
 import {
   ServerConnection, TRANSPORT_SETTLE_TIMEOUT_MS, type TransportTrafficSample,
 } from './server-connection.js'
+import type { ServerPacketCodec } from './server-obfuscation.js'
 
 const crypto = new NodeCryptoProvider()
-const log = new LogManager('test', new NodePlatform()).create('test')
+const log = new Context().logger('test')
 
 beforeAll(async () => {
   await crypto.initialize?.()
@@ -48,13 +48,8 @@ function makeConnection(socket: Socket, onTraffic?: (sample: TransportTrafficSam
   return connection
 }
 
-function setCodec(connection: ServerConnection, codec: {
-  tag: () => Uint8Array
-  reset: () => void
-  decode: () => null
-  encode: (data: Uint8Array, writable: import('@fuman/io').Bytes) => void | Promise<void>
-}): void {
-  ;(connection as unknown as { _codec: typeof codec })._codec = codec
+function setCodec(connection: ServerConnection, codec: ServerPacketCodec): void {
+  ;(connection as unknown as { _codec: ServerPacketCodec })._codec = codec
 }
 
 function writeByte(data: Uint8Array, writable: import('@fuman/io').Bytes): void {
@@ -152,121 +147,63 @@ describe('ServerConnection stall tracking', () => {
     expect(frames[1]).toEqual(Uint8Array.of(9, 8, 7, 6))
   })
 
-  it('serializes asynchronous codec drains across socket data events', async () => {
+  it('decodes borrowed codec views into owned frames across coalesced chunks', () => {
     const socket = mockSocket()
     const connection = makeConnection(socket)
     const frames: Uint8Array[] = []
-    const releases: Array<() => void> = []
-    let active = 0
-    let maxActive = 0
-    const codec = {
-      tag: () => new Uint8Array(),
-      reset: () => {},
-      encode: () => {},
-      decode(reader: import('@fuman/io').Bytes) {
-        if (reader.available === 0) return null
-        const value = reader.readSync(1)[0]
-        active++
-        maxActive = Math.max(maxActive, active)
-        return new Promise<Uint8Array>((resolve) => {
-          releases.push(() => {
-            active--
-            resolve(Uint8Array.of(value))
-          })
-        })
+    setCodec(connection, {
+      reset() {},
+      encode() {},
+      decode(reader) {
+        return reader.available >= 2 ? reader.readSync(2) : null
       },
-    }
-    ;(connection as unknown as { _codec: typeof codec })._codec = codec
+    })
     connection.listen(frame => frames.push(frame))
 
-    socket.emit('data', Buffer.from([11]))
-    await vi.waitFor(() => expect(releases).toHaveLength(1))
-    socket.emit('data', Buffer.from([22]))
-    expect(releases).toHaveLength(1)
-    expect(maxActive).toBe(1)
+    socket.emit('data', Buffer.from([1, 2, 3, 4]))
+    socket.emit('data', Buffer.from([9, 8]))
 
-    releases.shift()!()
-    await vi.waitFor(() => expect(frames).toEqual([Uint8Array.of(11)]))
-    await vi.waitFor(() => expect(releases).toHaveLength(1))
-    releases.shift()!()
-    await vi.waitFor(() => expect(frames).toEqual([Uint8Array.of(11), Uint8Array.of(22)]))
-    expect(maxActive).toBe(1)
+    expect(frames).toEqual([Uint8Array.of(1, 2), Uint8Array.of(3, 4), Uint8Array.of(9, 8)])
   })
 
-  it('serializes asynchronous stateful encoding and preserves socket write order', async () => {
+  it('encodes stateful frames synchronously in strict socket write order', () => {
     const writes: Uint8Array[] = []
     const write = vi.fn((data: Uint8Array) => {
       writes.push(new Uint8Array(data))
       return true
     })
-    const socket = mockSocket({ write })
-    const connection = makeConnection(socket)
-    const releases: Array<() => void> = []
-    let active = 0
-    let maxActive = 0
-    const codec = {
-      tag: () => new Uint8Array(),
-      reset: () => {},
+    const connection = makeConnection(mockSocket({ write }))
+    let counter = 0
+    setCodec(connection, {
+      reset() {},
       decode: () => null,
-      encode(data: Uint8Array, writable: import('@fuman/io').Bytes) {
-        const value = data[0]
-        active++
-        maxActive = Math.max(maxActive, active)
-        return new Promise<void>((resolve) => {
-          releases.push(() => {
-            const target = writable.writeSync(1)
-            target[0] = value
-            writable.disposeWriteSync(1)
-            active--
-            resolve()
-          })
-        })
+      encode(data, writable) {
+        writable.writeSync(1)[0] = data[0]! + (++counter)
       },
-    }
-    ;(connection as unknown as { _codec: typeof codec })._codec = codec
+    })
 
-    connection.send(Uint8Array.of(11))
-    connection.send(Uint8Array.of(22))
-    await vi.waitFor(() => expect(releases).toHaveLength(1))
-    expect(maxActive).toBe(1)
-    expect(write).not.toHaveBeenCalled()
+    connection.send(Uint8Array.of(10))
+    connection.send(Uint8Array.of(20))
 
-    releases.shift()!()
-    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1))
-    expect(writes[0]).toEqual(Uint8Array.of(11))
-    await vi.waitFor(() => expect(releases).toHaveLength(1))
-    expect(maxActive).toBe(1)
-
-    releases.shift()!()
-    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2))
-    expect(writes[1]).toEqual(Uint8Array.of(22))
+    expect(writes).toEqual([Uint8Array.of(11), Uint8Array.of(22)])
   })
 })
 
 describe('ServerConnection sendAndWait', () => {
-  it('stays pending through asynchronous encoding and until the socket write callback', async () => {
-    let releaseEncode!: () => void
-    const encodeGate = new Promise<void>(resolve => { releaseEncode = resolve })
+  it('stays pending until the socket write callback completes', async () => {
     let finishWrite!: (error?: Error | null) => void
     const write = vi.fn((_data: Uint8Array, callback: (error?: Error | null) => void) => {
       finishWrite = callback
       return true
     })
     const connection = makeConnection(mockSocket({ write }))
-    setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
-      encode(data, writable) {
-        return encodeGate.then(() => writeByte(data, writable))
-      },
-    })
+    setCodec(connection, { reset() {}, decode: () => null, encode: writeByte })
     const settled = vi.fn()
     const completion = connection.sendAndWait(Uint8Array.of(7))
     completion.then(settled)
 
     await Promise.resolve()
-    expect(settled).not.toHaveBeenCalled()
-    releaseEncode()
-    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce())
+    expect(write).toHaveBeenCalledOnce()
     expect(settled).not.toHaveBeenCalled()
 
     finishWrite()
@@ -274,27 +211,13 @@ describe('ServerConnection sendAndWait', () => {
     expect(settled).toHaveBeenCalledExactlyOnceWith('written')
   })
 
-  it('settles exactly once as closed when the connection closes during encoding', async () => {
-    let releaseEncode!: () => void
-    const encodeGate = new Promise<void>(resolve => { releaseEncode = resolve })
+  it('settles immediately as closed after the connection closes', async () => {
     const write = vi.fn(() => true)
     const connection = makeConnection(mockSocket({ write }))
-    setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
-      encode(data, writable) { return encodeGate.then(() => writeByte(data, writable)) },
-    })
-    const settled = vi.fn()
-    const completion = connection.sendAndWait(Uint8Array.of(8))
-    completion.then(settled)
-
     connection.close()
-    await expect(completion).resolves.toBe('closed')
-    releaseEncode()
-    await Promise.resolve()
-    await Promise.resolve()
 
+    await expect(connection.sendAndWait(Uint8Array.of(8))).resolves.toBe('closed')
     expect(write).not.toHaveBeenCalled()
-    expect(settled).toHaveBeenCalledExactlyOnceWith('closed')
   })
 
   it('settles a submitted write from its callback after the connection closes', async () => {
@@ -317,11 +240,11 @@ describe('ServerConnection sendAndWait', () => {
     expect(settled).toHaveBeenCalledExactlyOnceWith('write-failed')
   })
 
-  it('reports an encode rejection without leaving its completion pending', async () => {
+  it('reports a thrown encode without leaving its completion pending', async () => {
     const connection = makeConnection(mockSocket())
     setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
-      encode: () => Promise.reject(new Error('codec failed')),
+      reset: () => {}, decode: () => null,
+      encode: () => { throw new Error('codec failed') },
     })
 
     await expect(connection.sendAndWait(Uint8Array.of(10))).resolves.toBe('encode-failed')
@@ -354,32 +277,17 @@ describe('ServerConnection sendAndWait', () => {
     await expect(connection.sendAndWait(Uint8Array.of(13))).resolves.toBe('abandoned')
   })
 
-  it('closes after a stateful encode timeout without advancing the next packet', async () => {
+  it('closes and resolves timeout when a submitted write callback never fires', async () => {
     vi.useFakeTimers()
-    let releaseEncode!: () => void
-    const encodeGate = new Promise<void>(resolve => { releaseEncode = resolve })
     const write = vi.fn(() => true)
-    const encoded: number[] = []
     const connection = makeConnection(mockSocket({ write }))
-    setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
-      encode(data, writable) {
-        encoded.push(data[0]!)
-        return encodeGate.then(() => writeByte(data, writable))
-      },
-    })
+    setCodec(connection, { reset: () => {}, decode: () => null, encode: writeByte })
+
     const first = connection.sendAndWait(Uint8Array.of(14))
-    const second = connection.sendAndWait(Uint8Array.of(15))
-
     await vi.advanceTimersByTimeAsync(TRANSPORT_SETTLE_TIMEOUT_MS)
-    await expect(first).resolves.toBe('timeout')
-    await expect(second).resolves.toBe('closed')
-    expect(connection.closed).toBe(true)
-    expect(encoded).toEqual([14])
 
-    releaseEncode()
-    await vi.runAllTimersAsync()
-    expect(write).not.toHaveBeenCalled()
+    await expect(first).resolves.toBe('timeout')
+    expect(connection.closed).toBe(true)
   })
 
   it('lets a submitted sendAndWait settle from its callback after sendAndClose', async () => {
@@ -391,7 +299,7 @@ describe('ServerConnection sendAndWait', () => {
     })
     const connection = makeConnection(mockSocket({ write, end }))
     setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
+      reset: () => {}, decode: () => null,
       encode: writeByte,
     })
 
@@ -417,7 +325,7 @@ describe('ServerConnection sendAndWait', () => {
     const end = vi.fn()
     const connection = makeConnection(mockSocket({ write, end }))
     setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
+      reset: () => {}, decode: () => null,
       encode: writeByte,
     })
     const settled = vi.fn()
@@ -445,7 +353,7 @@ describe('ServerConnection sendAndWait', () => {
     })
     const connection = makeConnection(mockSocket({ write }))
     setCodec(connection, {
-      tag: () => new Uint8Array(), reset: () => {}, decode: () => null,
+      reset: () => {}, decode: () => null,
       encode: writeByte,
     })
 

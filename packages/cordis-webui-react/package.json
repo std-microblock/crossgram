@@ -13,9 +13,7 @@
     "./components": "./client/components.tsx",
     "./utils": "./client/utils.ts",
     "./session": "./client/session.ts",
-    "./icons": "./client/icons.tsx",
-    "./styles/tokens.css": "./client/styles/tokens.css",
-    "./styles/base.css": "./client/styles/base.css"
+    "./icons": "./client/icons.tsx"
   },
   "cordis": {
     "service": {
@@ -28,7 +26,6 @@
     }
   },
   "dependencies": {
-    "@cordisjs/fetch-file": "^1.0.3",
     "@cordisjs/muon": "^0.2.2",
     "@simplewebauthn/browser": "^13.1.0",
     "@tanstack/react-virtual": "^3.13.48",
@@ -37,8 +34,7 @@
     "path-to-regexp": "^8.3.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "schemastery": "^3.18.0",
-    "sonner": "^2.0.7"
+    "schemastery": "^3.18.0"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.1",

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 
 export interface ProcessResult {
   code: number
@@ -13,42 +13,15 @@ export type ProcessExecutor = (
 ) => Promise<ProcessResult>
 
 export const executeProcess: ProcessExecutor = (command, args, options = {}) => new Promise((resolve, reject) => {
-  const child = spawn(command, [...args], {
-    windowsHide: true,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  const stdout: Buffer[] = []
-  const stderr: Buffer[] = []
-  let settled = false
-  const timer = options.timeoutMs
-    ? setTimeout(() => {
-        if (settled) return
-        settled = true
-        child.kill()
-        reject(new Error(`${command} timed out after ${options.timeoutMs}ms`))
-      }, options.timeoutMs)
-    : undefined
-  timer?.unref()
-  child.stdout.on('data', chunk => stdout.push(Buffer.from(chunk)))
-  child.stderr.on('data', chunk => stderr.push(Buffer.from(chunk)))
-  child.on('error', (error) => {
-    if (settled) return
-    settled = true
-    if (timer) clearTimeout(timer)
+  const child = execFile(command, [...args], {
+    windowsHide: true, encoding: 'utf8', timeout: options.timeoutMs,
+  }, (error, stdout, stderr) => {
+    if (!error) return resolve({ code: 0, stdout, stderr })
+    if (error.killed && options.timeoutMs) return reject(new Error(`${command} timed out after ${options.timeoutMs}ms`))
+    if (typeof error.code === 'number') return resolve({ code: error.code, stdout, stderr })
     reject(error)
   })
-  child.on('close', (code) => {
-    if (settled) return
-    settled = true
-    if (timer) clearTimeout(timer)
-    resolve({
-      code: code ?? -1,
-      stdout: Buffer.concat(stdout).toString('utf8'),
-      stderr: Buffer.concat(stderr).toString('utf8'),
-    })
-  })
-  if (options.input !== undefined) child.stdin.end(options.input)
-  else child.stdin.end()
+  child.stdin?.end(options.input)
 })
 
 export function shellQuote(value: string): string {

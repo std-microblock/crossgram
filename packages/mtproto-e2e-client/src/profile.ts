@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { fetchRemotePublicKey, normalizePublicKey } from './approval.js'
 import type {
@@ -32,11 +32,11 @@ export function profilePaths(name: string, root = DEFAULT_ROOT): E2eProfilePaths
 }
 
 export async function resolveE2eProfile(options: OpenE2eClientOptions = {}): Promise<ResolvedE2eProfile> {
-  const name = validateProfileName(options.profile ?? 'default')
+  const name = options.profile ?? 'default'
   const paths = profilePaths(name, options.root)
   await mkdir(paths.directory, { recursive: true, mode: 0o700 })
   await chmod(paths.directory, 0o700).catch(() => {})
-  const saved = await readProfile(paths.config)
+  const saved = await readVersionedJson<E2eProfileConfig>(paths.config, `Unsupported profile version in ${paths.config}`)
   const sshHost = options.sshHost
     ?? (options.approval?.kind === 'ssh-http' ? options.approval.sshHost : undefined)
     ?? (saved?.approval?.kind === 'ssh-http' ? saved.approval.sshHost : undefined)
@@ -44,20 +44,7 @@ export async function resolveE2eProfile(options: OpenE2eClientOptions = {}): Pro
     ?? (options.approval?.kind === 'ssh-http' ? options.approval.remoteRsaKeyPath : undefined)
     ?? (saved?.approval?.kind === 'ssh-http' ? saved.approval.remoteRsaKeyPath : undefined)
     ?? DEFAULT_REMOTE_RSA_KEY
-  const publicKeyPem = options.publicKeyPem
-    ? normalizePublicKey(options.publicKeyPem)
-    : options.rsaKeyPath
-      ? await readPublicKey(options.rsaKeyPath)
-      : options.sshHost
-        ? await fetchRemotePublicKey(options.sshHost, remoteRsaKeyPath)
-        : saved?.publicKeyPem
-          ? normalizePublicKey(saved.publicKeyPem)
-          : sshHost
-            ? await fetchRemotePublicKey(sshHost, remoteRsaKeyPath)
-            : undefined
-  if (!publicKeyPem) {
-    throw new Error('No MTProto RSA public key is configured; pass --rsa-key or --ssh')
-  }
+  const publicKeyPem = await resolvePublicKey(options, saved, sshHost, remoteRsaKeyPath)
   const approval = resolveApproval(options, saved?.approval, sshHost, remoteRsaKeyPath)
   const host = options.host ?? saved?.host ?? (sshHost ? sshNetworkHost(sshHost) : '127.0.0.1')
   const port = options.port ?? saved?.port ?? 4430
@@ -73,6 +60,20 @@ export async function resolveE2eProfile(options: OpenE2eClientOptions = {}): Pro
   }
   await atomicJson(paths.config, config)
   return { name, paths, config }
+}
+
+async function resolvePublicKey(
+  options: OpenE2eClientOptions,
+  saved: E2eProfileConfig | undefined,
+  sshHost: string | undefined,
+  remoteRsaKeyPath: string,
+): Promise<string> {
+  if (options.publicKeyPem) return normalizePublicKey(options.publicKeyPem)
+  if (options.rsaKeyPath) return readPublicKey(options.rsaKeyPath)
+  if (options.sshHost) return fetchRemotePublicKey(options.sshHost, remoteRsaKeyPath)
+  if (saved?.publicKeyPem) return normalizePublicKey(saved.publicKeyPem)
+  if (sshHost) return fetchRemotePublicKey(sshHost, remoteRsaKeyPath)
+  throw new Error('No MTProto RSA public key is configured; pass --rsa-key or --ssh')
 }
 
 function resolveApproval(
@@ -110,44 +111,26 @@ export async function archiveCredentials(
   paths: E2eProfilePaths,
   onEvent?: (event: E2eClientEvent) => void,
 ): Promise<string[]> {
+  if (!await exists(paths.credentials)) return []
   const timestamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')
   const archive = resolve(paths.directory, 'stale', timestamp)
-  const candidates = [paths.credentials]
-  const existing: string[] = []
-  for (const candidate of candidates) {
-    if (await exists(candidate)) existing.push(candidate)
-  }
-  if (!existing.length) return []
+  const destination = resolve(archive, basename(paths.credentials))
   await mkdir(archive, { recursive: true, mode: 0o700 })
-  const moved: string[] = []
-  for (const candidate of existing) {
-    const destination = resolve(archive, basename(candidate))
-    await rename(candidate, destination)
-    moved.push(destination)
-  }
-  onEvent?.({ event: 'credential-archived', files: moved })
-  return moved
+  await rename(paths.credentials, destination)
+  onEvent?.({ event: 'credential-archived', files: [destination] })
+  return [destination]
 }
 
-export async function secureCredentialFiles(paths: E2eProfilePaths): Promise<void> {
-  await chmod(paths.credentials, 0o600).catch(() => {})
-}
-
-export async function credentialsExist(paths: E2eProfilePaths): Promise<boolean> {
+export function credentialsExist(paths: E2eProfilePaths): Promise<boolean> {
   return exists(paths.credentials)
 }
 
 export async function readCredentialSession(paths: E2eProfilePaths): Promise<string | undefined> {
-  try {
-    const value = JSON.parse(await readFile(paths.credentials, 'utf8')) as { version?: unknown, session?: unknown }
-    if (value.version !== 1 || typeof value.session !== 'string' || !value.session) {
-      throw new Error(`Malformed MTProto E2E credentials: ${paths.credentials}`)
-    }
-    return value.session
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw error
-  }
+  const message = `Malformed MTProto E2E credentials: ${paths.credentials}`
+  const value = await readVersionedJson<{ version?: unknown, session?: unknown }>(paths.credentials, message)
+  if (!value) return undefined
+  if (typeof value.session !== 'string' || !value.session) throw new Error(message)
+  return value.session
 }
 
 export async function writeCredentialSession(paths: E2eProfilePaths, session: string): Promise<void> {
@@ -168,10 +151,13 @@ export function sshNetworkHost(target: string): string {
     : withoutUser
 }
 
-async function readProfile(path: string): Promise<E2eProfileConfig | undefined> {
+async function readVersionedJson<T extends { version?: unknown }>(
+  path: string,
+  errorMessage: string,
+): Promise<T | undefined> {
   try {
-    const value = JSON.parse(await readFile(path, 'utf8')) as E2eProfileConfig
-    if (value.version !== 1) throw new Error(`Unsupported profile version in ${path}`)
+    const value = JSON.parse(await readFile(path, 'utf8')) as T
+    if (!value || typeof value !== 'object' || value.version !== 1) throw new Error(errorMessage)
     return value
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
@@ -192,9 +178,14 @@ async function readPublicKey(path: string): Promise<string> {
 async function atomicJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const temporary = `${path}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-  await rename(temporary, path)
-  await chmod(path, 0o600).catch(() => {})
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, path)
+    await chmod(path, 0o600).catch(() => {})
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {})
+    throw error
+  }
 }
 
 async function exists(path: string): Promise<boolean> {

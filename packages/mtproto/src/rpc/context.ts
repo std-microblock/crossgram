@@ -1,5 +1,5 @@
 import type { tl } from '@mtcute/core'
-import type { Context } from 'cordis'
+import type { Context, Logger } from 'cordis'
 import type Long from 'long'
 import type { ServerConnection } from '../transport/server-connection.js'
 import type { ServerSession } from '../session/server-session.js'
@@ -41,6 +41,23 @@ export interface MtprotoTrafficSample {
   timestamp: number
 }
 
+export type MtprotoDebugDirection = 'client->server' | 'server->client'
+export type MtprotoDebugPhase = 'handshake' | 'message' | 'connection'
+
+/** A decoded protocol interaction emitted by an MTProto server session. */
+export interface MtprotoDebugEvent {
+  direction: MtprotoDebugDirection
+  phase: MtprotoDebugPhase
+  connectionId: string
+  timestamp: number
+  messageId?: Long | string
+  seqNo?: number
+  authKeyId?: Uint8Array | string | null
+  sessionId?: Long | string
+  payload?: unknown
+  error?: string
+}
+
 /** 单次 RPC 调用的派生上下文信息 */
 export interface MtprotoRpcScope {
   connection: MtprotoConnectionScope
@@ -50,7 +67,6 @@ export interface MtprotoRpcScope {
 }
 
 export interface ServerRpcContext {
-  readonly cordis?: Context
   readonly mtprotoConnection?: MtprotoConnectionScope
   readonly mtprotoRpc?: MtprotoRpcScope
   connection: ServerConnection
@@ -75,7 +91,21 @@ export interface ServerRpcContext {
 }
 
 export type CordisServerRpcContext = Context & ServerRpcContext & {
-  readonly cordis: Context
   readonly mtprotoConnection: MtprotoConnectionScope
   readonly mtprotoRpc: MtprotoRpcScope
+}
+
+export function hasListeners(ctx: Context, event: string): boolean {
+  return (ctx.events._hooks[event]?.length ?? 0) > 0
+}
+
+export function isDebugEnabled(log: Logger): boolean {
+  const exporters = (log as unknown as {
+    service?: { exporters: Map<number, { levels?: Record<string, number> }> }
+  }).service?.exporters
+  if (!exporters) return typeof log.debug === 'function'
+  for (const exporter of exporters.values()) {
+    if ((exporter.levels?.[log.name] ?? exporter.levels?.default ?? log.level ?? 1) >= 3) return true
+  }
+  return false
 }

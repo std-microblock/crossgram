@@ -13,6 +13,14 @@ branch=${CROSSGRAM_BRANCH:-main}
 install_dir=${CROSSGRAM_INSTALL_DIR:-/opt/crossgram}
 state_dir=${CROSSGRAM_STATE_DIR:-/var/lib/crossgram}
 service_user=${CROSSGRAM_USER:-crossgram}
+postgres_host=${CROSSGRAM_POSTGRES_HOST:-127.0.0.1}
+postgres_port=${CROSSGRAM_POSTGRES_PORT:-5432}
+postgres_user=${CROSSGRAM_POSTGRES_USER:-crossgram}
+postgres_database=${CROSSGRAM_POSTGRES_DATABASE:-crossgram}
+webui_host=${CROSSGRAM_WEBUI_HOST:-127.0.0.1}
+webui_port=${CROSSGRAM_WEBUI_PORT:-3140}
+qqnt_endpoint=${CROSSGRAM_QQNT_ENDPOINT:-http://127.0.0.1:18767/v1}
+qqnt_ws_endpoint=${CROSSGRAM_QQNT_WS_ENDPOINT:-ws://127.0.0.1:18767/v1/events/ws}
 runtime_config=$install_dir/.runtime/app.yml
 deploy_base_url=${CROSSGRAM_DEPLOY_BASE_URL:-https://raw.githubusercontent.com/std-microblock/crossgram/main/deploy}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
@@ -96,9 +104,25 @@ template=$(mktemp)
 generated_config=
 trap 'rm -f "$template" ${generated_config:+"$generated_config"}' EXIT HUP INT TERM
 fetch_deploy_file app.production.yml "$template" 0600
+escape_sed() {
+  printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
 if [ ! -e "$runtime_config" ]; then
   generated_config=$(mktemp)
-  sed -e "s/__CROSSGRAM_PUBLIC_HOST__/$public_host/g" -e "s/__CROSSGRAM_PORT__/$port/g" "$template" > "$generated_config"
+  sed \
+    -e "s|__CROSSGRAM_PUBLIC_HOST__|$(escape_sed "$public_host")|g" \
+    -e "s|__CROSSGRAM_STATE_DIR__|$(escape_sed "$state_dir")|g" \
+    -e "s|__CROSSGRAM_PORT__|$(escape_sed "$port")|g" \
+    -e "s|__CROSSGRAM_POSTGRES_HOST__|$(escape_sed "$postgres_host")|g" \
+    -e "s|__CROSSGRAM_POSTGRES_PORT__|$(escape_sed "$postgres_port")|g" \
+    -e "s|__CROSSGRAM_POSTGRES_USER__|$(escape_sed "$postgres_user")|g" \
+    -e "s|__CROSSGRAM_POSTGRES_DATABASE__|$(escape_sed "$postgres_database")|g" \
+    -e "s|__CROSSGRAM_QQNT_ENDPOINT__|$(escape_sed "$qqnt_endpoint")|g" \
+    -e "s|__CROSSGRAM_QQNT_WS_ENDPOINT__|$(escape_sed "$qqnt_ws_endpoint")|g" \
+    -e "s|__CROSSGRAM_WEBUI_HOST__|$(escape_sed "$webui_host")|g" \
+    -e "s|__CROSSGRAM_WEBUI_PORT__|$(escape_sed "$webui_port")|g" \
+    "$template" > "$generated_config"
   install -m 0600 -o "$service_user" -g "$service_user" "$generated_config" "$runtime_config"
 fi
 chown "$service_user:$service_user" "$runtime_config"
@@ -113,6 +137,7 @@ fi
 
 systemctl daemon-reload
 CROSSGRAM_INSTALL_DIR="$install_dir" CROSSGRAM_USER="$service_user" CROSSGRAM_BRANCH="$branch" \
+  CROSSGRAM_STATE_DIR="$state_dir" \
   /usr/local/sbin/crossgram-update --no-restart
 systemctl enable --now crossgram.service
 

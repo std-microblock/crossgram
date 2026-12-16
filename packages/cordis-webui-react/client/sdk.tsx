@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useSyncExternalStore,
   type ComponentType,
@@ -57,19 +58,18 @@ export function useRpc<T extends object>(
 ): { readonly data: T; readonly ready: boolean } {
   const connection = useConnection()
   const state = useChannel<T>(id)
-  const methods = useRef(
-    new Map<string, (...args: unknown[]) => Promise<unknown>>(),
-  )
-  const data = useRef<T>(undefined as unknown as T)
-  if (!data.current) {
-    data.current = new Proxy({} as T, {
+  const data = useMemo(() => {
+    const methods = new Map<string, (...args: unknown[]) => Promise<unknown>>()
+    return new Proxy({} as T, {
       get(_target, key) {
         if (typeof key === 'string') {
           if (connection.state.entries[id]?.methods.includes(key)) {
-            const cache = methods.current
-            if (!cache.has(key))
-              cache.set(key, (...args) => connection.rpc(id, key, args))
-            return cache.get(key)
+            let fn = methods.get(key)
+            if (!fn) {
+              fn = (...args) => connection.rpc(id, key, args)
+              methods.set(key, fn)
+            }
+            return fn
           }
           return (connection.peek(id)?.value as any)?.[key]
         }
@@ -85,8 +85,8 @@ export function useRpc<T extends object>(
         configurable: true,
       }),
     })
-  }
-  return { data: data.current, ready: state.ready }
+  }, [connection, id])
+  return { data, ready: state.ready }
 }
 export interface PageProps {
   entryId: string

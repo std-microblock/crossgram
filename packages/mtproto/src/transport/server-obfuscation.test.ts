@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest'
+import { Context } from 'cordis'
 import { IntermediatePacketCodec, ObfuscatedPacketCodec, PaddedIntermediatePacketCodec } from '@mtcute/core'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
 import { LogManager } from '@mtcute/core/utils.js'
@@ -8,6 +9,7 @@ import { AbridgedPacketCodec, createServerObfuscation } from './server-obfuscati
 
 const crypto = new NodeCryptoProvider()
 const log = new LogManager('test', new NodePlatform()).create('test')
+const serverLog = new Context().logger('test')
 
 beforeAll(async () => {
   await crypto.initialize?.()
@@ -87,7 +89,7 @@ describe('createServerObfuscation', () => {
     const clientObf = new ObfuscatedPacketCodec(inner() as never)
     clientObf.setup?.(crypto, log)
     const header = await (clientObf.tag() as Promise<Uint8Array>)
-    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, log)
+    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, serverLog)
     return { clientObf, serverObf }
   }
 
@@ -123,7 +125,7 @@ describe('createServerObfuscation', () => {
     const clientObf = new ObfuscatedPacketCodec(clientInner)
     clientObf.setup?.(crypto, log)
     const header = await (clientObf.tag() as Promise<Uint8Array>)
-    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, log)
+    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, serverLog)
 
     const frame = crypto.randomBytes(64)
     const serverBytes = await clientEncode(serverObf, frame) // server.encode
@@ -136,7 +138,7 @@ describe('createServerObfuscation', () => {
     const clientObf = new ObfuscatedPacketCodec(clientInner)
     clientObf.setup?.(crypto, log)
     const header = await (clientObf.tag() as Promise<Uint8Array>)
-    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, log)
+    const { codec: serverObf } = createServerObfuscation(new Uint8Array(header), crypto, serverLog)
 
     const first = crypto.randomBytes(84)
     const second = crypto.randomBytes(84)

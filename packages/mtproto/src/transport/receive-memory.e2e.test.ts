@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
-import { MAX_RETAINED_RECEIVE_BYTES } from './receive-buffer.js'
+import { MAX_RETAINED_RECEIVE_BYTES } from './server-obfuscation.js'
 
 const run = promisify(execFile)
 const root = resolve(import.meta.dirname, '../../../..')

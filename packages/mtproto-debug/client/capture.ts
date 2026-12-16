@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react'
 import type { CapturedMtprotoEvent } from '../src/types.js'
 import type { MtprotoCaptureSnapshot } from '../src/capture-api.js'
-import { readResponse, sameOriginPath } from 'cordis-webui-react/utils'
+import { sameOriginPath } from 'cordis-webui-react/utils'
+import { fetchJson } from './http.js'
+
 export const CAPTURE_PAGE_SIZE = 100
 /**
  * Coalescing window for server-pushed capture revisions. The server bumps the
@@ -9,6 +17,7 @@ export const CAPTURE_PAGE_SIZE = 100
  * fetching so a burst collapses into one request. There is no periodic timer.
  */
 export const CAPTURE_FOLLOW_DELAY_MS = 250
+
 export interface CaptureFilters {
   grep?: string
   typeName?: string
@@ -20,13 +29,7 @@ export interface CaptureFilters {
   since?: string
 }
 export type CaptureMode = 'latest' | 'older' | 'follow'
-/**
- * The capture session is imperative (abortable requests, a detail cache) but
- * every value a page renders is exposed as a plain property. The setters below
- * mirror each React state into a ref, so async work that happens between
- * renders always reads the value it just produced; the state copy is what makes
- * React re-render.
- */
+
 export interface CaptureController {
   readonly events: CapturedMtprotoEvent[]
   readonly snapshot: MtprotoCaptureSnapshot | undefined
@@ -34,13 +37,9 @@ export interface CaptureController {
   readonly error: string
   readonly live: boolean
   readonly details: ReadonlyMap<number, CapturedMtprotoEvent>
-  /**
-   * Counterparts fetched from outside the visible window, keyed by the row they
-   * complete. A filter (or a page boundary) can hide one half of an RPC pair;
-   * the inspected event still shows its other half from here.
-   */
+  /** Counterparts fetched from outside the visible window, keyed by the row they complete. */
   readonly pairs: ReadonlyMap<number, CapturedMtprotoEvent>
-  /** Reload the window (or page it with `older`/`newer`); `follow` appends. */
+  /** Reload the window (or page it with `older`); `follow` appends. */
   load(mode?: CaptureMode): Promise<void>
   loadDetails(event: CapturedMtprotoEvent): Promise<void>
   /** Fetch the hidden request/response counterpart of an event, if there is one. */
@@ -50,102 +49,89 @@ export interface CaptureController {
   /** Follow server-pushed revisions, or stop following entirely. */
   setLive(value: boolean): void
 }
+
+type StateUpdater<T> = T | ((current: T) => T)
+
+function useRefState<T>(
+  initial: T | (() => T),
+): [RefObject<T>, (next: StateUpdater<T>) => void] {
+  const [value, setState] = useState(initial)
+  const ref = useRef(value)
+  const set = useCallback((next: StateUpdater<T>) => {
+    const resolved =
+      typeof next === 'function'
+        ? (next as (current: T) => T)(ref.current)
+        : next
+    ref.current = resolved
+    setState(resolved)
+  }, [])
+  return [ref, set]
+}
+
+function mergeEvents(
+  base: readonly CapturedMtprotoEvent[],
+  incoming: readonly CapturedMtprotoEvent[],
+): CapturedMtprotoEvent[] {
+  const merged = new Map(base.map((event) => [event.id, event]))
+  for (const event of incoming) merged.set(event.id, event)
+  return [...merged.values()].sort((a, b) => a.id - b.id)
+}
+
+function dedupeJob<K>(
+  jobs: Map<K, Promise<void>>,
+  key: K,
+  run: () => Promise<void>,
+): Promise<void> {
+  const pending = jobs.get(key)
+  if (pending) return pending
+  const task = run().finally(() => {
+    if (jobs.get(key) === task) jobs.delete(key)
+  })
+  jobs.set(key, task)
+  return task
+}
+
 export function useCapturePages(
   endpoint: string | undefined,
   filters: CaptureFilters,
   enabled: boolean,
   revision: number,
 ): CaptureController {
-  const [events, setEventsState] = useState<CapturedMtprotoEvent[]>([])
-  const [snapshot, setSnapshotState] = useState<MtprotoCaptureSnapshot>()
-  const [loading, setLoadingState] = useState(false)
-  const [error, setErrorState] = useState('')
-  const [live, setLiveState] = useState(true)
-  const [details, setDetailsState] = useState<
-    Map<number, CapturedMtprotoEvent>
-  >(() => new Map())
-  const [pairs, setPairsState] = useState<
-    Map<number, CapturedMtprotoEvent>
-  >(() => new Map())
-  const eventsRef = useRef(events),
-    snapshotRef = useRef(snapshot),
-    loadingRef = useRef(loading),
-    errorRef = useRef(error),
-    liveRef = useRef(live),
-    detailsRef = useRef(details),
-    pairsRef = useRef(pairs)
-  const setEvents = useCallback((next: CapturedMtprotoEvent[]) => {
-    eventsRef.current = next
-    setEventsState(next)
-  }, [])
-  const setSnapshot = useCallback(
-    (next: MtprotoCaptureSnapshot | undefined) => {
-      snapshotRef.current = next
-      setSnapshotState(next)
-    },
-    [],
+  const [eventsRef, setEvents] = useRefState<CapturedMtprotoEvent[]>([])
+  const [snapshotRef, setSnapshot] = useRefState<
+    MtprotoCaptureSnapshot | undefined
+  >(undefined)
+  const [loadingRef, setLoading] = useRefState(false)
+  const [errorRef, setError] = useRefState('')
+  const [liveRef, setLiveValue] = useRefState(true)
+  const [detailsRef, setDetails] = useRefState(
+    () => new Map<number, CapturedMtprotoEvent>(),
   )
-  const setLoading = useCallback((next: boolean) => {
-    loadingRef.current = next
-    setLoadingState(next)
-  }, [])
-  const setError = useCallback((next: string) => {
-    errorRef.current = next
-    setErrorState(next)
-  }, [])
-  const setLiveValue = useCallback((next: boolean) => {
-    liveRef.current = next
-    setLiveState(next)
-  }, [])
-  const setDetails = useCallback(
-    (
-      next:
-        | Map<number, CapturedMtprotoEvent>
-        | ((
-            value: Map<number, CapturedMtprotoEvent>,
-          ) => Map<number, CapturedMtprotoEvent>),
-    ) => {
-      const value = typeof next === 'function' ? next(detailsRef.current) : next
-      detailsRef.current = value
-      setDetailsState(value)
-    },
-    [],
-  )
-  const setPairs = useCallback(
-    (
-      next:
-        | Map<number, CapturedMtprotoEvent>
-        | ((
-            value: Map<number, CapturedMtprotoEvent>,
-          ) => Map<number, CapturedMtprotoEvent>),
-    ) => {
-      const value = typeof next === 'function' ? next(pairsRef.current) : next
-      pairsRef.current = value
-      setPairsState(value)
-    },
-    [],
+  const [pairsRef, setPairs] = useRefState(
+    () => new Map<number, CapturedMtprotoEvent>(),
   )
   // Always read the latest inputs from async callbacks and timers.
-  const endpointRef = useRef(endpoint),
-    filtersRef = useRef(filters),
-    enabledRef = useRef(enabled)
+  const endpointRef = useRef(endpoint)
+  const filtersRef = useRef(filters)
+  const enabledRef = useRef(enabled)
   endpointRef.current = endpoint
   filtersRef.current = filters
   enabledRef.current = enabled
-  const controllers = useRef(new Set<AbortController>()),
-    detailJobs = useRef(new Map<number, Promise<void>>()),
-    pairJobs = useRef(new Map<number, Promise<void>>())
-  const active = useRef(true),
-    generation = useRef(0),
-    initial = useRef(true)
-  const cursor = useRef<number | undefined>(undefined),
-    wantedDetails = useRef(new Set<number>())
+  const controllers = useRef(new Set<AbortController>())
+  const detailJobs = useRef(new Map<number, Promise<void>>())
+  const pairJobs = useRef(new Map<number, Promise<void>>())
+  const active = useRef(true)
+  const generation = useRef(0)
+  const initial = useRef(true)
+  const cursor = useRef<number | undefined>(undefined)
+  const wantedDetails = useRef(new Set<number>())
   const followTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
-      undefined,
-    ),
-    followPending = useRef(false),
-    lastRevision = useRef(revision)
+    undefined,
+  )
+  const followPending = useRef(false)
+  const lastRevision = useRef(revision)
   const debounce = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
   const cancel = useCallback(() => {
     generation.current++
     for (const controller of controllers.current) controller.abort()
@@ -154,48 +140,37 @@ export function useCapturePages(
     followPending.current = false
     setLoading(false)
   }, [setLoading])
+
   const request = useCallback(
     async (
       params: URLSearchParams,
       detail = false,
     ): Promise<MtprotoCaptureSnapshot> => {
-      const controller = new AbortController()
-      // Payload fetches are independent of the visible window: paging or
-      // following must not abort the detail an operator just opened. They are
-      // still discarded when `wantedDetails` changes.
-      if (!detail) controllers.current.add(controller)
-      const timeout = setTimeout(() => controller.abort(), 10_000)
+      // Payload fetches outlive the visible window: paging or following must
+      // not abort the detail an operator just opened.
+      const controller = detail ? undefined : new AbortController()
+      if (controller) controllers.current.add(controller)
       try {
         const url = new URL(sameOriginPath(endpointRef.current!))
         url.search = params.toString()
-        const response = await fetch(url.href, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: controller.signal,
-        })
-        if (!response.ok)
-          throw new Error('Capture request failed: HTTP ' + response.status)
-        const result = await readResponse(
-          response,
-          detail ? 8 * 1024 * 1024 : 2 * 1024 * 1024,
-        )
-        if (result.truncated)
-          throw new Error(
-            detail
-              ? 'This payload exceeds the 8 MiB preview budget. Use the raw event link to inspect it separately.'
-              : 'This summary page exceeds the 2 MiB preview budget.',
-          )
-        const parsed = JSON.parse(result.text) as MtprotoCaptureSnapshot
-        if (!Array.isArray(parsed.events))
+        const parsed = (await fetchJson(url.href, {
+          failure: 'Capture request failed',
+          maxBytes: detail ? 8 * 1024 * 1024 : 2 * 1024 * 1024,
+          truncatedMessage: detail
+            ? 'This payload exceeds the 8 MiB preview budget. Use the raw event link to inspect it separately.'
+            : 'This summary page exceeds the 2 MiB preview budget.',
+          signal: controller?.signal,
+        })) as MtprotoCaptureSnapshot
+        if (!parsed || !Array.isArray(parsed.events))
           throw new Error('Invalid capture response')
         return parsed
       } finally {
-        clearTimeout(timeout)
-        controllers.current.delete(controller)
+        if (controller) controllers.current.delete(controller)
       }
     },
     [],
   )
+
   const loadRef = useRef<(mode?: CaptureMode) => Promise<void>>(async () => {})
   /** One follow fetch per coalescing window, and only while following. */
   const scheduleFollow = useCallback(() => {
@@ -207,7 +182,6 @@ export function useCapturePages(
     )
       return
     if (loadingRef.current) {
-      // Finish the in-flight page first; the newest revision stays pending.
       followPending.current = true
       return
     }
@@ -216,7 +190,8 @@ export function useCapturePages(
       () => void loadRef.current('follow'),
       CAPTURE_FOLLOW_DELAY_MS,
     )
-  }, [])
+  }, [liveRef, loadingRef])
+
   const load = useCallback(
     async (mode: CaptureMode = 'latest') => {
       if (
@@ -252,22 +227,17 @@ export function useCapturePages(
             (event) =>
               result.oldestId !== undefined && event.id >= result.oldestId,
           )
-          const merged = new Map(retained.map((event) => [event.id, event]))
-          for (const event of result.events) merged.set(event.id, event)
-          setEvents([...merged.values()].sort((a, b) => a.id - b.id))
+          setEvents(mergeEvents(retained, result.events))
         } else if (mode === 'older') {
-          // Infinite scroll accumulates older pages instead of replacing the
-          // window; the follow cursor keeps pointing at the newest event.
-          const merged = new Map(
-            eventsRef.current.map((event) => [event.id, event]),
-          )
-          for (const event of result.events) merged.set(event.id, event)
-          setEvents([...merged.values()].sort((a, b) => a.id - b.id))
-        } else setEvents(result.events)
-        if (mode !== 'older')
+          setEvents(mergeEvents(eventsRef.current, result.events))
+        } else {
+          setEvents(result.events)
+        }
+        if (mode !== 'older') {
           cursor.current = result.hasNewer
             ? result.events.at(-1)?.id
             : result.newestId
+        }
         setSnapshot(
           mode === 'follow' &&
             eventsRef.current.length &&
@@ -299,17 +269,20 @@ export function useCapturePages(
     },
     [
       cancel,
+      eventsRef,
+      loadingRef,
       request,
       scheduleFollow,
       setDetails,
       setError,
       setEvents,
-      setLoading,
       setLiveValue,
+      setLoading,
       setSnapshot,
     ],
   )
   loadRef.current = load
+
   const keepDetails = useCallback(
     (ids: number[]) => {
       wantedDetails.current = new Set(ids.slice(0, 2))
@@ -320,19 +293,17 @@ export function useCapturePages(
     },
     [setDetails],
   )
+
   const loadDetails = useCallback(
-    async (event: CapturedMtprotoEvent): Promise<void> => {
-      if (!event.payloadOmitted || detailsRef.current.has(event.id)) return
-      const pending = detailJobs.current.get(event.id)
-      if (pending) return pending
-      const task = (async () => {
+    (event: CapturedMtprotoEvent): Promise<void> => {
+      if (!event.payloadOmitted || detailsRef.current.has(event.id))
+        return Promise.resolve()
+      return dedupeJob(detailJobs.current, event.id, async () => {
         try {
           const result = await request(
             new URLSearchParams({ id: String(event.id), limit: '1' }),
             true,
           )
-          // A payload fetch outlives the window that started it; only the
-          // current selection may store its result.
           if (!active.current || !wantedDetails.current.has(event.id)) return
           const detail = result.events.find((item) => item.id === event.id)
           if (!detail)
@@ -342,30 +313,18 @@ export function useCapturePages(
           if (active.current && wantedDetails.current.has(event.id))
             setError(cause instanceof Error ? cause.message : String(cause))
         }
-      })()
-      detailJobs.current.set(event.id, task)
-      await task
-      if (detailJobs.current.get(event.id) === task)
-        detailJobs.current.delete(event.id)
+      })
     },
-    [request, setDetails, setError],
+    [detailsRef, request, setDetails, setError],
   )
-  /**
-   * Fetch the other half of an RPC pair when the window does not hold it: the
-   * operator may be looking at a direction/`grep` filter, at a page boundary, or
-   * at a response whose request has already been dropped from the buffer. The
-   * query deliberately carries none of the window filters and asks for full
-   * payloads, so the inspector can show the counterpart exactly like a paired
-   * row. Failures stay silent: the visible window is still valid without it.
-   */
+
   const loadPair = useCallback(
-    async (event: CapturedMtprotoEvent): Promise<void> => {
-      if (!event.messageId && !event.requestMessageId) return
-      const pending = pairJobs.current.get(event.id)
-      if (pending) return pending
-      const task = (async () => {
+    (event: CapturedMtprotoEvent): Promise<void> => {
+      if (!event.messageId && !event.requestMessageId) return Promise.resolve()
+      return dedupeJob(pairJobs.current, event.id, async () => {
         const params = new URLSearchParams({ limit: '4' })
-        if (event.requestMessageId) params.set('messageId', event.requestMessageId)
+        if (event.requestMessageId)
+          params.set('messageId', event.requestMessageId)
         else params.set('requestMessageId', event.messageId!)
         if (event.connectionId) params.set('connectionId', event.connectionId)
         try {
@@ -383,17 +342,13 @@ export function useCapturePages(
           if (!partner || partner.id === event.id) return
           setPairs((value) => new Map(value).set(event.id, partner))
         } catch {
-          // A counterpart that is already gone (or too large to preview) only
-          // costs the second pane; it is not a capture error.
+          // A missing or oversized counterpart only costs the second pane.
         }
-      })()
-      pairJobs.current.set(event.id, task)
-      await task
-      if (pairJobs.current.get(event.id) === task)
-        pairJobs.current.delete(event.id)
+      })
     },
     [request, setPairs],
   )
+
   const filtersKey = JSON.stringify(filters)
   useEffect(() => {
     cancel()
@@ -411,8 +366,6 @@ export function useCapturePages(
       initial.current ? 0 : 200,
     )
     initial.current = false
-    // `filtersKey` is the value-equality source of truth, like the original
-    // effect that tracked `JSON.stringify(filters())`.
   }, [
     cancel,
     enabled,
@@ -425,6 +378,7 @@ export function useCapturePages(
     setPairs,
     setSnapshot,
   ])
+
   useEffect(() => {
     active.current = true
     const visibility = () => {
@@ -439,14 +393,14 @@ export function useCapturePages(
       document.removeEventListener('visibilitychange', visibility)
       wantedDetails.current.clear()
     }
-  }, [cancel])
+  }, [cancel, liveRef])
+
   useEffect(() => {
-    // The first revision belongs to the initial page load; later ones mean the
-    // server buffer changed and the follow fetch should catch up once.
     if (revision === lastRevision.current) return
     lastRevision.current = revision
     scheduleFollow()
   }, [revision, scheduleFollow])
+
   const setLiveMode = useCallback(
     (value: boolean) => {
       setLiveValue(value)
@@ -455,6 +409,7 @@ export function useCapturePages(
     },
     [load, setLiveValue],
   )
+
   return {
     get events() {
       return eventsRef.current

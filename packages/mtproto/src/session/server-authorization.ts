@@ -1,11 +1,14 @@
-import type { ICryptoProvider, Logger } from '@mtcute/core/utils.js'
+import type { KeyObject } from 'node:crypto'
+import type { ICryptoProvider } from '@mtcute/core/utils.js'
+import type { Logger } from 'cordis'
 import type { mtp } from '@mtcute/core'
 import type { TlReaderMap, TlWriterMap } from '@mtcute/tl-runtime'
-import { bigint, typed, u8 } from '@fuman/utils'
+import { bigint, hex, typed, u8 } from '@fuman/utils'
 import { TlBinaryReader, TlBinaryWriter, TlSerializationCounter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { generateKeyAndIvFromNonce } from '@mtcute/core/utils.js'
 import { rsaRawDecrypt, generatePq } from '../crypto/rsa-keygen.js'
+import { isDebugEnabled } from '../rpc/context.js'
 
 /** 兼容旧版 `req_pq`（服务端 reader map 支持，但 mtcute 未生成其类型） */
 interface LegacyReqPq {
@@ -37,9 +40,7 @@ export class PqChallengeStore {
   remember(clientNonce: Uint8Array, serverNonce: Uint8Array, pq: bigint): PendingPqChallenge {
     const now = this._now()
     this._prune(now)
-    while (this._challenges.length >= this._maxSize) {
-      this._challenges.shift()
-    }
+    while (this._challenges.length >= this._maxSize) this._challenges.shift()
 
     // TL reader 返回的可能是底层接收缓冲区的视图，复制一份以便跨帧及跨 TDLib 连接切换保留
     const challenge = {
@@ -55,14 +56,9 @@ export class PqChallengeStore {
   select(clientNonce: Uint8Array, serverNonce: Uint8Array): PendingPqChallenge {
     this._prune(this._now())
     const matchingNonce = this._challenges.filter((challenge) => typed.equal(challenge.clientNonce, clientNonce))
-    if (matchingNonce.length === 0) {
-      throw new Error('Step 2: invalid nonce from client')
-    }
-
+    if (matchingNonce.length === 0) throw new Error('Step 2: invalid nonce from client')
     const challenge = matchingNonce.find((candidate) => typed.equal(candidate.serverNonce, serverNonce))
-    if (!challenge) {
-      throw new Error('Step 2: invalid server nonce from client')
-    }
+    if (!challenge) throw new Error('Step 2: invalid server nonce from client')
     return challenge
   }
 
@@ -117,25 +113,18 @@ export async function doServerAuthorization(
   readerMap: TlReaderMap,
   writerMap: TlWriterMap,
   log: Logger,
-  privateKeyPem: string,
+  privateKey: KeyObject | string,
   keyFingerprint: Long,
   sendPlain: (message: mtp.TlObject) => Promise<void>,
   recvPlain: () => Promise<Uint8Array>,
   pqChallenges = new PqChallengeStore(),
 ): Promise<AuthorizationResult> {
-  const authLog = log.create('auth')
-
   // Step 1: 响应 PQ 请求直到收到 req_DH_params。
   // Telegram Desktop / TDLib 可能并发探测多个 req_pq，并在另一条 TCP 连接上继续发 req_DH_params，
   // 因此由外层 MTProto 服务跨会话共享 pqChallenges。
-
-  let clientNonce!: Uint8Array
-  let serverNonce!: Uint8Array
-  let pq!: bigint
   let reqDh: mtp.RawMt_req_DH_params
   for (;;) {
-    const obj = await receivePlainHandshakeObject(readerMap, authLog, recvPlain)
-
+    const obj = await receivePlainHandshakeObject(readerMap, log, recvPlain)
     if (obj._ === 'mt_req_DH_params') {
       reqDh = obj as mtp.RawMt_req_DH_params
       break
@@ -144,74 +133,46 @@ export async function doServerAuthorization(
       throw new Error(`Expected req_pq(_multi) or req_DH_params, got ${obj._}`)
     }
 
-    const challenge = pqChallenges.remember(
-      obj.nonce,
-      crypto.randomBytes(16),
-      generatePq().pq,
-    )
-
-    const resPq: mtp.RawMt_resPQ = {
+    const challenge = pqChallenges.remember(obj.nonce, crypto.randomBytes(16), generatePq().pq)
+    const pqBytes = bigint.toBytes(challenge.pq)
+    if (isDebugEnabled(log)) {
+      log.debug('auth step 1: received %s, nonce = %s → sending resPQ (pq = %s)', obj._, hex.encode(challenge.clientNonce), hex.encode(pqBytes))
+    }
+    await sendPlain({
       _: 'mt_resPQ',
       nonce: challenge.clientNonce,
       serverNonce: challenge.serverNonce,
-      pq: bigintToBytes(challenge.pq),
+      pq: pqBytes,
       serverPublicKeyFingerprints: [keyFingerprint],
-    }
-    authLog.debug(
-      'step 1: received %s, nonce = %h → sending resPQ (pq = %h)',
-      obj._,
-      challenge.clientNonce,
-      bigintToBytes(challenge.pq),
-    )
-    await sendPlain(resPq)
+    })
   }
 
   // Step 2: 校验 p * q == pq，解密 p_q_inner_data，返回 server_DH_params_ok
-
-  const selectedChallenge = pqChallenges.select(reqDh.nonce, reqDh.serverNonce)
-  clientNonce = selectedChallenge.clientNonce
-  serverNonce = selectedChallenge.serverNonce
-  pq = selectedChallenge.pq
-
-  const clientP = bigint.fromBytes(reqDh.p)
-  const clientQ = bigint.fromBytes(reqDh.q)
-  if (clientP * clientQ !== pq) {
+  const { clientNonce, serverNonce, pq } = pqChallenges.select(reqDh.nonce, reqDh.serverNonce)
+  if (bigint.fromBytes(reqDh.p) * bigint.fromBytes(reqDh.q) !== pq) {
     throw new Error('Step 2: p * q != pq')
   }
 
-  authLog.debug('step 2: received req_DH_params, decrypting inner data')
-
-  const decryptedData = rsaDecryptWithRetry(reqDh.encryptedData, crypto, privateKeyPem)
-
-  const innerReader = new TlBinaryReader(readerMap, decryptedData)
-  const pqInnerData = innerReader.object() as mtp.TlObject
-
+  log.debug('auth step 2: received req_DH_params, decrypting inner data')
+  const decryptedData = rsaDecrypt(reqDh.encryptedData, crypto, privateKey, log)
+  const pqInnerData = new TlBinaryReader(readerMap, decryptedData).object() as mtp.TlObject
   if (pqInnerData._ !== 'mt_p_q_inner_data_dc' && pqInnerData._ !== 'mt_p_q_inner_data_temp_dc') {
     throw new Error(`Expected p_q_inner_data_dc, got ${pqInnerData._}`)
   }
 
   const pqInner = pqInnerData as mtp.RawMt_p_q_inner_data_dc | mtp.RawMt_p_q_inner_data_temp_dc
   const temporary = pqInner._ === 'mt_p_q_inner_data_temp_dc'
-
-  if (!typed.equal(pqInner.nonce, clientNonce)) {
-    throw new Error('Step 2: invalid nonce in inner data')
-  }
-  if (!typed.equal(pqInner.serverNonce, serverNonce)) {
-    throw new Error('Step 2: invalid server nonce in inner data')
-  }
+  if (!typed.equal(pqInner.nonce, clientNonce)) throw new Error('Step 2: invalid nonce in inner data')
+  if (!typed.equal(pqInner.serverNonce, serverNonce)) throw new Error('Step 2: invalid server nonce in inner data')
 
   const newNonce = pqInner.newNonce
-  authLog.debug('step 2: decrypted inner data, newNonce = %h', newNonce)
+  if (isDebugEnabled(log)) log.debug('auth step 2: decrypted inner data, newNonce = %s', hex.encode(newNonce))
 
   // 生成服务端 DH 参数：私钥 a 与公钥 g_a = g^a mod prime
   const a = bigint.fromBytes(crypto.randomBytes(256))
   const gA = bigint.modPowBinary(DH_G, a, KNOWN_DH_PRIME)
-  const gABytes = bigint.toBytes(gA, 256)
-
   const serverTime = Math.floor(Date.now() / 1000)
-  const expiresAt = temporary
-    ? serverTime + pqInner.expiresIn
-    : undefined
+  const expiresAt = temporary ? serverTime + pqInner.expiresIn : undefined
 
   const serverDhInner: mtp.RawMt_server_DH_inner_data = {
     _: 'mt_server_DH_inner_data',
@@ -219,7 +180,7 @@ export async function doServerAuthorization(
     serverNonce,
     g: Number(DH_G),
     dhPrime: bigint.toBytes(KNOWN_DH_PRIME, 256),
-    gA: gABytes,
+    gA: bigint.toBytes(gA, 256),
     serverTime,
   }
 
@@ -235,100 +196,51 @@ export async function doServerAuthorization(
 
   const [aesKey, aesIv] = generateKeyAndIvFromNonce(crypto, serverNonce, newNonce)
   const ige = crypto.createAesIge(aesKey, aesIv)
-  const encryptedInner = ige.encrypt(innerWriter.uint8View.subarray(0, paddedLength))
+  const encryptedAnswer = ige.encrypt(innerWriter.uint8View.subarray(0, paddedLength))
 
-  const serverDhParamsOk: mtp.RawMt_server_DH_params_ok = {
-    _: 'mt_server_DH_params_ok',
-    nonce: clientNonce,
-    serverNonce,
-    encryptedAnswer: encryptedInner,
-  }
-
-  authLog.debug('step 2: sending server_DH_params_ok')
-  await sendPlain(serverDhParamsOk)
+  log.debug('auth step 2: sending server_DH_params_ok')
+  await sendPlain({ _: 'mt_server_DH_params_ok', nonce: clientNonce, serverNonce, encryptedAnswer })
 
   // Step 3: 接收 set_client_DH_params，派生 auth key 并返回 dh_gen_ok
-
-  const setClientDh = await receivePlainHandshakeObject(readerMap, authLog, recvPlain)
-
+  const setClientDh = await receivePlainHandshakeObject(readerMap, log, recvPlain)
   if (setClientDh._ !== 'mt_set_client_DH_params') {
     throw new Error(`Expected mt_set_client_DH_params, got ${setClientDh._}`)
   }
-
-  if (!typed.equal(setClientDh.nonce, clientNonce)) {
-    throw new Error('Step 3: invalid nonce from client')
-  }
-  if (!typed.equal(setClientDh.serverNonce, serverNonce)) {
-    throw new Error('Step 3: invalid server nonce from client')
-  }
+  if (!typed.equal(setClientDh.nonce, clientNonce)) throw new Error('Step 3: invalid nonce from client')
+  if (!typed.equal(setClientDh.serverNonce, serverNonce)) throw new Error('Step 3: invalid server nonce from client')
 
   const clientDhDecrypted = ige.decrypt(setClientDh.encryptedData)
-
   const clientDhHash = clientDhDecrypted.subarray(0, 20)
   const clientDhInnerReader = new TlBinaryReader(readerMap, clientDhDecrypted, 20)
   const clientDhInner = clientDhInnerReader.object() as mtp.RawMt_client_DH_inner_data
-
   if (clientDhInner._ !== 'mt_client_DH_inner_data') {
     throw new Error(`Expected mt_client_DH_inner_data, got ${clientDhInner._}`)
   }
-
   if (!typed.equal(clientDhHash, crypto.sha1(clientDhDecrypted.subarray(20, clientDhInnerReader.pos)))) {
     throw new Error('Step 3: invalid client DH inner data hash')
   }
 
   const gB = bigint.fromBytes(clientDhInner.gB)
-
-  if (gB <= 1n || gB >= KNOWN_DH_PRIME - 1n) {
-    throw new Error('Step 3: g_b is not within (1, dh_prime - 1)')
-  }
+  if (gB <= 1n || gB >= KNOWN_DH_PRIME - 1n) throw new Error('Step 3: g_b is not within (1, dh_prime - 1)')
   if (gB <= DH_SAFETY_RANGE || gB >= KNOWN_DH_PRIME - DH_SAFETY_RANGE) {
     throw new Error('Step 3: g_b is not within safety range')
   }
 
   const authKey = bigint.toBytes(bigint.modPowBinary(gB, a, KNOWN_DH_PRIME))
-  const authKeyAuxHash = crypto.sha1(authKey).subarray(0, 8)
-
+  const authKeyHash = crypto.sha1(authKey)
   const serverSaltBytes = u8.xor(newNonce.subarray(0, 8), serverNonce.subarray(0, 8))
   const saltDv = typed.toDataView(serverSaltBytes)
   const serverSalt = new Long(saltDv.getInt32(0, true), saltDv.getInt32(4, true))
-
-  const newNonceHash1 = crypto.sha1(u8.concat3(newNonce, [1], authKeyAuxHash)).subarray(4, 20)
-
+  const newNonceHash1 = crypto.sha1(u8.concat3(newNonce, [1], authKeyHash.subarray(0, 8))).subarray(4, 20)
   const timeOffset = serverTime - Math.floor(Date.now() / 1000)
 
-  const dhGenOk: mtp.RawMt_dh_gen_ok = {
-    _: 'mt_dh_gen_ok',
-    nonce: clientNonce,
-    serverNonce,
-    newNonceHash1: newNonceHash1,
+  if (isDebugEnabled(log)) {
+    log.debug('auth step 3: sending dh_gen_ok, auth key id = %s', hex.encode(authKeyHash.subarray(-8)))
   }
+  await sendPlain({ _: 'mt_dh_gen_ok', nonce: clientNonce, serverNonce, newNonceHash1 })
 
-  authLog.debug('step 3: sending dh_gen_ok, auth key id = %h', crypto.sha1(authKey).subarray(-8))
-  await sendPlain(dhGenOk)
-
-  authLog.info('server authorization successful')
-
+  log.info('server authorization successful')
   return { authKey, serverSalt, timeOffset, temporary, expiresAt }
-}
-
-/**
- * 解密 RSA 密文，优先尝试 MTProto 新版填充（`rsaPad` / OAEP+ 变体），失败则回退到旧版 SHA1 填充。
- */
-function rsaDecryptWithRetry(
-  encryptedData: Uint8Array,
-  crypto: ICryptoProvider,
-  privateKeyPem: string,
-): Uint8Array {
-  const ciphertext = bigint.fromBytes(encryptedData)
-  const plaintext = rsaRawDecrypt(ciphertext, privateKeyPem) // 256 bytes
-
-  const newData = tryUnpadNew(plaintext, crypto)
-  if (newData) return newData
-
-  const oldData = tryUnpadOld(plaintext, crypto)
-  if (oldData) return oldData
-
-  throw new Error('RSA decryption failed: could not unpad with either method')
 }
 
 /**
@@ -339,20 +251,17 @@ function rsaDecryptWithRetry(
  * 4. 反转前 192 字节，拆分为 `data(192) + hash(32)`
  * 5. 校验 `hash == SHA256(aesKey + data)`
  */
-function tryUnpadNew(plaintext: Uint8Array, crypto: ICryptoProvider): Uint8Array | null {
+function rsaDecrypt(
+  encryptedData: Uint8Array,
+  crypto: ICryptoProvider,
+  privateKey: KeyObject | string,
+  log: Logger,
+): Uint8Array {
+  const plaintext = rsaRawDecrypt(bigint.fromBytes(encryptedData), privateKey)
   try {
-    const xoredKey = plaintext.subarray(0, 32)
     const encrypted = plaintext.subarray(32)
-
-    const encryptedHash = crypto.sha256(encrypted)
-    const aesKey = u8.alloc(32)
-    for (let i = 0; i < 32; i++) {
-      aesKey[i] = xoredKey[i] ^ encryptedHash[i]
-    }
-
-    const aesIv = u8.alloc(32)
-    const ige = crypto.createAesIge(aesKey, aesIv)
-    const dataWithHash = ige.decrypt(encrypted)
+    const aesKey = u8.xor(plaintext.subarray(0, 32), crypto.sha256(encrypted))
+    const dataWithHash = crypto.createAesIge(aesKey, u8.alloc(32)).decrypt(encrypted)
 
     const reversed = u8.alloc(dataWithHash.length)
     reversed.set(dataWithHash)
@@ -360,53 +269,18 @@ function tryUnpadNew(plaintext: Uint8Array, crypto: ICryptoProvider): Uint8Array
 
     const data = reversed.subarray(0, 192)
     const hash = reversed.subarray(192)
-
     const expectedHash = crypto.sha256(u8.concat2(aesKey, data))
-    if (!typed.equal(hash, expectedHash)) {
-      console.error('[tryUnpadNew] hash mismatch!')
-      console.error('[tryUnpadNew] plaintext len:', plaintext.length)
-      console.error('[tryUnpadNew] encrypted len:', encrypted.length)
-      console.error('[tryUnpadNew] dataWithHash len:', dataWithHash.length)
-      console.error('[tryUnpadNew] data[0:4]:', Array.from(data.subarray(0, 4)))
-      console.error('[tryUnpadNew] hash:', Buffer.from(hash).toString('hex'))
-      console.error('[tryUnpadNew] expected:', Buffer.from(expectedHash).toString('hex'))
-      return null
+    if (typed.equal(hash, expectedHash)) return data
+
+    log.warn('RSA rsaPad unpad hash mismatch (plaintext=%d, encrypted=%d)', plaintext.length, encrypted.length)
+    if (isDebugEnabled(log)) {
+      log.debug(
+        'RSA rsaPad details: dataWithHash=%d data[0:4]=%s hash=%s expected=%s',
+        dataWithHash.length, hex.encode(data.subarray(0, 4)), hex.encode(hash), hex.encode(expectedHash),
+      )
     }
-
-    return data
-  } catch (e) {
-    console.error('[tryUnpadNew] exception:', e)
-    return null
+  } catch (error) {
+    log.warn('RSA rsaPad unpad failed: %s', error instanceof Error ? error.message : error)
   }
-}
-
-/**
- * 逆向解包旧版 `rsaEncrypt` 填充（`SHA1(data)(20) + data + randomPadding`）。
- * 现代客户端均使用新版 `rsaPad`，此处仅检查 TL constructor ID，不实际启用旧填充。
- */
-function tryUnpadOld(plaintext: Uint8Array, crypto: ICryptoProvider): Uint8Array | null {
-  try {
-    const hash = plaintext.subarray(0, 20)
-    const data = plaintext.subarray(20)
-
-    // mt_p_q_inner_data_dc = 0xAA57B5D5, mt_p_q_inner_data_temp_dc = 0x57069388
-    const constructorId = (data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24)) >>> 0
-    if (constructorId !== 0xAA57B5D5 && constructorId !== 0x57069388) {
-      return null
-    }
-
-    return null
-  } catch {
-    return null
-  }
-}
-
-function bigintToBytes(val: bigint): Uint8Array {
-  const hex = val.toString(16)
-  const padded = hex.length % 2 === 0 ? hex : `0${hex}`
-  const buf = new Uint8Array(padded.length / 2)
-  for (let i = 0; i < buf.length; i++) {
-    buf[i] = parseInt(padded.slice(i * 2, i * 2 + 2), 16)
-  }
-  return buf
+  throw new Error('RSA decryption failed: could not unpad')
 }

@@ -1,7 +1,7 @@
 import type { Context } from 'cordis'
 import type { Route } from '@cordisjs/plugin-server'
 import z from 'schemastery'
-import type ReactWebUI from './index.js'
+import type {} from './index.js'
 export interface ServerRoute {
   id: string
   method: string
@@ -37,19 +37,19 @@ export interface Data {
   requestLimit: number
   clear(): Promise<void>
 }
-export const name = 'webui-reactjs-server'
+export const name = 'webui-react-server'
 export const inject = ['server', 'webui']
 export const Config = z.object({
   requestLimit: z.natural().max(2000).default(500),
 })
 export function apply(ctx: Context, config: { requestLimit?: number } = {}) {
-  const limit = Math.max(0, Math.min(2000, config.requestLimit ?? 500))
-  const webui = ctx.get('webui') as unknown as ReactWebUI
+  const limit = config.requestLimit ?? 500
+  const webui = ctx.webui
   const active = new WeakMap<object, ServerRequest>(),
     cleanup = new Set<() => void>()
   let sequence = 0,
     stopped = false,
-    refreshTimer: ReturnType<typeof setTimeout> | undefined
+    refreshQueued = false
   const routeInfo = (route: Route) => {
     const method = 'method' in route ? String(route.method).toUpperCase() : 'WS'
     const path = String(route.path),
@@ -267,24 +267,25 @@ export function apply(ctx: Context, config: { requestLimit?: number } = {}) {
     { prepend: true },
   )
   const scheduleRefresh = () => {
-    refreshTimer ??= setTimeout(() => {
-      refreshTimer = undefined
+    if (refreshQueued) return
+    refreshQueued = true
+    queueMicrotask(() => {
+      refreshQueued = false
       if (!stopped)
         entry.mutate((value) => {
           value.routes = collect(value.routes)
         })
-    }, 0)
+    })
   }
   ctx.on('internal/plugin', scheduleRefresh)
   ctx.on('internal/status', scheduleRefresh)
   ctx.effect(
     () => () => {
       stopped = true
-      clearTimeout(refreshTimer)
       for (const dispose of cleanup) dispose()
       cleanup.clear()
     },
-    'webui-reactjs.server-monitor',
+    'webui-react.server-monitor',
   )
 }
 function size(value: unknown): number | undefined {

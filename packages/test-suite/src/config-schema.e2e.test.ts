@@ -16,12 +16,11 @@ import * as flashTransfer from '../../qq-flash-transfer-bot/src/index.js'
 import * as botApi from '../../telegram-bot-api/src/index.js'
 import * as resources from '../../telegram-resources/src/index.js'
 import * as stickerImporter from '../../telegram-sticker-importer/src/index.js'
-import * as updateStoreMemory from '../../update-store-memory/src/index.js'
-import * as updateStoreDatabase from '../../update-store-database/src/index.js'
+import * as updateStore from '../../update-store/src/index.js'
 
 const modules = {
   bridge, debug, mtproto, statistics, adminBot, qqnt, discord, matrix, wechat, staticPlatform, satoriPlatform,
-  satoriExporter, flashTransfer, botApi, resources, stickerImporter, updateStoreMemory, updateStoreDatabase,
+  satoriExporter, flashTransfer, botApi, resources, stickerImporter, updateStore,
 }
 
 describe('loader WebUI config discovery', () => {

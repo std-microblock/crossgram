@@ -1,5 +1,5 @@
-import type { MtprotoConnectionScope, MtprotoTrafficSample } from '@mtproto-relay/mtproto'
-import { LatencyHistogram } from './histogram.js'
+import { normalizeRemoteAddress, type MtprotoConnectionScope, type MtprotoTrafficSample } from '@mtproto-relay/mtproto'
+import { LatencyHistogram, round } from './histogram.js'
 import type {
   FileRouteDeviceSnapshot, IpSnapshot, MissingRpcSnapshot, RpcFailureCategory, RpcFailureSnapshot,
   RpcMethodCountSnapshot, RpcMethodSnapshot,
@@ -20,6 +20,8 @@ interface IpState {
   sentBytes: number
   intervalReceivedBytes: number
   intervalSentBytes: number
+  lastReceivedBytesPerSecond: number
+  lastSentBytesPerSecond: number
   rpcCount: number
   lastSeenAt: number
 }
@@ -45,6 +47,12 @@ interface FileRouteDeviceState {
   directFiles: number
   relayFiles: number
   lastSeenAt: number
+}
+
+interface RollupBucket {
+  key: number
+  points: StatisticsPoint[]
+  readonly retention: number
 }
 
 export interface FileRouteDevice {
@@ -80,7 +88,9 @@ const MAX_RECENT_FAILURES = 100
 const MAX_ERROR_MESSAGE_LENGTH = 500
 const MAX_FILE_ROUTE_DEVICES = 2_048
 const MAX_FILE_ROUTE_TRANSFERS = 16_384
+const MAX_IPS = 2_048
 const FILE_ROUTE_TRANSFER_TTL_MS = 10 * 60_000
+const OVERFLOW_FAILURE_REASON = '[其他错误原因：统计维度已达上限]'
 
 export class StatisticsCollector {
   readonly series: StatisticsSeries = { seconds: [], minutes: [], hours: [] }
@@ -110,20 +120,16 @@ export class StatisticsCollector {
   private totalConnections = 0
   private directFiles = 0
   private relayFiles = 0
-  private minuteBucket: StatisticsPoint[] = []
-  private hourBucket: StatisticsPoint[] = []
-  private minuteKey = -1
-  private hourKey = -1
-  private currentIntervalSeconds = 1
+  private readonly minuteBucket: RollupBucket = { key: -1, points: [], retention: 1_440 }
+  private readonly hourBucket: RollupBucket = { key: -1, points: [], retention: 168 }
 
   constructor(private readonly options: CollectorOptions) {}
 
   recordConnection(connection: MtprotoConnectionScope, state: 'open' | 'close', at = Date.now()): void {
-    const address = normalizeAddress(connection.remoteAddress)
-    const ip = this.ip(address, at)
+    const [address, ip] = this.ip(normalizeRemoteAddress(connection.remoteAddress), at)
     if (state === 'open') {
       if (this.connections.has(connection.id)) return
-      this.connections.set(connection.id, this.ips.has(address) ? address : 'other')
+      this.connections.set(connection.id, address)
       ip.activeConnections++
       ip.totalConnections++
       this.totalConnections++
@@ -138,8 +144,7 @@ export class StatisticsCollector {
   }
 
   recordTraffic(sample: MtprotoTrafficSample): void {
-    const address = normalizeAddress(sample.connection.remoteAddress)
-    const ip = this.ip(address, sample.timestamp)
+    const [, ip] = this.ip(normalizeRemoteAddress(sample.connection.remoteAddress), sample.timestamp)
     if (sample.direction === 'received') {
       this.receivedBytes += sample.bytes
       this.intervalReceivedBytes += sample.bytes
@@ -178,39 +183,32 @@ export class StatisticsCollector {
     this.fileRouteTransfers.set(transferKey, at)
     this.pruneFileRouteTransfers(at)
 
-    let deviceKey = input.device.key
-    let deviceInput = input.device
-    let device = this.fileRouteDevices.get(deviceKey)
-    if (!device && this.fileRouteDevices.size >= MAX_FILE_ROUTE_DEVICES) {
-      deviceKey = 'other'
-      deviceInput = {
-        key: deviceKey,
+    const [, device] = getOrCreateCapped(
+      this.fileRouteDevices,
+      input.device.key,
+      MAX_FILE_ROUTE_DEVICES,
+      'other',
+      () => ({
+        deviceModel: input.device.deviceModel,
+        systemVersion: input.device.systemVersion,
+        appVersion: input.device.appVersion,
+        langPack: input.device.langPack,
+        apiId: input.device.apiId,
+        directFiles: 0,
+        relayFiles: 0,
+        lastSeenAt: at,
+      }),
+      () => ({
         deviceModel: '其他设备',
         systemVersion: '—',
         appVersion: '—',
         langPack: 'other',
         apiId: 0,
-      }
-      device = this.fileRouteDevices.get(deviceKey)
-    }
-    if (!device) {
-      device = {
-        deviceModel: deviceInput.deviceModel,
-        systemVersion: deviceInput.systemVersion,
-        appVersion: deviceInput.appVersion,
-        langPack: deviceInput.langPack,
-        apiId: deviceInput.apiId,
         directFiles: 0,
         relayFiles: 0,
         lastSeenAt: at,
-      }
-      this.fileRouteDevices.set(deviceKey, device)
-    }
-    device.deviceModel = deviceInput.deviceModel
-    device.systemVersion = deviceInput.systemVersion
-    device.appVersion = deviceInput.appVersion
-    device.langPack = deviceInput.langPack
-    device.apiId = deviceInput.apiId
+      }),
+    )
     device.lastSeenAt = at
     if (input.route === 'direct') {
       this.directFiles++
@@ -234,13 +232,14 @@ export class StatisticsCollector {
     at?: number
   }): void {
     const at = input.at ?? Date.now()
+    const address = normalizeRemoteAddress(input.remoteAddress)
     this.rpc.record(input.durationMs)
     this.intervalRpc.record(input.durationMs)
     if (input.error) {
       this.rpcErrors++
       this.intervalRpcErrors++
       const errorCode = input.errorCode ?? 500
-      const errorMessage = normalizeErrorMessage(input.errorMessage)
+      const errorMessage = normalizeText(input.errorMessage) ?? '[无错误信息]'
       const category = classifyRpcFailure(errorCode, errorMessage)
       const key = `${category}:${errorCode}`
       const failure = this.failures.get(key) ?? {
@@ -249,17 +248,15 @@ export class StatisticsCollector {
       failure.count++
       failure.lastSeenAt = at
       this.failures.set(key, failure)
-      this.recordFailureReason({
-        method: input.method, category, errorCode, errorMessage, at,
-      })
+      this.recordFailureReason(input.method, category, errorCode, errorMessage, at)
       this.recentFailures.unshift({
         at,
         method: input.method,
         errorCode,
         errorMessage,
-        requestSummary: normalizeRequestSummary(input.requestSummary),
+        requestSummary: normalizeText(input.requestSummary),
         connectionId: input.connectionId,
-        remoteAddress: normalizeAddress(input.remoteAddress),
+        remoteAddress: address,
       })
       this.recentFailures.length = Math.min(this.recentFailures.length, MAX_RECENT_FAILURES)
       if (category === 'not-implemented') {
@@ -278,16 +275,11 @@ export class StatisticsCollector {
     method.histogram.record(input.durationMs)
     method.errors += Number(input.error)
     method.lastSeenAt = at
-    const address = normalizeAddress(input.remoteAddress)
-    const ip = this.ip(address, at)
+    const [, ip] = this.ip(address, at)
     ip.rpcCount++
     ip.lastSeenAt = at
     const currentFloor = this.slowest.at(-1)?.durationMs ?? 0
-    if (
-      input.durationMs >= this.options.slowThresholdMs
-      || this.slowest.length < 20
-      || input.durationMs > currentFloor
-    ) {
+    if (this.slowest.length < 20 || input.durationMs > currentFloor) {
       this.slowest.push({
         at, method: input.method, durationMs: round(input.durationMs),
         connectionId: input.connectionId, remoteAddress: address, error: input.error,
@@ -297,9 +289,8 @@ export class StatisticsCollector {
     }
   }
 
-  sample(runtime: RuntimeSnapshot, intervalSeconds: number, at = Date.now()): StatisticsSnapshot {
+  advance(runtime: RuntimeSnapshot, intervalSeconds: number, at = Date.now()): StatisticsPoint {
     const seconds = Math.max(0.001, intervalSeconds)
-    this.currentIntervalSeconds = seconds
     const rpcInterval = this.intervalRpc.snapshot()
     const packetInterval = this.intervalPacket.snapshot()
     const point: StatisticsPoint = {
@@ -326,32 +317,28 @@ export class StatisticsCollector {
       gcDurationMs: runtime.gcDurationMs,
     }
     appendBounded(this.series.seconds, point, this.options.secondRetention)
-    const nextMinuteKey = Math.floor(at / 60_000)
-    if (this.minuteKey !== -1 && nextMinuteKey !== this.minuteKey && this.minuteBucket.length) {
-      appendBounded(this.series.minutes, aggregatePoints(this.minuteBucket), 1_440)
-      this.minuteBucket = []
+    const minute = rollBucket(this.minuteBucket, this.series.minutes, Math.floor(at / 60_000), point)
+    if (minute) {
+      rollBucket(this.hourBucket, this.series.hours, Math.floor(minute.at / 3_600_000), minute)
     }
-    this.minuteKey = nextMinuteKey
-    this.minuteBucket.push(point)
-    const nextHourKey = Math.floor(at / 3_600_000)
-    if (this.hourKey !== -1 && nextHourKey !== this.hourKey && this.hourBucket.length) {
-      appendBounded(this.series.hours, aggregatePoints(this.hourBucket), 168)
-      this.hourBucket = []
-    }
-    this.hourKey = nextHourKey
-    this.hourBucket.push(point)
+    rollBucket(this.hourBucket, this.series.hours, Math.floor(at / 3_600_000))
 
-    const snapshot = this.snapshot(runtime, point)
     this.intervalRpc.reset()
     this.intervalPacket.reset()
     this.intervalRpcErrors = 0
     this.intervalReceivedBytes = 0
     this.intervalSentBytes = 0
     for (const ip of this.ips.values()) {
+      ip.lastReceivedBytesPerSecond = Math.round(ip.intervalReceivedBytes / seconds)
+      ip.lastSentBytesPerSecond = Math.round(ip.intervalSentBytes / seconds)
       ip.intervalReceivedBytes = 0
       ip.intervalSentBytes = 0
     }
-    return snapshot
+    return point
+  }
+
+  sample(runtime: RuntimeSnapshot, intervalSeconds: number, at = Date.now()): StatisticsSnapshot {
+    return this.snapshot(runtime, this.advance(runtime, intervalSeconds, at))
   }
 
   snapshot(runtime: RuntimeSnapshot = EMPTY_RUNTIME, latest?: StatisticsPoint): StatisticsSnapshot {
@@ -370,7 +357,7 @@ export class StatisticsCollector {
         receivedBytesPerSecond: latest?.receivedBytes ?? 0,
         sentBytesPerSecond: latest?.sentBytes ?? 0,
       },
-      runtime,
+      runtime: { ...runtime },
       methods: this.methodSnapshots(),
       methodDistribution: this.methodCountSnapshots(),
       failures: this.failureSnapshots(rpc.count),
@@ -421,16 +408,18 @@ export class StatisticsCollector {
     this.series.seconds.length = 0
     this.series.minutes.length = 0
     this.series.hours.length = 0
-    this.minuteBucket = []
-    this.hourBucket = []
-    this.minuteKey = -1
-    this.hourKey = -1
+    this.minuteBucket.points = []
+    this.minuteBucket.key = -1
+    this.hourBucket.points = []
+    this.hourBucket.key = -1
     for (const ip of this.ips.values()) {
       ip.totalConnections = ip.activeConnections
       ip.receivedBytes = 0
       ip.sentBytes = 0
       ip.intervalReceivedBytes = 0
       ip.intervalSentBytes = 0
+      ip.lastReceivedBytesPerSecond = 0
+      ip.lastSentBytesPerSecond = 0
       ip.rpcCount = 0
     }
   }
@@ -494,8 +483,8 @@ export class StatisticsCollector {
       totalConnections: state.totalConnections,
       receivedBytes: state.receivedBytes,
       sentBytes: state.sentBytes,
-      receivedBytesPerSecond: Math.round(state.intervalReceivedBytes / this.currentIntervalSeconds),
-      sentBytesPerSecond: Math.round(state.intervalSentBytes / this.currentIntervalSeconds),
+      receivedBytesPerSecond: state.lastReceivedBytesPerSecond,
+      sentBytesPerSecond: state.lastSentBytesPerSecond,
       rpcCount: state.rpcCount,
       lastSeenAt: state.lastSeenAt,
     })).sort((left, right) =>
@@ -504,20 +493,13 @@ export class StatisticsCollector {
       .slice(0, this.options.topIps)
   }
 
-  private ip(address: string, at: number): IpState {
-    let state = this.ips.get(address)
-    if (!state) {
-      if (this.ips.size >= 2_048) address = 'other'
-      state = this.ips.get(address)
-    }
-    if (!state) {
-      state = {
-        activeConnections: 0, totalConnections: 0, receivedBytes: 0, sentBytes: 0,
-        intervalReceivedBytes: 0, intervalSentBytes: 0, rpcCount: 0, lastSeenAt: at,
-      }
-      this.ips.set(address, state)
-    }
-    return state
+  private ip(address: string, at: number): [string, IpState] {
+    return getOrCreateCapped(this.ips, address, MAX_IPS, 'other', () => ({
+      activeConnections: 0, totalConnections: 0, receivedBytes: 0, sentBytes: 0,
+      intervalReceivedBytes: 0, intervalSentBytes: 0,
+      lastReceivedBytesPerSecond: 0, lastSentBytesPerSecond: 0,
+      rpcCount: 0, lastSeenAt: at,
+    }))
   }
 
   private pruneFileRouteTransfers(at: number): void {
@@ -530,41 +512,63 @@ export class StatisticsCollector {
     }
   }
 
-  private recordFailureReason(input: {
-    method: string
-    category: RpcFailureCategory
-    errorCode: number
-    errorMessage: string
-    at: number
-  }): void {
-    let key = `${input.method}\u0000${input.errorCode}\u0000${input.errorMessage}`
-    let state = this.failureReasons.get(key)
-    if (!state && this.failureReasons.size >= MAX_FAILURE_REASONS) {
-      key = `*\u0000${input.errorCode}\u0000[其他错误原因：统计维度已达上限]`
-      state = this.failureReasons.get(key)
-      input = {
-        ...input,
-        method: '*',
-        errorMessage: '[其他错误原因：统计维度已达上限]',
-      }
-    }
-    state ??= {
-      method: input.method,
-      category: input.category,
-      errorCode: input.errorCode,
-      errorMessage: input.errorMessage,
-      count: 0,
-      lastSeenAt: input.at,
-    }
+  private recordFailureReason(
+    method: string,
+    category: RpcFailureCategory,
+    errorCode: number,
+    errorMessage: string,
+    at: number,
+  ): void {
+    const [, state] = getOrCreateCapped(
+      this.failureReasons,
+      `${method}\u0000${errorCode}\u0000${errorMessage}`,
+      MAX_FAILURE_REASONS,
+      `*\u0000${errorCode}\u0000${OVERFLOW_FAILURE_REASON}`,
+      () => ({ method, category, errorCode, errorMessage, count: 0, lastSeenAt: at }),
+      () => ({ method: '*', category, errorCode, errorMessage: OVERFLOW_FAILURE_REASON, count: 0, lastSeenAt: at }),
+    )
     state.count++
-    state.lastSeenAt = input.at
-    this.failureReasons.set(key, state)
+    state.lastSeenAt = at
   }
 }
 
-function normalizeAddress(address?: string): string {
-  if (!address) return 'unknown'
-  return address.startsWith('::ffff:') ? address.slice(7) : address
+function getOrCreateCapped<V>(
+  map: Map<string, V>,
+  key: string,
+  limit: number,
+  overflowKey: string,
+  create: () => V,
+  createOverflow: () => V = create,
+): [string, V] {
+  let resolvedKey = key
+  let value = map.get(resolvedKey)
+  const overflowed = !value && map.size >= limit
+  if (overflowed) {
+    resolvedKey = overflowKey
+    value = map.get(resolvedKey)
+  }
+  if (!value) {
+    value = overflowed ? createOverflow() : create()
+    map.set(resolvedKey, value)
+  }
+  return [resolvedKey, value]
+}
+
+function rollBucket(
+  bucket: RollupBucket,
+  target: StatisticsPoint[],
+  key: number,
+  point?: StatisticsPoint,
+): StatisticsPoint | undefined {
+  let flushed: StatisticsPoint | undefined
+  if (bucket.key !== -1 && key !== bucket.key && bucket.points.length) {
+    flushed = aggregatePoints(bucket.points)
+    appendBounded(target, flushed, bucket.retention)
+    bucket.points = []
+  }
+  bucket.key = key
+  if (point) bucket.points.push(point)
+  return flushed
 }
 
 function appendBounded<T>(items: T[], value: T, maximum: number): void {
@@ -576,27 +580,37 @@ function ratio(value: number, total: number): number {
   return total ? round(value / total) : 0
 }
 
-function round(value: number): number {
-  return Math.round(value * 100) / 100
-}
-
 function aggregatePoints(points: StatisticsPoint[]): StatisticsPoint {
-  const sum = <K extends keyof StatisticsPoint>(key: K) => points.reduce((total, point) => total + Number(point[key]), 0)
-  const average = <K extends keyof StatisticsPoint>(key: K) => round(sum(key) / points.length)
-  const maximum = <K extends keyof StatisticsPoint>(key: K) => Math.max(...points.map(point => Number(point[key])))
+  let rpcCount = 0, rpcErrors = 0, rpcP90Ms = 0, rpcP99Ms = 0
+  let packetCount = 0, packetP90Ms = 0, receivedBytes = 0, sentBytes = 0
+  let cpuPercent = 0, eventLoopDelayP99Ms = 0, gcDurationMs = 0
+  for (const point of points) {
+    rpcCount += point.rpcCount
+    rpcErrors += point.rpcErrors
+    if (point.rpcP90Ms > rpcP90Ms) rpcP90Ms = point.rpcP90Ms
+    if (point.rpcP99Ms > rpcP99Ms) rpcP99Ms = point.rpcP99Ms
+    packetCount += point.packetCount
+    if (point.packetP90Ms > packetP90Ms) packetP90Ms = point.packetP90Ms
+    receivedBytes += point.receivedBytes
+    sentBytes += point.sentBytes
+    cpuPercent += point.cpuPercent
+    if (point.eventLoopDelayP99Ms > eventLoopDelayP99Ms) eventLoopDelayP99Ms = point.eventLoopDelayP99Ms
+    gcDurationMs += point.gcDurationMs
+  }
   const last = points.at(-1)!
+  const count = points.length
   return {
     at: last.at,
-    rpcCount: sum('rpcCount'),
-    rpcErrors: sum('rpcErrors'),
-    rpcP90Ms: maximum('rpcP90Ms'),
-    rpcP99Ms: maximum('rpcP99Ms'),
-    packetCount: sum('packetCount'),
-    packetP90Ms: maximum('packetP90Ms'),
-    receivedBytes: average('receivedBytes'),
-    sentBytes: average('sentBytes'),
+    rpcCount,
+    rpcErrors,
+    rpcP90Ms,
+    rpcP99Ms,
+    packetCount,
+    packetP90Ms,
+    receivedBytes: round(receivedBytes / count),
+    sentBytes: round(sentBytes / count),
     activeConnections: last.activeConnections,
-    cpuPercent: average('cpuPercent'),
+    cpuPercent: round(cpuPercent / count),
     rssBytes: last.rssBytes,
     heapUsedBytes: last.heapUsedBytes,
     externalBytes: last.externalBytes,
@@ -605,8 +619,8 @@ function aggregatePoints(points: StatisticsPoint[]): StatisticsPoint {
     cgroupAnonBytes: last.cgroupAnonBytes,
     cgroupFileBytes: last.cgroupFileBytes,
     cgroupSwapBytes: last.cgroupSwapBytes,
-    eventLoopDelayP99Ms: maximum('eventLoopDelayP99Ms'),
-    gcDurationMs: sum('gcDurationMs'),
+    eventLoopDelayP99Ms,
+    gcDurationMs,
   }
 }
 
@@ -619,16 +633,10 @@ function classifyRpcFailure(errorCode: number, errorMessage?: string): RpcFailur
   return 'other'
 }
 
-function normalizeErrorMessage(message?: string): string {
-  const normalized = message?.replace(/\s+/g, ' ').trim() || '[无错误信息]'
-  if (normalized.length <= MAX_ERROR_MESSAGE_LENGTH) return normalized
-  return `${normalized.slice(0, MAX_ERROR_MESSAGE_LENGTH - 1)}…`
-}
-
-function normalizeRequestSummary(summary?: string): string | undefined {
-  if (!summary) return
-  const normalized = summary.replace(/\s+/g, ' ').trim()
+function normalizeText(value?: string): string | undefined {
+  const normalized = value?.replace(/\s+/g, ' ').trim()
   if (!normalized) return
-  if (normalized.length <= MAX_ERROR_MESSAGE_LENGTH) return normalized
-  return `${normalized.slice(0, MAX_ERROR_MESSAGE_LENGTH - 1)}…`
+  return normalized.length <= MAX_ERROR_MESSAGE_LENGTH
+    ? normalized
+    : `${normalized.slice(0, MAX_ERROR_MESSAGE_LENGTH - 1)}…`
 }

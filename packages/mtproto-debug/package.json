@@ -16,6 +16,7 @@
       "required": [
         "mtproto",
         "server",
+        "timer",
         "webui"
       ]
     },
@@ -34,6 +35,7 @@
   },
   "peerDependencies": {
     "@cordisjs/plugin-server": "^1.6.2",
+    "@cordisjs/plugin-timer": "^1.1.2",
     "@mtproto-relay/mtproto": "workspace:*",
     "cordis": "^4.0.0-rc.5",
     "cordis-webui-react": "workspace:*"

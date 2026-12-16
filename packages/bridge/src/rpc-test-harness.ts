@@ -1,14 +1,13 @@
 import { Context } from 'cordis'
 import type { tl } from '@mtcute/core'
 import {
-  invokeRpc,
-  registerRpcRoute,
+  RpcRouter,
   type RpcHandler,
   type RpcResult,
   type ServerRpcContext,
 } from '@mtproto-relay/mtproto'
 
-/** Event-native decoded-RPC harness used by bridge protocol tests. */
+/** Decoded-RPC harness used by bridge protocol tests. */
 export interface CordisRpcTestHarness {
   register(method: string, handler: RpcHandler): void
   dispatch(context: ServerRpcContext, request: tl.RpcMethod): Promise<RpcResult>
@@ -17,16 +16,16 @@ export interface CordisRpcTestHarness {
 
 export function createCordisRpcTestHarness(): CordisRpcTestHarness {
   const ctx = new Context()
-  const disposers: Array<() => boolean> = []
+  const router = new RpcRouter()
   return {
     register(method, handler) {
-      disposers.push(registerRpcRoute(ctx, method, handler))
+      router.register(ctx, method, handler)
     },
     dispatch(context, request) {
-      return invokeRpc(ctx, context, request)
+      return router.dispatch(ctx, context, request)
     },
     dispose() {
-      for (const dispose of disposers.splice(0).reverse()) dispose()
+      void ctx.fiber.dispose()
     },
   }
 }

@@ -1,4 +1,5 @@
 import { Context } from 'cordis'
+import Timer from '@cordisjs/plugin-timer'
 import { afterEach, describe, expect, it } from 'vitest'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
@@ -102,6 +103,7 @@ async function startRelay() {
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
+  await ctx.plugin(Timer)
   const mtproto = ctx.plugin(Mtproto, { host: '127.0.0.1', port: 0 })
   await mtproto
   const pipeline = new MessageProjectionPipeline(ctx)

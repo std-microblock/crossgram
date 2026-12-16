@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useId } from 'react'
 import type { Appearance, Palette } from '../appearance.js'
 import { PageHeader } from '../components.js'
 import { SegmentedControl } from '../ui/SegmentedControl.js'
@@ -11,15 +11,9 @@ const modes: { value: Appearance; label: string }[] = [
   { value: 'dark', label: 'Dark' },
 ]
 export default function SettingsPage() {
-  const current = useAppearance()
-  const [pending, setPending] = useState<{
-    appearance: Appearance
-    palette: Palette
-  }>()
-  const selected = pending ?? current
+  const selected = useAppearance()
   const baseId = 'appearance' + useId().replaceAll(':', '')
   const update = (appearance: Appearance, palette: Palette) => {
-    setPending({ appearance, palette })
     setAppearance(appearance, palette)
   }
   return (

@@ -173,6 +173,13 @@ export class Entry<T extends object = any> {
         entries: { [this.id]: this.toJSON() },
       })
   }
+  get hasSubscribers(): boolean {
+    if (this.disposed) return false
+    for (const id in this.webui.clients) {
+      if (this.webui.clients[id].subscriptions.has(this.id)) return true
+    }
+    return false
+  }
   mutate(fn: (data: T) => void) {
     if (this.disposed || !this.data) return
     const mutation = observe(this.data, (value) => {

@@ -22,10 +22,10 @@ import { NodePlatform } from '@mtcute/node'
 import { ObfuscatedPacketCodec, type tl } from '@mtcute/core'
 import Long from 'long'
 import { Context } from 'cordis'
-import { Mtproto } from '../service.js'
-import { AUTH_KEY_DATA_IDLE_TTL_MS } from './auth-key-data-store.js'
+import Timer from '@cordisjs/plugin-timer'
+import { AUTH_KEY_DATA_IDLE_TTL_MS, Mtproto } from '../service.js'
 import { CURRENT_API_LAYER } from '../rpc/api-layer.js'
-import type { MtprotoDebugEvent, MtprotoDebugListener } from '../debug.js'
+import type { MtprotoDebugEvent } from '../rpc/context.js'
 import { AbridgedPacketCodec } from '../transport/server-obfuscation.js'
 import type { ServerConnection } from '../transport/server-connection.js'
 import { generateRsaKeyPair, type ServerRsaKey } from '../crypto/rsa-keygen.js'
@@ -501,7 +501,7 @@ function serverSessionId(key: ClientKey, data: Uint8Array): Long {
 }
 
 async function startServer(
-  onDebug?: MtprotoDebugListener,
+  onDebug?: (event: MtprotoDebugEvent) => void,
   options: { rsaKey?: ServerRsaKey, authKeyStore?: AuthKeyStore } = {},
 ): Promise<{
   ctx: Context
@@ -523,8 +523,10 @@ async function startServer(
   addPublicKey(crypto, rsaKey.publicKeyPem, false)
 
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
+  await timer
   const fiber = ctx.plugin(Mtproto, {
-    port: 0, host: '127.0.0.1', rsaKey, log, authKeyStore: options.authKeyStore,
+    port: 0, host: '127.0.0.1', rsaKey, authKeyStore: options.authKeyStore,
   })
   await fiber
   const disposeDebug = onDebug ? ctx.on('mtproto/debug', onDebug) : undefined
@@ -638,6 +640,7 @@ async function startServer(
     stop: async () => {
       disposeDebug?.()
       await fiber.dispose()
+      await timer.dispose()
     },
   }
 }
@@ -680,7 +683,7 @@ describe('e2e: obfuscated transport + PFS + RPC', () => {
       expect(await readRpcResult(client, key)).toMatchObject({ _: 'config', thisDc: 1 })
       expect(packetSequences.length).toBeGreaterThan(1)
       expect(packetSequences).toEqual([...packetSequences].sort((left, right) => left - right))
-      expect(rpcFibers).toEqual(['rpcInvocationFiber'])
+      expect(rpcFibers).toEqual(['connectionFiber'])
     } finally {
       disposeRpc()
       disposePacket()

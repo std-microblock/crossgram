@@ -17,7 +17,7 @@ import { BlockedPeerStore, type BlockedContentMode } from './blocked-peers.js'
 import {
   customReactionDocumentId, legacyInlineCustomEmojiDocumentId, ReactionRpc,
 } from './reaction-rpc.js'
-import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
 import { MessageProjectionPipeline } from './message-projection.js'
 
@@ -82,7 +82,7 @@ async function createHarness(
   const messageProjection = new MessageProjectionPipeline(ctx)
   // Share the update store with the test so cases can plant deliveries that no
   // publisher of this process owns, the way a restart leaves them behind.
-  const updateStore = new MemoryUpdateStoreBackend({ retention: updateDeliveryRetention })
+  const updateStore = new MemoryUpdateStore({ retention: updateDeliveryRetention })
   const store = new MessageStore(
     ctx.database, updateDeliveryRetention, updateStore, undefined, messageProjection,
   )

@@ -24,7 +24,7 @@ describe('MTProto E2E CLI', () => {
   })
 
   it('rejects missing and malformed option values', () => {
-    expect(() => clientOptions(parseArgs(['auth', '--ssh']))).toThrow(/requires a value/)
+    expect(() => parseArgs(['auth', '--ssh'])).toThrow(/argument missing/)
     expect(() => clientOptions(parseArgs(['auth', '--port', '70000']))).toThrow(/integer/)
   })
 })

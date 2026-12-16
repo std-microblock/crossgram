@@ -40,7 +40,7 @@ describe('MTProto debug serialization', () => {
       },
     })
     expect((event.payload as any).bytes.hex).toHaveLength(1_024)
-    expect(event.searchText).toContain('messages.sendmessage')
+    expect(event.searchText).toBe('')
     expect(() => JSON.stringify(event)).not.toThrow()
   })
 

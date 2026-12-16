@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -199,27 +199,29 @@ describe('Crossgram Docker Compose deployment', () => {
     expect(dockerfile).not.toMatch(/CROSSGRAM_POSTGRES_PASSWORD=|TELEGRAM_BOT_TOKEN_VERIFIER_SECRET=/)
   })
 
-  it('keeps the container runtime config in step with the systemd one', () => {
-    const systemd = read(deployDir, 'app.production.yml')
-    const docker = read(dockerDir, 'app.docker.yml')
-    expect(pluginNames(docker)).toEqual(pluginNames(systemd))
-    expect(pluginNames(docker).length).toBeGreaterThan(10)
-    expect(docker).toContain('__CROSSGRAM_STATE_DIR__/data/rsa-key.json')
-    expect(docker).toContain('__CROSSGRAM_STATE_DIR__/data/auth-keys.json')
-    expect(docker).toContain('__CROSSGRAM_STATE_DIR__/data/bridge-uploads')
-    expect(docker).toContain('__CROSSGRAM_STATE_DIR__/debug-scripts')
-    expect(docker).toContain('serverHost: __CROSSGRAM_PUBLIC_HOST__')
-    expect(docker).toContain('host: __CROSSGRAM_POSTGRES_HOST__')
-    expect(docker).toContain('port: __CROSSGRAM_POSTGRES_PORT__')
-    expect(docker).toContain('user: __CROSSGRAM_POSTGRES_USER__')
-    expect(docker).toContain('database: __CROSSGRAM_POSTGRES_DATABASE__')
-    expect(docker).toContain('password:\n          __jsExpr: process.env.CROSSGRAM_POSTGRES_PASSWORD')
-    expect(docker).toContain('endpoint: __CROSSGRAM_QQNT_ENDPOINT__')
-    expect(docker).toContain('webSocketEndpoint: __CROSSGRAM_QQNT_WS_ENDPOINT__')
-    expect(docker).toContain('host: __CROSSGRAM_WEBUI_HOST__')
-    expect(docker).toContain('port: __CROSSGRAM_WEBUI_PORT__')
-    expect(docker).not.toContain("'@cordisjs/plugin-database-sqlite'")
-    expect(docker).not.toContain('@cordisjs/plugin-server-webui')
+  it('shares the single production runtime config template with systemd', () => {
+    expect(existsSync(join(dockerDir, 'app.docker.yml'))).toBe(false)
+    const template = read(deployDir, 'app.production.yml')
+    expect(pluginNames(template).length).toBeGreaterThan(10)
+    expect(template).toContain('__CROSSGRAM_STATE_DIR__/data/rsa-key.json')
+    expect(template).toContain('__CROSSGRAM_STATE_DIR__/data/auth-keys.json')
+    expect(template).toContain('__CROSSGRAM_STATE_DIR__/data/bridge-uploads')
+    expect(template).toContain('__CROSSGRAM_STATE_DIR__/debug-scripts')
+    expect(template).toContain('serverHost: __CROSSGRAM_PUBLIC_HOST__')
+    expect(template).toContain('host: __CROSSGRAM_POSTGRES_HOST__')
+    expect(template).toContain('port: __CROSSGRAM_POSTGRES_PORT__')
+    expect(template).toContain('user: __CROSSGRAM_POSTGRES_USER__')
+    expect(template).toContain('database: __CROSSGRAM_POSTGRES_DATABASE__')
+    expect(template).toContain('password:\n          __jsExpr: process.env.CROSSGRAM_POSTGRES_PASSWORD')
+    expect(template).toContain('endpoint: __CROSSGRAM_QQNT_ENDPOINT__')
+    expect(template).toContain('webSocketEndpoint: __CROSSGRAM_QQNT_WS_ENDPOINT__')
+    expect(template).toContain('host: __CROSSGRAM_WEBUI_HOST__')
+    expect(template).toContain('port: __CROSSGRAM_WEBUI_PORT__')
+    expect(template).toContain("name: '@mtproto-relay/update-store'")
+    expect(template).toContain("name: 'cordis-webui-react/server'")
+    expect(template).not.toContain('mediaCachePath')
+    expect(template).not.toContain("'@cordisjs/plugin-database-sqlite'")
+    expect(template).not.toContain('@cordisjs/plugin-server-webui')
   })
 
   it('renders the runtime config from the environment, migrates it and starts cordis', () => {
@@ -230,8 +232,8 @@ describe('Crossgram Docker Compose deployment', () => {
     const calls = join(temp, 'calls')
     const rendered = join(temp, 'opt', '.runtime', 'app.yml')
     try {
-      mkdirSync(join(installDir, 'deploy', 'docker'), { recursive: true })
-      cpSync(join(dockerDir, 'app.docker.yml'), join(installDir, 'deploy', 'docker', 'app.docker.yml'))
+      mkdirSync(join(installDir, 'deploy'), { recursive: true })
+      cpSync(join(deployDir, 'app.production.yml'), join(installDir, 'deploy', 'app.production.yml'))
       cpSync(join(deployDir, 'migrate-runtime-config.mjs'), join(installDir, 'deploy', 'migrate-runtime-config.mjs'))
       writeFileSync(join(installDir, 'package.json'), '{"name":"crossgram"}\n')
       mkdirSync(binDir)
@@ -283,9 +285,9 @@ describe('Crossgram Docker Compose deployment', () => {
     const calls = join(temp, 'calls')
     const cordis = join(temp, 'opt', 'node_modules', 'cordis', 'bin.js')
     try {
-      mkdirSync(join(installDir, 'deploy', 'docker'), { recursive: true })
+      mkdirSync(join(installDir, 'deploy'), { recursive: true })
       mkdirSync(join(installDir, 'node_modules', 'cordis'), { recursive: true })
-      cpSync(join(dockerDir, 'app.docker.yml'), join(installDir, 'deploy', 'docker', 'app.docker.yml'))
+      cpSync(join(deployDir, 'app.production.yml'), join(installDir, 'deploy', 'app.production.yml'))
       cpSync(join(deployDir, 'migrate-runtime-config.mjs'), join(installDir, 'deploy', 'migrate-runtime-config.mjs'))
       writeFileSync(join(installDir, 'package.json'), '{"name":"crossgram"}\n')
       writeFileSync(cordis, '// fake cordis entry\n')
@@ -319,8 +321,8 @@ describe('Crossgram Docker Compose deployment', () => {
     const temp = mkdtempSync(join(tmpdir(), 'crossgram-docker-entrypoint-fail-'))
     const installDir = posix(join(temp, 'opt'))
     try {
-      mkdirSync(join(installDir, 'deploy', 'docker'), { recursive: true })
-      cpSync(join(dockerDir, 'app.docker.yml'), join(installDir, 'deploy', 'docker', 'app.docker.yml'))
+      mkdirSync(join(installDir, 'deploy'), { recursive: true })
+      cpSync(join(deployDir, 'app.production.yml'), join(installDir, 'deploy', 'app.production.yml'))
       const run = (extra: Record<string, string>) => execFileSync('sh', [join(dockerDir, 'entrypoint.sh')], {
         env: childEnvironment(undefined, {
           CROSSGRAM_INSTALL_DIR: installDir,

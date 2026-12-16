@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import { chromium } from 'playwright'
 import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -12,7 +13,19 @@ import {
   openPage,
   clickNav,
 } from './browser-test-utils.js'
-import type { MtprotoDebugEvent } from '../../mtproto/src/debug.js'
+// Structural subset of MtprotoDebugEvent to avoid pulling non-strict mtproto into the UI's strict tsconfig.
+interface MtprotoDebugEvent {
+  direction: 'client->server' | 'server->client'
+  phase: 'handshake' | 'message' | 'connection'
+  connectionId: string
+  timestamp: number
+  messageId?: unknown
+  seqNo?: number
+  authKeyId?: Uint8Array | string | null
+  sessionId?: unknown
+  payload?: unknown
+  error?: string
+}
 
 describe('React capture with the real MTProto capture backend', () => {
   it('tails the capture, saves/lists/downloads/deletes logs, filters, pages, inspects RPC results, reconnects and cleans up on mobile navigation', async () => {
@@ -31,7 +44,10 @@ describe('React capture with the real MTProto capture backend', () => {
       disposeMtproto = ctx.provide('mtproto', {} as never)
     const emitDebug = (event: MtprotoDebugEvent) =>
       (ctx.emit as Function)('mtproto/debug', event)
+    const timerFiber = ctx.plugin(Timer)
+    await timerFiber
     const fibers = [
+      timerFiber,
       ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
       ctx.plugin(ReactWebUI),
       ctx.plugin(debug, { maxEvents: 1000, recordingsPath }),

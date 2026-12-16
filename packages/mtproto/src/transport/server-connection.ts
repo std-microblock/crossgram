@@ -1,10 +1,24 @@
-import type { ServerTransportSocket } from './server-socket.js'
-import type { IPacketCodec } from '@mtcute/core'
-import type { ICryptoProvider, Logger } from '@mtcute/core/utils.js'
-import { IntermediatePacketCodec, PaddedIntermediatePacketCodec } from '@mtcute/core'
+import type { Duplex } from 'node:stream'
+import type { ICryptoProvider } from '@mtcute/core/utils.js'
+import type { Logger } from 'cordis'
 import { Bytes } from '@fuman/io'
-import { reclaimReceiveBuffer } from './receive-buffer.js'
-import { AbridgedPacketCodec, createServerObfuscation } from './server-obfuscation.js'
+import { hex } from '@fuman/utils'
+import { isDebugEnabled } from '../rpc/context.js'
+import {
+  createPlainCodec, createServerObfuscation, isTag4, reclaimReceiveBuffer, type ServerPacketCodec,
+} from './server-obfuscation.js'
+
+/**
+ * MTProto 服务端传输层所需的底层流接口。
+ * `net.Socket` 原生满足该结构；WebSocket 桥接层基于 `Duplex` 实现它，使浏览器客户端能通过 WS 承载同样的 MTProto 字节流。
+ */
+export interface ServerTransportSocket extends Duplex {
+  remoteAddress?: string
+  remotePort?: number
+  setNoDelay?(noDelay: boolean): unknown
+  setKeepAlive?(enable: boolean, initialDelayMs: number): unknown
+  setTimeout?(timeoutMs: number): unknown
+}
 
 export interface TransportTrafficSample {
   direction: 'received' | 'sent'
@@ -15,15 +29,6 @@ export interface TransportTrafficSample {
 export type TransportSendCompletion = 'written' | 'closed' | 'encode-failed' | 'write-failed' | 'abandoned' | 'timeout'
 
 export const TRANSPORT_SETTLE_TIMEOUT_MS = 30_000
-
-interface PendingSend {
-  data: Uint8Array
-  closeAfterWrite: boolean
-  abandoned: boolean
-  started: boolean
-  submitted: boolean
-  settle?: (outcome: TransportSendCompletion) => void
-}
 
 /**
  * 单个客户端传输连接，根据客户端首包自动识别 MTProto 传输协议：
@@ -36,31 +41,19 @@ export class ServerConnection {
   private _closed = false
   private _readPaused = false
   private _recvBuffer = Bytes.alloc(65536)
-  private _pendingSocketData: Uint8Array[] = []
-  private _decoding = false
-  private _pendingSends: PendingSend[] = []
-  private _completionSends = new Set<PendingSend>()
-  private _encoding = false
+  private _completionSends = new Set<(outcome: TransportSendCompletion) => void>()
   private _closing = false
   private _pendingCloseFrame: Uint8Array | null = null
   private _messageHandler: ((data: Uint8Array) => void) | null = null
-  private _codec: IPacketCodec | null = null
+  private _codec: ServerPacketCodec | null = null
   // 记录出现写背压（socket.write 返回 false）的起始时间，drain 时清零；用于检测对端假死但 TCP 仍保持 ESTABLISHED 的僵尸连接。
   private _backpressuredSince: number | null = null
-  private readonly _onDrain = (): void => {
-    this._backpressuredSince = null
-  }
+  private readonly _onDrain = (): void => { this._backpressuredSince = null }
   private readonly _onData = (data: Buffer): void => this._handleData(data)
   private readonly _onError = (error: Error): void => {
-    this._log.warn('socket error: %s', error.message)
+    this._log.warn('[%s] socket error: %s', this.label, error.message)
   }
-  private readonly _onClose = (): void => {
-    this._closed = true
-    this._readPaused = false
-    this._closing = true
-    this._settlePendingSends('closed')
-    this._backpressuredSince = null
-  }
+  private readonly _onClose = (): void => { this._markClosed() }
 
   constructor(
     private readonly _socket: ServerTransportSocket,
@@ -77,9 +70,7 @@ export class ServerConnection {
   listen(handler: (data: Uint8Array) => void): () => void {
     if (this._messageHandler) throw new Error('MTProto connection already has a frame consumer')
     this._messageHandler = handler
-    return () => {
-      this._messageHandler = null
-    }
+    return () => { this._messageHandler = null }
   }
 
   send(data: Uint8Array): void {
@@ -104,100 +95,60 @@ export class ServerConnection {
       return
     }
     if (!this._codec) {
-      this._log.warn('send() called before transport was detected; dropping %d bytes', data.length)
+      this._log.warn('[%s] send() called before transport was detected; dropping %d bytes', this.label, data.length)
       completion?.('abandoned')
       if (closeAfterWrite) this.close()
       return
     }
 
     if (closeAfterWrite) this._closing = true
-    const pending: PendingSend = {
-      data: new Uint8Array(data), closeAfterWrite, abandoned: false, started: false, submitted: false,
-    }
-    if (completion) {
-      this._completionSends.add(pending)
-      const timeout = setTimeout(() => {
-        pending.abandoned = true
-        this._settlePendingSend(pending, 'timeout')
-        if (pending.started || this._encoding) this.close()
-      }, TRANSPORT_SETTLE_TIMEOUT_MS)
-      pending.settle = (outcome) => {
-        clearTimeout(timeout)
-        completion(outcome)
-      }
-    }
-    // 混淆传输使用有状态的 AES-CTR，编码与底层写入必须严格保序
-    this._pendingSends.push(pending)
-    this._drainSendQueue()
-  }
-
-  private _drainSendQueue(): void {
-    if (this._encoding || this._closed) return
-    const pending = this._pendingSends.shift()
-    if (!pending) return
-    if (pending.abandoned) {
-      this._drainSendQueue()
+    const writable = Bytes.alloc(data.length + 16)
+    try {
+      this._codec.encode(data, writable)
+    } catch (error) {
+      this._log.error('[%s] transport encode failed: %s', this.label, error instanceof Error ? error.stack : error)
+      completion?.('encode-failed')
+      this.close()
       return
     }
 
-    this._encoding = true
-    pending.started = true
-    const writable = Bytes.alloc(pending.data.length + 16)
-    const write = () => {
-      if (this._closed) {
-        this._settlePendingSend(pending, 'closed')
-        return
-      }
-      if (pending.abandoned) return
-      const encoded = writable.result()
-      this._onTraffic?.({ direction: 'sent', bytes: encoded.length, timestamp: Date.now() })
-      if (pending.closeAfterWrite) {
-        this._pendingCloseFrame = encoded
+    const encoded = writable.result()
+    this._onTraffic?.({ direction: 'sent', bytes: encoded.length, timestamp: Date.now() })
+    if (closeAfterWrite) {
+      this._pendingCloseFrame = encoded
+      this._finishPendingClose()
+      return
+    }
+
+    let settle: ((outcome: TransportSendCompletion) => void) | undefined
+    if (completion) {
+      const timeout = setTimeout(() => {
+        settle!('timeout')
+        this.close()
+      }, TRANSPORT_SETTLE_TIMEOUT_MS)
+      timeout.unref?.()
+      settle = (outcome) => {
+        if (!this._completionSends.delete(settle!)) return
+        clearTimeout(timeout)
+        completion(outcome)
         this._finishPendingClose()
-      } else {
-        try {
-          pending.submitted = true
-          const flushed = this._socket.write(encoded, (error) => {
-            this._settlePendingSend(pending, error ? 'write-failed' : 'written')
-          })
-          if (!flushed && this._backpressuredSince === null) {
-            this._backpressuredSince = Date.now()
-          }
-        } catch (error) {
-          this._log.error('socket write failed: %s', error instanceof Error ? error.stack : error)
-          this._settlePendingSend(pending, 'write-failed')
-          this.close()
-        }
       }
-    }
-    const complete = () => {
-      this._encoding = false
-      this._drainSendQueue()
-    }
-    const fail = (error: unknown) => {
-      this._log.error('transport encode failed: %s', error instanceof Error ? error.stack : error)
-      this._settlePendingSend(pending, 'encode-failed')
-      this.close()
+      this._completionSends.add(settle)
     }
 
     try {
-      const result = this._codec!.encode(pending.data, writable)
-      if (result instanceof Promise) {
-        result.then(write, fail).finally(complete)
-      } else {
-        write()
-        complete()
+      const flushed = this._socket.write(
+        encoded,
+        settle ? (error) => settle(error ? 'write-failed' : 'written') : undefined,
+      )
+      if (!flushed && this._backpressuredSince === null) {
+        this._backpressuredSince = Date.now()
       }
     } catch (error) {
-      fail(error)
-      complete()
+      this._log.error('[%s] socket write failed: %s', this.label, error instanceof Error ? error.stack : error)
+      settle?.('write-failed')
+      this.close()
     }
-  }
-
-  private _settlePendingSend(pending: PendingSend, outcome: TransportSendCompletion): void {
-    if (!this._completionSends.delete(pending)) return
-    pending.settle?.(outcome)
-    this._finishPendingClose()
   }
 
   private _finishPendingClose(): void {
@@ -205,21 +156,20 @@ export class ServerConnection {
     const frame = this._pendingCloseFrame
     this._pendingCloseFrame = null
     this._closed = true
-    this._settlePendingSends('closed')
     this._socket.end(frame)
   }
 
-  private _settlePendingSends(outcome: TransportSendCompletion): void {
-    this._pendingSends.length = 0
-    for (const pending of this._completionSends) {
-      if (!pending.submitted) this._settlePendingSend(pending, outcome)
-    }
+  private _markClosed(): void {
+    this._closed = true
+    this._readPaused = false
+    this._closing = true
+    this._pendingCloseFrame = null
+    this._backpressuredSince = null
   }
 
   /** 当前连接持续处于写背压且对端未消费的毫秒数（正常时为 0） */
   get stalledForMs(): number {
-    if (this._backpressuredSince === null) return 0
-    return Date.now() - this._backpressuredSince
+    return this._backpressuredSince === null ? 0 : Date.now() - this._backpressuredSince
   }
 
   get bufferedBytes(): number {
@@ -252,11 +202,7 @@ export class ServerConnection {
 
   close(): void {
     if (this._closed) return
-    this._closed = true
-    this._readPaused = false
-    this._closing = true
-    this._settlePendingSends('closed')
-    this._backpressuredSince = null
+    this._markClosed()
     this._socket.off('drain', this._onDrain)
     this._socket.destroy()
   }
@@ -271,52 +217,23 @@ export class ServerConnection {
 
   private _handleData(data: Buffer): void {
     if (this._closed) return
-
     this._onTraffic?.({ direction: 'received', bytes: data.length, timestamp: Date.now() })
-    this._log.debug('received %d bytes from socket', data.length)
+    this._log.debug('[%s] received %d bytes from socket', this.label, data.length)
+    this._recvBuffer.writeSync(data.length).set(data)
 
-    // 拷贝底层的 socket Buffer 并串行解码，避免异步解码期间破坏接收游标和混淆流状态
-    this._pendingSocketData.push(new Uint8Array(data))
-    this._scheduleDecode()
-  }
-
-  private _scheduleDecode(): void {
-    if (this._decoding || this._closed) return
-    this._decoding = true
-    this._drainSocketData().catch((error) => {
-      this._log.error('transport decode failed: %s', error instanceof Error ? error.stack : error)
+    try {
+      if (!this._codec && !this._detectTransport()) return
+      while (!this._closed) {
+        const frame = this._codec!.decode(this._recvBuffer, false)
+        if (frame === null) break
+        this._log.debug('[%s] decoded frame: %d bytes', this.label, frame.length)
+        const owned = frame.buffer === this._recvBuffer.result().buffer ? new Uint8Array(frame) : frame
+        this._messageHandler?.(owned)
+      }
+      if (!this._closed) this._recvBuffer = reclaimReceiveBuffer(this._recvBuffer, 65536)
+    } catch (error) {
+      this._log.error('[%s] transport decode failed: %s', this.label, error instanceof Error ? error.stack : error)
       this.close()
-    }).finally(() => {
-      this._decoding = false
-      if (this._pendingSocketData.length > 0) this._scheduleDecode()
-    })
-  }
-
-  private async _drainSocketData(): Promise<void> {
-    while (!this._closed && this._pendingSocketData.length > 0) {
-      for (const chunk of this._pendingSocketData.splice(0)) {
-        const writeView = this._recvBuffer.writeSync(chunk.length)
-        writeView.set(chunk)
-        this._recvBuffer.disposeWriteSync(chunk.length)
-      }
-
-      if (!this._codec && !this._detectTransport()) continue
-
-      this._log.debug('recv buffer available for decode: %d bytes', this._recvBuffer.available)
-
-      for (;;) {
-        const frame = await this._codec!.decode(this._recvBuffer, false)
-        if (frame === null) {
-          this._log.debug('decode returned null (incomplete data), available: %d', this._recvBuffer.available)
-          break
-        }
-
-        this._log.debug('decoded frame: %d bytes', frame.length)
-        // 向下游异步管线传递独立拷贝，防止后续 reclaim 覆盖还未消费的数据
-        this._messageHandler?.(new Uint8Array(frame))
-      }
-
-      this._recvBuffer = reclaimReceiveBuffer(this._recvBuffer, 65536)
     }
   }
 
@@ -325,41 +242,29 @@ export class ServerConnection {
     if (avail < 1) return false
 
     const firstByte = this._recvBuffer.readSync(1)[0]
-    this._recvBuffer.rewind(1)
     if (firstByte === 0xef) {
-      this._recvBuffer.readSync(1)
-      this._codec = new AbridgedPacketCodec()
-      this._log.debug('transport detected: abridged (plaintext)')
+      this._codec = createPlainCodec(0xef, this._crypto)
+      this._log.debug('[%s] transport detected: abridged (plaintext)', this.label)
       return true
     }
+    this._recvBuffer.rewind(1)
 
     if (avail < 4) return false
     const tag = this._recvBuffer.readSync(4)
-    const isAll = (v: number) => tag[0] === v && tag[1] === v && tag[2] === v && tag[3] === v
-    const intermediate = isAll(0xee)
-    const padded = isAll(0xdd)
+    const plainTag = isTag4(tag, 0xee) ? 0xee : isTag4(tag, 0xdd) ? 0xdd : null
+    if (plainTag !== null) {
+      this._codec = createPlainCodec(plainTag, this._crypto)
+      this._log.debug('[%s] transport detected: %s (plaintext)', this.label, plainTag === 0xdd ? 'padded-intermediate' : 'intermediate')
+      return true
+    }
     this._recvBuffer.rewind(4)
 
-    if (intermediate) {
-      this._recvBuffer.readSync(4)
-      this._codec = new IntermediatePacketCodec()
-      this._log.debug('transport detected: intermediate (plaintext)')
-      return true
-    }
-    if (padded) {
-      this._recvBuffer.readSync(4)
-      const codec = new PaddedIntermediatePacketCodec()
-      codec.setup?.(this._crypto)
-      this._codec = codec
-      this._log.debug('transport detected: padded-intermediate (plaintext)')
-      return true
-    }
-
     if (avail < 64) return false
-    const header = new Uint8Array(this._recvBuffer.readSync(64))
-    const { codec, innerTag } = createServerObfuscation(header, this._crypto, this._log)
+    const { codec, innerTag } = createServerObfuscation(this._recvBuffer.readSync(64), this._crypto, this._log)
     this._codec = codec
-    this._log.debug('transport detected: obfuscated (inner tag %h)', innerTag)
+    if (isDebugEnabled(this._log)) {
+      this._log.debug('[%s] transport detected: obfuscated (inner tag %s)', this.label, hex.encode(innerTag))
+    }
     return true
   }
 }

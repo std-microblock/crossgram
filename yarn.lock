@@ -1897,7 +1897,6 @@ __metadata:
     "@mtcute/tl-runtime": "npm:^0.32.0"
     "@mtproto-relay/mtproto": "workspace:*"
     "@mtproto-relay/update-store": "workspace:*"
-    "@mtproto-relay/update-store-memory": "workspace:*"
     "@testing-library/react": "npm:^16.3.0"
     "@types/react": "npm:^19.2.0"
     "@types/react-dom": "npm:^19.2.0"
@@ -1961,6 +1960,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mtproto-relay/merged-forward@workspace:packages/merged-forward"
   dependencies:
+    "@cordisjs/plugin-timer": "npm:^1.1.2"
     "@mtcute/core": "npm:^0.32.1"
     "@mtproto-relay/bridge": "workspace:*"
     "@mtproto-relay/mtproto": "workspace:*"
@@ -1983,6 +1983,7 @@ __metadata:
     vitest: "npm:^4.1.10"
   peerDependencies:
     "@cordisjs/plugin-server": ^1.6.2
+    "@cordisjs/plugin-timer": ^1.1.2
     "@mtproto-relay/mtproto": "workspace:*"
     cordis: ^4.0.0-rc.5
     cordis-webui-react: "workspace:*"
@@ -2013,6 +2014,7 @@ __metadata:
     schemastery: "npm:^3.18.0"
     vitest: "npm:^4.1.10"
   peerDependencies:
+    "@cordisjs/plugin-timer": ^1.1.2
     "@mtproto-relay/mtproto": "workspace:*"
     cordis: ^4.0.0-rc.5
     cordis-webui-react: "workspace:*"
@@ -2033,7 +2035,12 @@ __metadata:
     schemastery: "npm:^3.18.0"
     ws: "npm:^8.21.3"
   peerDependencies:
+    "@cordisjs/plugin-server": ^1.6.0
+    "@cordisjs/plugin-timer": ^1.1.2
     cordis: ^4.0.0-rc.5
+  peerDependenciesMeta:
+    "@cordisjs/plugin-server":
+      optional: true
   languageName: unknown
   linkType: soft
 
@@ -2149,28 +2156,6 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@mtproto-relay/plugin-webui-auth@workspace:packages/plugin-webui-auth":
-  version: 0.0.0-use.local
-  resolution: "@mtproto-relay/plugin-webui-auth@workspace:packages/plugin-webui-auth"
-  dependencies:
-    schemastery: "npm:^3.18.0"
-    vitest: "npm:^4.1.10"
-  peerDependencies:
-    cordis: ^4.0.0-rc.5
-  languageName: unknown
-  linkType: soft
-
-"@mtproto-relay/plugin-webz@workspace:packages/plugin-webz":
-  version: 0.0.0-use.local
-  resolution: "@mtproto-relay/plugin-webz@workspace:packages/plugin-webz"
-  dependencies:
-    schemastery: "npm:^3.18.0"
-    vitest: "npm:^4.1.10"
-  peerDependencies:
-    cordis: ^4.0.0-rc.5
-  languageName: unknown
-  linkType: soft
-
 "@mtproto-relay/qq-flash-transfer-bot@workspace:packages/qq-flash-transfer-bot":
   version: 0.0.0-use.local
   resolution: "@mtproto-relay/qq-flash-transfer-bot@workspace:packages/qq-flash-transfer-bot"
@@ -2190,8 +2175,9 @@ __metadata:
     "@cordisjs/plugin-database-sqlite": "patch:@cordisjs/plugin-database-sqlite@npm%3A5.1.1#~/.yarn/patches/@cordisjs-plugin-database-sqlite-npm-5.1.1-4045a03a61.patch"
     "@cordisjs/plugin-http": "patch:@cordisjs/plugin-http@npm%3A1.5.1#~/.yarn/patches/@cordisjs-plugin-http-npm-1.5.1-ce3c6bdf99.patch"
     "@cordisjs/plugin-server": "patch:@cordisjs/plugin-server@npm%3A1.7.0#~/.yarn/patches/@cordisjs-plugin-server-npm-1.7.0-d8ed794d31.patch"
+    "@cordisjs/plugin-timer": "npm:^1.1.2"
     "@mtproto-relay/bridge": "workspace:*"
-    "@mtproto-relay/update-store-memory": "workspace:*"
+    "@mtproto-relay/update-store": "workspace:*"
     "@satorijs/core": "npm:^4.6.0"
     "@satorijs/plugin-server": "patch:@satorijs/plugin-server@npm%3A2.9.1#~/.yarn/patches/@satorijs-plugin-server-npm-2.9.1-7c53ae5ba4.patch"
     "@types/ws": "npm:^8.18.1"
@@ -2281,8 +2267,7 @@ __metadata:
     "@mtproto-relay/platform-wechat": "workspace:*"
     "@mtproto-relay/satori-exporter": "workspace:*"
     "@mtproto-relay/telegram-resources": "workspace:*"
-    "@mtproto-relay/update-store-database": "workspace:*"
-    "@mtproto-relay/update-store-memory": "workspace:*"
+    "@mtproto-relay/update-store": "workspace:*"
     "@satorijs/core": "npm:^4.6.0"
     cordis: "npm:4.0.0-rc.7"
     cordis-webui-react: "workspace:*"
@@ -2291,36 +2276,17 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@mtproto-relay/update-store-database@workspace:*, @mtproto-relay/update-store-database@workspace:packages/update-store-database":
+"@mtproto-relay/update-store@workspace:*, @mtproto-relay/update-store@workspace:packages/update-store":
   version: 0.0.0-use.local
-  resolution: "@mtproto-relay/update-store-database@workspace:packages/update-store-database"
+  resolution: "@mtproto-relay/update-store@workspace:packages/update-store"
   dependencies:
-    "@cordisjs/plugin-database-sqlite": "npm:^5.1.1"
+    "@cordisjs/plugin-database-sqlite": "patch:@cordisjs/plugin-database-sqlite@npm%3A5.1.1#~/.yarn/patches/@cordisjs-plugin-database-sqlite-npm-5.1.1-4045a03a61.patch"
     "@msgpack/msgpack": "npm:^3.1.3"
-    "@mtproto-relay/update-store": "workspace:*"
     schemastery: "npm:^3.18.0"
     vitest: "npm:^4.1.10"
   peerDependencies:
     "@cordisjs/plugin-database": ^4.0.0
-    cordis: ^4.0.0-rc.5
-  languageName: unknown
-  linkType: soft
-
-"@mtproto-relay/update-store-memory@workspace:*, @mtproto-relay/update-store-memory@workspace:packages/update-store-memory":
-  version: 0.0.0-use.local
-  resolution: "@mtproto-relay/update-store-memory@workspace:packages/update-store-memory"
-  dependencies:
-    "@mtproto-relay/update-store": "workspace:*"
-    schemastery: "npm:^3.18.0"
-  peerDependencies:
-    cordis: ^4.0.0-rc.5
-  languageName: unknown
-  linkType: soft
-
-"@mtproto-relay/update-store@workspace:*, @mtproto-relay/update-store@workspace:packages/update-store":
-  version: 0.0.0-use.local
-  resolution: "@mtproto-relay/update-store@workspace:packages/update-store"
-  peerDependencies:
+    "@cordisjs/plugin-timer": ^1.1.2
     cordis: ^4.0.0-rc.5
   languageName: unknown
   linkType: soft
@@ -3763,7 +3729,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "cordis-webui-react@workspace:packages/cordis-webui-react"
   dependencies:
-    "@cordisjs/fetch-file": "npm:^1.0.3"
     "@cordisjs/muon": "npm:^0.2.2"
     "@simplewebauthn/browser": "npm:^13.1.0"
     "@tanstack/react-virtual": "npm:^3.13.48"
@@ -3782,7 +3747,6 @@ __metadata:
     react: "npm:^19.2.0"
     react-dom: "npm:^19.2.0"
     schemastery: "npm:^3.18.0"
-    sonner: "npm:^2.0.7"
     vite: "npm:^7.3.2"
     vitest: "npm:^4.1.10"
   peerDependencies:
@@ -6757,20 +6721,6 @@ __metadata:
     ip-address: "npm:^10.1.1"
     smart-buffer: "npm:^4.2.0"
   checksum: 10c0/2d4350c31142b0931eb1758825b426bcbf4bfb5eed682ca48bc46dc9e7d1930ec366ea574ad49fc6c1fd9e9e17ce243be0ef13e31fc4b0319d9093f1fb19743c
-  languageName: node
-  linkType: hard
-
-"sonner@npm:^2.0.7":
-  version: 2.0.8
-  resolution: "sonner@npm:2.0.8"
-  peerDependencies:
-    "@types/react": ^18.0.0 || ^19.0.0
-    react: ^18.0.0 || ^19.0.0 || ^19.0.0-rc
-    react-dom: ^18.0.0 || ^19.0.0 || ^19.0.0-rc
-  peerDependenciesMeta:
-    "@types/react":
-      optional: true
-  checksum: 10c0/cc271f78dca7e7d7ce34a724883f3292ba671b5ed3d41732430df28c38a8f6a47e8e59da5fdd0b258ac07136db0cdaf02f8cda9afb9cc9f12d81b6c319b427f7
   languageName: node
   linkType: hard
 

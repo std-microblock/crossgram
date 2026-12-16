@@ -55,7 +55,6 @@
     "@mtcute/tl-runtime": "^0.32.0",
     "@mtproto-relay/mtproto": "workspace:*",
     "@mtproto-relay/update-store": "workspace:*",
-    "@mtproto-relay/update-store-memory": "workspace:*",
     "cron": "^4.4.0",
     "jsqr": "^1.4.0",
     "linkify-it": "^6.1.0",

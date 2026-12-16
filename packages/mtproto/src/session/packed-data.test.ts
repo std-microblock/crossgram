@@ -1,6 +1,6 @@
 import { deflateRawSync, deflateSync, gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { MAX_PACKED_DATA_UNPACKED_SIZE, unpackPackedData } from './packed-data.js'
+import { MAX_PACKED_DATA_UNPACKED_SIZE, unpackPackedData } from './server-session.js'
 
 describe('unpackPackedData', () => {
   const payload = new TextEncoder().encode('crossgram packed payload')

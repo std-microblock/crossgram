@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
-import { Toaster } from 'sonner'
 import { Icon } from './icons.js'
 import { PageHeader } from './components.js'
 import { listPages, orderOf, PageOutlet } from './registry.js'
@@ -9,7 +8,6 @@ import {
   useConnection,
   useConnectionState,
 } from './sdk.js'
-import { useAppearance } from './use-appearance.js'
 
 const SettingsPage = lazy(() => import('./pages/settings.js'))
 
@@ -35,7 +33,6 @@ export function App({ initialNotice: bootNotice }: { initialNotice?: string }) {
   )
   const navigation = useRef<HTMLElement>(null)
   const menuButton = useRef<HTMLButtonElement>(null)
-  const appearance = useAppearance()
   useEffect(() => {
     const media = matchMedia('(max-width: 820px)')
     const changed = () => setMobile(media.matches)
@@ -395,13 +392,6 @@ export function App({ initialNotice: bootNotice }: { initialNotice?: string }) {
           </span>
         </footer>
       </div>
-      <Toaster
-        position="top-center"
-        theme={
-          appearance.appearance === 'system' ? 'system' : appearance.appearance
-        }
-        toastOptions={{ className: 'webui-toast' }}
-      />
     </div>
   )
 }

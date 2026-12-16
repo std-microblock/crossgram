@@ -1,5 +1,7 @@
+import type { Context } from 'cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { Client, type Socket } from './client.js'
+import { Entry } from './entry.js'
 import {
   MAX_PENDING_RPC,
   MAX_REQUEST_BYTES,
@@ -177,5 +179,60 @@ describe('bounded subscription/RPC transport', () => {
     expect(socket.listeners.get('message')?.size).toBe(0)
     client.send({ type: 'again' })
     expect(socket.terminate).toHaveBeenCalledTimes(1)
+  })
+  it('tracks Entry.hasSubscribers across subscribe, unsubscribe, socket close, and entry dispose', async () => {
+    let cleanup: (() => void) | undefined
+    const ctx = {
+      effect: (fn: () => () => void) => {
+        cleanup = fn()
+        return () => cleanup?.()
+      },
+      get: () => undefined,
+      logger: { error: vi.fn() },
+    } as unknown as Context
+    const webui = {
+      version: 'react-1',
+      entries: Object.create(null) as Record<string, Entry>,
+      clients: Object.create(null) as Record<string, Client>,
+      broadcast: vi.fn(),
+      connectionChanged: vi.fn(),
+      getEntryFiles: () => [],
+      ctx,
+    } as unknown as WebUI
+    const entry = new Entry(
+      ctx,
+      webui,
+      { baseUrl: import.meta.url, client: 'server' },
+      { count: 0 },
+    )
+    await entry.ready
+    expect(entry.hasSubscribers).toBe(false)
+
+    const connect = () => {
+      const socket = new FakeSocket()
+      const client = new Client(webui, socket)
+      webui.clients[client.id] = client
+      const send = (type: string, body?: unknown) =>
+        client.receive({ data: JSON.stringify({ type, body }) })
+      return { socket, client, send }
+    }
+    const a = connect()
+    const b = connect()
+    await a.send('entry:subscribe', { id: entry.id })
+    await a.send('entry:subscribe', { id: entry.id })
+    await b.send('entry:subscribe', { id: entry.id })
+    expect(entry.hasSubscribers).toBe(true)
+
+    await a.send('entry:unsubscribe', { id: entry.id })
+    expect(entry.hasSubscribers).toBe(true)
+
+    b.socket.close(1000)
+    expect(entry.hasSubscribers).toBe(false)
+
+    await a.send('entry:subscribe', { id: entry.id })
+    expect(entry.hasSubscribers).toBe(true)
+    entry.dispose()
+    expect(entry.hasSubscribers).toBe(false)
+    a.client.dispose()
   })
 })

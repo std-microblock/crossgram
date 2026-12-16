@@ -4,9 +4,10 @@ import {
   PerformanceObserver,
   type EventLoopUtilization,
 } from 'node:perf_hooks'
-import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { getHeapStatistics } from 'node:v8'
+import { round } from './histogram.js'
 import type { RuntimeSnapshot } from './types.js'
 
 const CGROUP_SAMPLE_INTERVAL_MS = 5_000
@@ -36,9 +37,11 @@ export class RuntimeMonitor {
   private gcCount = 0
   private gcDurationMs = 0
   private readonly observer: PerformanceObserver
-  private readonly cgroupPath = unifiedCgroupPath()
+  private cgroupPath: string | null | undefined
   private cgroup = EMPTY_CGROUP_MEMORY
   private nextCgroupSampleAt = 0
+  private cgroupRefresh?: Promise<void>
+  private disposed = false
 
   constructor() {
     this.delay.enable()
@@ -51,6 +54,10 @@ export class RuntimeMonitor {
     this.observer.observe({ entryTypes: ['gc'] })
   }
 
+  init(): Promise<void> {
+    return this.refreshCgroup(performance.now())
+  }
+
   sample(): RuntimeSnapshot {
     const now = performance.now()
     const cpu = process.cpuUsage(this.previousCpu)
@@ -58,9 +65,8 @@ export class RuntimeMonitor {
     const elu = performance.eventLoopUtilization(this.previousElu)
     const memory = process.memoryUsage()
     const heap = getHeapStatistics()
-    if (now >= this.nextCgroupSampleAt) {
-      this.cgroup = readCgroupMemory(this.cgroupPath)
-      this.nextCgroupSampleAt = now + CGROUP_SAMPLE_INTERVAL_MS
+    if (now >= this.nextCgroupSampleAt && this.cgroupPath !== null) {
+      void this.refreshCgroup(now)
     }
     const result: RuntimeSnapshot = {
       cpuPercent: round((cpu.user + cpu.system) / (elapsedMs * 10)),
@@ -102,51 +108,70 @@ export class RuntimeMonitor {
   }
 
   dispose(): void {
+    this.disposed = true
     this.delay.disable()
     this.observer.disconnect()
   }
-}
 
-function unifiedCgroupPath(): string | undefined {
-  try {
-    const line = readFileSync('/proc/self/cgroup', 'utf8')
-      .split(/\r?\n/u)
-      .find((value) => value.startsWith('0::'))
-    if (!line) return
-    const relative = line.slice(3).replace(/^\/+/, '')
-    return resolve('/sys/fs/cgroup', relative)
-  } catch {
-    return
+  private refreshCgroup(now: number): Promise<void> {
+    if (this.disposed || this.cgroupPath === null) return Promise.resolve()
+    if (this.cgroupRefresh) return this.cgroupRefresh
+    this.nextCgroupSampleAt = now + CGROUP_SAMPLE_INTERVAL_MS
+    this.cgroupRefresh = (async () => {
+      if (this.cgroupPath === undefined) {
+        this.cgroupPath = await unifiedCgroupPath()
+      }
+      if (!this.cgroupPath || this.disposed) return
+      const snapshot = await readCgroupMemory(this.cgroupPath)
+      if (!this.disposed) this.cgroup = snapshot
+    })().finally(() => {
+      this.cgroupRefresh = undefined
+    })
+    return this.cgroupRefresh
   }
 }
 
-function readCgroupMemory(path: string | undefined): CgroupMemorySnapshot {
-  if (!path) return EMPTY_CGROUP_MEMORY
+async function unifiedCgroupPath(): Promise<string | null> {
   try {
-    const stat = new Map(readFileSync(resolve(path, 'memory.stat'), 'utf8')
-      .trim().split(/\r?\n/u).map((line) => {
-        const [key, value] = line.split(/\s+/u)
-        return [key!, finiteBytes(value)] as const
-      }))
+    const line = (await readFile('/proc/self/cgroup', 'utf8'))
+      .split(/\r?\n/u)
+      .find((value) => value.startsWith('0::'))
+    if (!line) return null
+    return resolve('/sys/fs/cgroup', line.slice(3).replace(/^\/+/, ''))
+  } catch {
+    return null
+  }
+}
+
+async function readCgroupMemory(path: string): Promise<CgroupMemorySnapshot> {
+  try {
+    const [statText, currentBytes, peakBytes, highBytes, maxBytes, swapBytes] = await Promise.all([
+      readFile(resolve(path, 'memory.stat'), 'utf8'),
+      readBytes(resolve(path, 'memory.current')),
+      readBytes(resolve(path, 'memory.peak')),
+      readBytes(resolve(path, 'memory.high')),
+      readBytes(resolve(path, 'memory.max')),
+      readBytes(resolve(path, 'memory.swap.current')),
+    ])
+    const stat = new Map(statText.trim().split(/\r?\n/u).map((line) => {
+      const [key, value] = line.split(/\s+/u)
+      return [key!, finiteBytes(value)] as const
+    }))
     return {
-      currentBytes: readBytes(resolve(path, 'memory.current')),
-      peakBytes: readBytes(resolve(path, 'memory.peak')),
-      highBytes: readBytes(resolve(path, 'memory.high')),
-      maxBytes: readBytes(resolve(path, 'memory.max')),
+      currentBytes, peakBytes, highBytes, maxBytes, swapBytes,
       anonBytes: stat.get('anon') ?? 0,
       fileBytes: stat.get('file') ?? 0,
       kernelBytes: stat.get('kernel') ?? 0,
       shmemBytes: stat.get('shmem') ?? 0,
-      swapBytes: readBytes(resolve(path, 'memory.swap.current')),
     }
   } catch {
     return EMPTY_CGROUP_MEMORY
   }
 }
 
-function readBytes(path: string): number {
+async function readBytes(path: string): Promise<number> {
   try {
-    return finiteBytes(readFileSync(path, 'utf8').trim())
+    return finiteBytes((await readFile(path, 'utf8')).trim())
   } catch {
     return 0
   }
@@ -160,8 +185,4 @@ function finiteBytes(value: string | undefined): number {
 
 function nanos(value: number): number {
   return Number.isFinite(value) ? round(value / 1_000_000) : 0
-}
-
-function round(value: number): number {
-  return Math.round(value * 100) / 100
 }

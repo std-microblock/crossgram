@@ -6,9 +6,11 @@ import {
   generatePrimeSync,
   createHash,
   constants,
+  type KeyObject,
 } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { bigint, hex, u8 } from '@fuman/utils'
 
 export interface ServerRsaKey {
   /** 客户端 patch 所用的 PKCS#1 PEM 公钥 */
@@ -21,40 +23,13 @@ export interface ServerRsaKey {
   exponent: string
 }
 
-function bytesToBigIntBE(bytes: Uint8Array): bigint {
-  let v = 0n
-  for (const b of bytes) v = (v << 8n) | BigInt(b)
-  return v
-}
-
-function bigIntToBytesBE(v: bigint): Uint8Array {
-  let hex = v.toString(16)
-  if (hex.length % 2) hex = `0${hex}`
-  const out = new Uint8Array(hex.length / 2)
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-  return out
-}
-
-function bigIntToBytesN(v: bigint, n: number): Uint8Array {
-  const out = new Uint8Array(n)
-  let x = v
-  for (let i = n - 1; i >= 0; i--) { out[i] = Number(x & 0xffn); x >>= 8n }
-  return out
-}
-
 /** TL bytes 编码：长度前缀 + 数据 + 4 字节对齐填充 */
 function tlBytes(data: Uint8Array): Uint8Array {
-  let head: number[]
-  let total: number
-  if (data.length < 254) {
-    head = [data.length]
-    total = 1 + data.length
-  } else {
-    head = [254, data.length & 0xff, (data.length >> 8) & 0xff, (data.length >> 16) & 0xff]
-    total = 4 + data.length
-  }
-  const pad = (4 - (total % 4)) % 4
-  const out = new Uint8Array(head.length + data.length + pad)
+  const head = data.length < 254
+    ? [data.length]
+    : [254, data.length & 0xff, (data.length >> 8) & 0xff, (data.length >> 16) & 0xff]
+  const total = head.length + data.length
+  const out = new Uint8Array(total + ((4 - (total % 4)) % 4))
   out.set(head, 0)
   out.set(data, head.length)
   return out
@@ -62,12 +37,9 @@ function tlBytes(data: Uint8Array): Uint8Array {
 
 /** 计算 Telegram RSA 指纹：取 SHA1(TL_bytes(n) ++ TL_bytes(e)) 末尾 8 字节逆序后的 16 位 hex */
 function computeFingerprint(n: bigint, e: bigint): string {
-  const serialized = new Uint8Array([...tlBytes(bigIntToBytesBE(n)), ...tlBytes(bigIntToBytesBE(e))])
+  const serialized = u8.concat2(tlBytes(bigint.toBytes(n)), tlBytes(bigint.toBytes(e)))
   const sha = createHash('sha1').update(serialized).digest()
-  const reversed = Uint8Array.from(sha.subarray(sha.length - 8)).reverse()
-  let fp = ''
-  for (const b of reversed) fp += b.toString(16).padStart(2, '0')
-  return fp
+  return hex.encode(u8.toReversed(sha.subarray(sha.length - 8)))
 }
 
 export function generateRsaKeyPair(): ServerRsaKey {
@@ -78,8 +50,8 @@ export function generateRsaKeyPair(): ServerRsaKey {
   })
 
   const jwk = createPublicKey(publicKey).export({ format: 'jwk' }) as { n: string, e: string }
-  const n = bytesToBigIntBE(new Uint8Array(Buffer.from(jwk.n, 'base64url')))
-  const e = bytesToBigIntBE(new Uint8Array(Buffer.from(jwk.e, 'base64url')))
+  const n = bigint.fromBytes(Buffer.from(jwk.n, 'base64url'))
+  const e = bigint.fromBytes(Buffer.from(jwk.e, 'base64url'))
 
   return {
     publicKeyPem: publicKey,
@@ -103,10 +75,9 @@ export function loadOrCreateRsaKeyPair(path: string): ServerRsaKey {
 }
 
 /** 裸 RSA 解密（无 padding），返回 256 字节大端 `ciphertext^d mod n`，外层负责去除 MTProto 填充 */
-export function rsaRawDecrypt(ciphertext: bigint, privateKeyPem: string): Uint8Array {
-  const key = createPrivateKey(privateKeyPem)
-  const input = Buffer.from(bigIntToBytesN(ciphertext, 256))
-  const out = privateDecrypt({ key, padding: constants.RSA_NO_PADDING }, input)
+export function rsaRawDecrypt(ciphertext: bigint, privateKey: KeyObject | string): Uint8Array {
+  const key = typeof privateKey === 'string' ? createPrivateKey(privateKey) : privateKey
+  const out = privateDecrypt({ key, padding: constants.RSA_NO_PADDING }, bigint.toBytes(ciphertext, 256))
   return new Uint8Array(out)
 }
 

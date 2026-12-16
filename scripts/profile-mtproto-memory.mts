@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { Context, type Fiber } from 'cordis';
+import Timer from '@cordisjs/plugin-timer';
 import { Bytes } from '@fuman/io';
 import { u8, typed } from '@fuman/utils';
 import { IntermediatePacketCodec, ObfuscatedPacketCodec } from '@mtcute/core';
@@ -16,9 +17,7 @@ import { NodePlatform } from '@mtcute/node';
 import { LogManager, createAesIgeForMessage, __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js';
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime';
 import Long from 'long';
-import { CURRENT_API_LAYER } from '../packages/mtproto/src/rpc/api-layer.js';
-import { Mtproto } from '../packages/mtproto/src/service.js';
-import { MemoryAuthKeyStore } from '../packages/mtproto/src/session/auth-key-store.js';
+import { CURRENT_API_LAYER, Mtproto, MemoryAuthKeyStore } from '@mtproto-relay/mtproto';
 const devices = Number(process.env.PROFILE_DEVICES ?? 8);
 const rounds = Number(process.env.PROFILE_ROUNDS ?? 64);
 const partBytes = Number(process.env.PROFILE_PART_BYTES ?? 524288);
@@ -40,10 +39,12 @@ async function server() {
         const key = keyFor(i);
         store.save(keyId(key), { key, apiLayer: CURRENT_API_LAYER });
     }
-    const ctx = new Context();
-    const fiber = ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', authKeyStore: store, log: logs });
-    await fiber;
-    const fibers: Fiber[] = [fiber];
+    const ctx = new Context().intercept('logger', { level: 0 });
+    const timerFiber = ctx.plugin(Timer);
+    await timerFiber;
+    const mtprotoFiber = ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', authKeyStore: store });
+    await mtprotoFiber;
+    const fibers: Fiber[] = [timerFiber, mtprotoFiber];
     let temporaryDirectory: string | undefined;
     if (fullApp) {
         const [{ default: Database }, { default: SQLite }, { default: Http }, { default: WebUI }, bridge, mergedForward, resources, platform, { default: UpdateStore }] = await Promise.all([
@@ -51,17 +52,18 @@ async function server() {
             import('@cordisjs/plugin-server'), import('cordis-webui-react'),
             import('../packages/bridge/src/index.js'), import('../packages/merged-forward/src/index.js'),
             import('../packages/telegram-resources/src/index.js'), import('../packages/platform-static/src/index.js'),
-            import('../packages/update-store-database/src/index.js'),
+            import('@mtproto-relay/update-store'),
         ]);
         const directory = resolve('work/memory-profile');
         await mkdir(directory, { recursive: true });
         temporaryDirectory = await mkdtemp(join(directory, 'wire-app-'));
-        fibers.push(ctx.plugin(Database), ctx.plugin(SQLite, { path: ':memory:' }), ctx.plugin(Http, { host: '127.0.0.1', port: 0 }), ctx.plugin(WebUI, { uiPath: '', apiPath: '/api' }), ctx.plugin(UpdateStore, { retention: 10000 }), ctx.plugin(bridge, { uploadPath: join(temporaryDirectory, 'uploads') }), ctx.plugin(mergedForward), ctx.plugin(resources), ctx.plugin(platform, { eventIntervalMs: 0, historySize: 10000, mediaPath: join(temporaryDirectory, 'media') }));
+        const base = [ctx.plugin(Database), ctx.plugin(SQLite, { path: ':memory:' }), ctx.plugin(Http, { host: '127.0.0.1', port: 0 }), ctx.plugin(WebUI, { uiPath: '', apiPath: '/api' })];
+        await Promise.all(base);
+        fibers.push(...base, ctx.plugin(UpdateStore, { retention: 10000 }), ctx.plugin(bridge, { uploadPath: join(temporaryDirectory, 'uploads') }), ctx.plugin(mergedForward), ctx.plugin(resources), ctx.plugin(platform, { eventIntervalMs: 0, historySize: 10000, mediaPath: join(temporaryDirectory, 'media') }));
         await Promise.all(fibers);
         await sleep(100);
         let identity: any;
         for (let attempt = 0; attempt < 200; attempt++) {
-            ;
             [identity] = await ctx.database.get('mtproto_auth_session', { platformId: 'static' });
             if (identity)
                 break;
@@ -103,7 +105,7 @@ async function server() {
     delay.enable();
     const sample = (phase: string) => ({ phase, memory: process.memoryUsage(), cpu: process.cpuUsage(), maxRssKiB: process.resourceUsage().maxRSS, received, bytes,
         connections: ctx.mtproto.activeConnectionCount, eventLoopP99Ms: delay.percentile(99) / 1e6,
-        obfuscationBuffers: [...(ctx.mtproto as any)._sessions].map((s: any) => { const b = s.connection._codec?._decodeBuf; return b ? { capacity: b.capacity, written: b.written, available: b.available } : null; }) });
+        obfuscationBuffers: [...(ctx.mtproto as any)._connections.values()].flatMap((e: any) => e.session ? [e.session] : []).map((s: any) => { const b = s.connection._codec?._decodeBuf; return b ? { capacity: b.capacity, written: b.written, available: b.available } : null; }) });
     const timer = setInterval(() => process.send?.({ type: 'sample', ...sample('traffic') }), 250);
     let stopping = false;
     const stop = async () => {

@@ -63,7 +63,6 @@ describe('MTProto capture recordings', () => {
     expect(isRecordingId('mtproto-20261020-100500-123-abcde')).toBe(false)
     expect(isRecordingId('../etc/passwd')).toBe(false)
     expect(isRecordingId('current')).toBe(false)
-    expect(() => createRecordingId(Date.now(), () => 'not-hex')).toThrow(/Invalid recording id/)
   })
 
   it('normalizes labels and rejects non-string or oversized labels', () => {
@@ -131,9 +130,7 @@ describe('MTProto capture recordings', () => {
       maxEvents: 10,
       events: [event(1)],
     })
-    // The caller's buffer must not be aliased by the document.
-    events.push(event(2))
-    expect(document.events).toHaveLength(1)
+    expect(document.events).toBe(events)
 
     const unlabelled = buildRecordingDocument({
       createdAt: stamp,
@@ -186,8 +183,7 @@ describe('MTProto capture recordings', () => {
     expect(meta).toEqual(summary)
     expect(meta.fileName).toBe(summary.fileName)
     expect(await store.list()).toEqual([summary])
-    expect(await store.fileName(summary.id)).toBe(summary.fileName)
-    expect(await store.readText(summary.id)).toBe(text)
+    expect(await store.readText(summary.id)).toEqual({ fileName: summary.fileName, text })
   })
 
   it('keeps distinct files when two labels slug to the same value', async () => {
@@ -203,8 +199,8 @@ describe('MTProto capture recordings', () => {
       first.fileName, first.id + '.meta.json',
       second.fileName, second.id + '.meta.json',
     ].sort())
-    expect(await store.readText(first.id)).toContain('hello-1')
-    expect(await store.readText(second.id)).toContain('hello-2')
+    expect((await store.readText(first.id)).text).toContain('hello-1')
+    expect((await store.readText(second.id)).text).toContain('hello-2')
     expect((await store.list()).map(item => item.fileName)).toEqual([second.fileName, first.fileName])
   })
 
@@ -221,8 +217,8 @@ describe('MTProto capture recordings', () => {
     const newer = await store.save(input([event(2), event(3)]), stamp + 1_000)
 
     expect((await store.list()).map(item => item.id)).toEqual([newer.id, older.id])
-    expect((await store.read(newer.id)).events.map(item => item.id)).toEqual([2, 3])
-    expect(await store.readText(older.id)).toContain('hello-1')
+    expect(JSON.parse((await store.readText(newer.id)).text).events.map((item: { id: number }) => item.id)).toEqual([2, 3])
+    expect((await store.readText(older.id)).text).toContain('hello-1')
 
     // Unlabelled and labelled recordings resolve through the meta sidecar.
     expect(newer.fileName).toBe(newer.id + '.json')
@@ -231,10 +227,10 @@ describe('MTProto capture recordings', () => {
     await store.remove(older.id)
     const files = (await readdir(directory)).sort()
     expect(files).toEqual([newer.fileName, newer.id + '.meta.json'].sort())
-    await expectRecordingError(store.read(older.id), 404, /not found/)
+    await expectRecordingError(store.readText(older.id), 404, /not found/)
     await expectRecordingError(store.remove(older.id), 404, /not found/)
-    await expectRecordingError(store.read('../secret'), 400, /Invalid recording id/)
-    await expectRecordingError(store.fileName('../secret'), 400, /Invalid recording id/)
+    await expectRecordingError(store.readText('../secret'), 400, /Invalid recording id/)
+    await expectRecordingError(store.remove('../secret'), 400, /Invalid recording id/)
   })
 
   it('prunes the oldest recordings past the retained limit', async () => {
@@ -244,7 +240,7 @@ describe('MTProto capture recordings', () => {
     const third = await store.save(input([event(3)]), stamp + 2_000)
 
     expect((await store.list()).map(item => item.id)).toEqual([third.id, second.id])
-    await expectRecordingError(store.read(first.id), 404, /not found/)
+    await expectRecordingError(store.readText(first.id), 404, /not found/)
     expect((await readdir(directory)).sort()).toEqual([
       second.fileName, second.id + '.meta.json',
       third.fileName, third.id + '.meta.json',
@@ -264,43 +260,21 @@ describe('MTProto capture recordings', () => {
     expect(await store.list()).toEqual([summary])
   })
 
-  it('resolves legacy metas without fileName and rejects escaping names', async () => {
+  it('ignores metas without a safe fileName and rejects escaping names', async () => {
     const { directory, store } = await temporaryStore()
     const id = 'mtproto-20261020-100500-123-abcdef'
-    const recording = {
-      format: RECORDING_FORMAT,
-      version: RECORDING_VERSION,
-      createdAt: 1,
-      capturing: true,
-      dropped: 0,
-      maxEvents: 10,
-      events: [],
-    }
-    await writeFile(join(directory, id + '.json'), JSON.stringify(recording))
-    const legacy = { id, createdAt: 1, eventCount: 0, dropped: 0, maxEvents: 10, bytes: 5 }
+    await writeFile(join(directory, id + '.json'), '{}')
+    const legacy = { id, createdAt: 1, eventCount: 0, dropped: 0, maxEvents: 10, bytes: 2 }
     await writeFile(join(directory, id + '.meta.json'), JSON.stringify(legacy))
-    expect(await store.list()).toEqual([{ ...legacy, fileName: id + '.json' }])
-    expect(await store.fileName(id)).toBe(id + '.json')
-    expect((await store.read(id)).format).toBe(RECORDING_FORMAT)
+    expect(await store.list()).toEqual([])
+    await expectRecordingError(store.readText(id), 404, /not found/)
 
     // A tampered meta must never escape the recordings directory.
     const escaped = { ...legacy, fileName: '../escape.json' }
     await writeFile(join(directory, id + '.meta.json'), JSON.stringify(escaped))
-    expect(await store.fileName(id)).toBe(id + '.json')
-    expect((await store.read(id)).format).toBe(RECORDING_FORMAT)
-    expect(await store.list()).toEqual([{ ...escaped, fileName: id + '.json' }])
-
-    await store.remove(id)
-    expect(await readdir(directory)).toEqual([])
-  })
-
-  it('rejects files that are not recordings', async () => {
-    const { directory, store } = await temporaryStore()
-    const id = 'mtproto-20261020-100500-123-abcdef'
-    await writeFile(join(directory, id + '.json'), '{broken')
-    await expectRecordingError(store.read(id), 500, /not valid JSON/)
-    await writeFile(join(directory, id + '.json'), JSON.stringify({ format: 'other', events: [] }))
-    await expectRecordingError(store.read(id), 500, /unsupported format/)
+    expect(await store.list()).toEqual([])
+    await expectRecordingError(store.readText(id), 404, /not found/)
+    await expectRecordingError(store.remove(id), 404, /not found/)
   })
 
   it('resolves configured recording paths against the config base URL', () => {

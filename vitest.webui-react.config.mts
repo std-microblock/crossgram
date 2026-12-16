@@ -1,13 +1,12 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import unyaml from '@cordisjs/unyaml/vite'
-import { jsToTsPlugin } from './vitest.plugins.mts'
 export default defineConfig({
   test: {
     maxWorkers: 2,
     projects: [
       {
-        plugins: [unyaml(), jsToTsPlugin()],
+        plugins: [unyaml()],
         test: {
           name: 'server',
           environment: 'node',

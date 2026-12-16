@@ -3,10 +3,11 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import Http from '@cordisjs/plugin-http'
 import Satori, { h } from '@satorijs/core'
 import * as bridge from '@mtproto-relay/bridge'
-import MemoryUpdateStore from '@mtproto-relay/update-store-memory'
+import UpdateStore from '@mtproto-relay/update-store'
 import type {
   IMEvent, IMMedia, IMMessage, IMMessageInput, IMPlatform, PlatformCapabilities, PlatformSession, Unsubscribe,
 } from '@mtproto-relay/bridge'
@@ -66,15 +67,18 @@ describe('standalone Satori exporter lifecycle', () => {
     const provideMtproto = ctx.provide('mtproto', mtproto as never)
     const provideWebui = ctx.provide('webui', webui as never)
     const satoriFibers = [ctx.plugin(Http), ctx.plugin(Satori)]
-    const infrastructure = [
+    const base = [
       ctx.plugin(Database),
       ctx.plugin(SQLiteDriver, { path: ':memory:' }),
       ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
-      ctx.plugin(MemoryUpdateStore),
+      ctx.plugin(Timer),
       ...satoriFibers,
     ]
+    await Promise.all(base)
+    const updateStoreFiber = ctx.plugin(UpdateStore)
+    const infrastructure = [...base, updateStoreFiber]
     disposals.push(() => Promise.resolve(provideWebui()), () => Promise.resolve(provideMtproto()), ...infrastructure.map(fiber => () => fiber.dispose()))
-    await Promise.all(infrastructure)
+    await updateStoreFiber
     await new Promise(resolve => setTimeout(resolve, 25))
     const bridgeFiber = ctx.plugin(bridge)
     disposals.push(() => bridgeFiber.dispose())

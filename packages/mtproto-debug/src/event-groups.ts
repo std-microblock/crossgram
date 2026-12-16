@@ -91,26 +91,6 @@ export function completeEventGroup(
   return group
 }
 
-export function filterEventGroups(
-  groups: EventGroup[],
-  filter: string,
-  typeFilter?: { mode: 'include' | 'exclude', value: string },
-): EventGroup[] {
-  const terms = filter.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  if (!terms.length && !typeFilter) return groups
-  return groups.filter(group => {
-    if (terms.length && !terms.every(term =>
-      group.event.searchText.includes(term) || !!group.result?.searchText.includes(term))) return false
-    if (!typeFilter) return true
-    const matches = group.event.name === typeFilter.value || group.result?.name === typeFilter.value
-    return typeFilter.mode === 'include' ? matches : !matches
-  })
-}
-
-export function countGroupedEvents(groups: EventGroup[]): number {
-  return groups.reduce((count, group) => count + 1 + (group.result ? 1 : 0), 0)
-}
-
 function eventKey(connectionId: string, messageId: string): string {
   return `${connectionId}:${messageId}`
 }

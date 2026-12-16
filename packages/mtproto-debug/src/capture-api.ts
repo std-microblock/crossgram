@@ -23,12 +23,12 @@ export interface MtprotoCaptureFilters {
   fields?: Array<{ path: string, value: string }>
 }
 
-/** Flat view of the capture buffer; the live data stores events chunked (see `chunks.ts`). */
+/** Flat view of the capture buffer. */
 export interface CaptureSource {
   capturing: boolean
   dropped: number
   maxEvents: number
-  events: CapturedMtprotoEvent[]
+  events: readonly CapturedMtprotoEvent[]
 }
 
 export interface MtprotoCaptureSnapshot {
@@ -50,6 +50,8 @@ export class CaptureQueryError extends Error {
     this.name = 'CaptureQueryError'
   }
 }
+
+const searchTextCache = new WeakMap<CapturedMtprotoEvent, string>()
 
 export function parseCaptureQuery(query: URLSearchParams, now = Date.now()): MtprotoCaptureFilters {
   return {
@@ -76,40 +78,39 @@ export function parseCaptureQuery(query: URLSearchParams, now = Date.now()): Mtp
 }
 
 export function queryCapture(data: CaptureSource, filters: MtprotoCaptureFilters = {}): MtprotoCaptureSnapshot {
-  let events = data.events
-  if (filters.since !== undefined) events = events.filter(event => event.timestamp >= filters.since!)
-  if (filters.until !== undefined) events = events.filter(event => event.timestamp <= filters.until!)
-  if (filters.id !== undefined) events = events.filter(event => event.id === filters.id)
-  if (filters.typeName) events = events.filter(event => event.name === filters.typeName)
-  if (filters.excludeName) events = events.filter(event => event.name !== filters.excludeName)
-  if (filters.name) events = events.filter(event => includes(event.name, filters.name!))
-  if (filters.direction) events = events.filter(event => event.direction === filters.direction)
-  if (filters.phase) events = events.filter(event => event.phase === filters.phase)
-  if (filters.connectionId) events = events.filter(event => event.connectionId === filters.connectionId)
-  if (filters.messageId) events = events.filter(event => event.messageId === filters.messageId)
-  if (filters.requestMessageId) events = events.filter(event => event.requestMessageId === filters.requestMessageId)
-  if (filters.authKeyId) events = events.filter(event => event.authKeyId === filters.authKeyId)
-  if (filters.sessionId) events = events.filter(event => event.sessionId === filters.sessionId)
-  if (filters.grep) events = events.filter(event => includes(event.searchText || JSON.stringify(event), filters.grep!))
-  for (const field of filters.fields ?? []) {
-    events = events.filter(event => scalarText(readPath(event, field.path)) === field.value)
+  const nameSearch = filters.name?.toLowerCase()
+  const grepSearch = filters.grep?.toLowerCase()
+  const fields = filters.fields?.length
+    ? filters.fields.map(field => ({ parts: field.path.split('.'), value: field.value }))
+    : undefined
+
+  let firstFilteredId: number | undefined
+  let lastFilteredId: number | undefined
+  let events: CapturedMtprotoEvent[] = []
+  for (const event of data.events) {
+    if (!matchesFilters(event, filters, nameSearch, grepSearch, fields)) continue
+    firstFilteredId ??= event.id
+    lastFilteredId = event.id
+    if (filters.afterId !== undefined && event.id <= filters.afterId) continue
+    if (filters.beforeId !== undefined && event.id >= filters.beforeId) continue
+    events.push(event)
   }
-  const filtered = events
-  if (filters.afterId !== undefined) events = events.filter(event => event.id > filters.afterId!)
-  if (filters.beforeId !== undefined) events = events.filter(event => event.id < filters.beforeId!)
+
   const matched = events.length
-  const limit = Math.max(1, Math.min(500, filters.limit ?? 100))
+  const limit = filters.limit ?? 100
   // Forward cursors must take the first page, otherwise a burst silently skips
   // every event except its tail. Backward/initial queries take the newest page.
   events = filters.afterId !== undefined ? events.slice(0, limit) : events.slice(-limit)
   const first = events[0]?.id
   const last = events.at(-1)?.id
-  const hasOlder = first !== undefined && filtered.some(event => event.id < first)
-  const hasNewer = last !== undefined && filtered.some(event => event.id > last)
-  if (filters.summary) events = events.map(event => {
-    const { payload, searchText, error, ...metadata } = event
-    return { ...metadata, searchText: '', payloadOmitted: true, rpcError: isRpcError(event) }
-  })
+  const hasOlder = first !== undefined && firstFilteredId !== undefined && firstFilteredId < first
+  const hasNewer = last !== undefined && lastFilteredId !== undefined && lastFilteredId > last
+  if (filters.summary) {
+    events = events.map(event => {
+      const { payload, searchText, error, ...metadata } = event
+      return { ...metadata, searchText: '', payloadOmitted: true, rpcError: isRpcError(event) }
+    })
+  }
   return {
     capturing: data.capturing,
     dropped: data.dropped,
@@ -122,6 +123,44 @@ export function queryCapture(data: CaptureSource, filters: MtprotoCaptureFilters
     hasOlder,
     hasNewer,
   }
+}
+
+function matchesFilters(
+  event: CapturedMtprotoEvent,
+  filters: MtprotoCaptureFilters,
+  nameSearch: string | undefined,
+  grepSearch: string | undefined,
+  fields: Array<{ parts: string[], value: string }> | undefined,
+): boolean {
+  if (filters.since !== undefined && event.timestamp < filters.since) return false
+  if (filters.until !== undefined && event.timestamp > filters.until) return false
+  if (filters.id !== undefined && event.id !== filters.id) return false
+  if (filters.typeName && event.name !== filters.typeName) return false
+  if (filters.excludeName && event.name === filters.excludeName) return false
+  if (nameSearch && !event.name.toLowerCase().includes(nameSearch)) return false
+  if (filters.direction && event.direction !== filters.direction) return false
+  if (filters.phase && event.phase !== filters.phase) return false
+  if (filters.connectionId && event.connectionId !== filters.connectionId) return false
+  if (filters.messageId && event.messageId !== filters.messageId) return false
+  if (filters.requestMessageId && event.requestMessageId !== filters.requestMessageId) return false
+  if (filters.authKeyId && event.authKeyId !== filters.authKeyId) return false
+  if (filters.sessionId && event.sessionId !== filters.sessionId) return false
+  if (fields) {
+    for (const field of fields) {
+      if (scalarText(readPath(event, field.parts)) !== field.value) return false
+    }
+  }
+  if (grepSearch && !getSearchText(event).includes(grepSearch)) return false
+  return true
+}
+
+function getSearchText(event: CapturedMtprotoEvent): string {
+  let cached = searchTextCache.get(event)
+  if (cached === undefined) {
+    cached = (event.searchText || JSON.stringify({ ...event, searchText: undefined })).toLowerCase()
+    searchTextCache.set(event, cached)
+  }
+  return cached
 }
 
 function optional(value: string | null): string | undefined {
@@ -169,9 +208,9 @@ function parseField(expression: string): { path: string, value: string } {
   return { path, value: expression.slice(separator + 1) }
 }
 
-function readPath(value: unknown, path: string): unknown {
+function readPath(value: unknown, parts: readonly string[]): unknown {
   let current = value
-  for (const part of path.split('.')) {
+  for (const part of parts) {
     if (!current || typeof current !== 'object') return undefined
     current = (current as Record<string, unknown>)[part]
   }
@@ -182,8 +221,4 @@ function scalarText(value: unknown): string | undefined {
   if (value === null) return 'null'
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
   return undefined
-}
-
-function includes(value: string, search: string): boolean {
-  return value.toLowerCase().includes(search.toLowerCase())
 }

@@ -1,56 +1,57 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url'
+import { parseArgs as parseNodeArgs } from 'node:util'
 import { credentialsExist, resolveE2eProfile } from './profile.js'
 import { openE2eClient } from './client.js'
 import { runE2eProbe } from './probe.js'
-import type { E2eClientEvent, OpenE2eClientOptions } from './types.js'
+import type { OpenE2eClientOptions } from './types.js'
+
+const CLI_OPTIONS = {
+  profile: { type: 'string' },
+  root: { type: 'string' },
+  host: { type: 'string' },
+  port: { type: 'string' },
+  'rsa-key': { type: 'string' },
+  ssh: { type: 'string' },
+  platform: { type: 'string' },
+  'approval-origin': { type: 'string' },
+  'remote-rsa-key': { type: 'string' },
+  fresh: { type: 'boolean' },
+  'auth-timeout-ms': { type: 'string' },
+  'log-level': { type: 'string' },
+  'timeout-ms': { type: 'string' },
+  'call-timeout-ms': { type: 'string' },
+  'max-result-bytes': { type: 'string' },
+} as const
 
 interface ParsedArgs {
   command: string
   positional: string[]
-  options: Record<string, string | boolean>
+  options: { [K in keyof typeof CLI_OPTIONS]?: (typeof CLI_OPTIONS)[K]['type'] extends 'boolean' ? boolean : string }
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
-  const [command = 'auth', ...tokens] = argv
-  const positional: string[] = []
-  const options: Record<string, string | boolean> = {}
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index]!
-    if (!token.startsWith('--')) {
-      positional.push(token)
-      continue
-    }
-    const equals = token.indexOf('=')
-    const rawName = equals >= 0 ? token.slice(2, equals) : token.slice(2)
-    const name = rawName.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())
-    if (equals >= 0) {
-      options[name] = token.slice(equals + 1)
-      continue
-    }
-    const next = tokens[index + 1]
-    if (next !== undefined && !next.startsWith('--')) options[name] = tokens[++index]!
-    else options[name] = true
-  }
-  return { command, positional, options }
+  const [command = 'auth', ...args] = argv
+  const { values, positionals } = parseNodeArgs({ args, options: CLI_OPTIONS, allowPositionals: true, allowNegative: true })
+  return { command, positional: positionals, options: values }
 }
 
 export function clientOptions(parsed: ParsedArgs, env = process.env): OpenE2eClientOptions {
   const value = parsed.options
   return {
-    profile: stringOption(value.profile) ?? env.CROSSGRAM_E2E_PROFILE,
-    root: stringOption(value.root) ?? env.CROSSGRAM_E2E_ROOT,
-    host: stringOption(value.host) ?? env.CROSSGRAM_E2E_HOST,
+    profile: value.profile ?? env.CROSSGRAM_E2E_PROFILE,
+    root: value.root ?? env.CROSSGRAM_E2E_ROOT,
+    host: value.host ?? env.CROSSGRAM_E2E_HOST,
     port: integerOption(value.port ?? env.CROSSGRAM_E2E_PORT, 'port', 1, 65_535),
-    rsaKeyPath: stringOption(value.rsaKey) ?? env.CROSSGRAM_E2E_RSA_KEY,
-    sshHost: stringOption(value.ssh) ?? env.CROSSGRAM_E2E_SSH,
-    platformId: stringOption(value.platform) ?? env.CROSSGRAM_E2E_PLATFORM,
-    approvalOrigin: stringOption(value.approvalOrigin) ?? env.CROSSGRAM_E2E_APPROVAL_ORIGIN,
-    remoteRsaKeyPath: stringOption(value.remoteRsaKey) ?? env.CROSSGRAM_E2E_REMOTE_RSA_KEY,
-    fresh: booleanOption(value.fresh),
-    timeoutMs: integerOption(value.authTimeoutMs, 'auth-timeout-ms', 1),
-    logLevel: integerOption(value.logLevel, 'log-level', 0),
-    onEvent: printEvent,
+    rsaKeyPath: value['rsa-key'] ?? env.CROSSGRAM_E2E_RSA_KEY,
+    sshHost: value.ssh ?? env.CROSSGRAM_E2E_SSH,
+    platformId: value.platform ?? env.CROSSGRAM_E2E_PLATFORM,
+    approvalOrigin: value['approval-origin'] ?? env.CROSSGRAM_E2E_APPROVAL_ORIGIN,
+    remoteRsaKeyPath: value['remote-rsa-key'] ?? env.CROSSGRAM_E2E_REMOTE_RSA_KEY,
+    fresh: value.fresh ?? false,
+    timeoutMs: integerOption(value['auth-timeout-ms'], 'auth-timeout-ms', 1),
+    logLevel: integerOption(value['log-level'], 'log-level', 0),
+    onEvent: print,
   }
 }
 
@@ -83,9 +84,9 @@ export async function runCli(argv: readonly string[], env = process.env): Promis
     if (!filename) throw new Error('Usage: mtproto:e2e run <probe.ts> [options]')
     await runE2eProbe(filename, {
       ...options,
-      probeTimeoutMs: integerOption(parsed.options.timeoutMs, 'timeout-ms', 1) ?? 60_000,
-      callTimeoutMs: integerOption(parsed.options.callTimeoutMs, 'call-timeout-ms', 1) ?? 30_000,
-      maxResultBytes: integerOption(parsed.options.maxResultBytes, 'max-result-bytes', 1) ?? 1024 * 1024,
+      probeTimeoutMs: integerOption(parsed.options['timeout-ms'], 'timeout-ms', 1),
+      callTimeoutMs: integerOption(parsed.options['call-timeout-ms'], 'call-timeout-ms', 1),
+      maxResultBytes: integerOption(parsed.options['max-result-bytes'], 'max-result-bytes', 1),
       onResult: value => print({ event: 'result', value }),
     })
     return
@@ -93,28 +94,12 @@ export async function runCli(argv: readonly string[], env = process.env): Promis
   throw new Error(`Unknown command: ${parsed.command}`)
 }
 
-function printEvent(event: E2eClientEvent): void {
-  print(event)
-}
-
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`)
 }
 
-function stringOption(value: string | boolean | undefined): string | undefined {
-  if (value === undefined) return undefined
-  if (typeof value !== 'string') throw new Error('Option requires a value')
-  return value
-}
-
-function booleanOption(value: string | boolean | undefined): boolean {
-  if (value === undefined || value === false || value === 'false') return false
-  if (value === true || value === 'true') return true
-  throw new Error(`Expected a boolean option, got ${value}`)
-}
-
 function integerOption(
-  value: string | boolean | undefined,
+  value: string | undefined,
   name: string,
   minimum: number,
   maximum = Number.MAX_SAFE_INTEGER,

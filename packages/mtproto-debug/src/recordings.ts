@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { CapturedMtprotoEvent } from './types.js'
 
@@ -27,7 +27,7 @@ export interface CaptureRecording {
   capturing: boolean
   dropped: number
   maxEvents: number
-  events: CapturedMtprotoEvent[]
+  events: readonly CapturedMtprotoEvent[]
 }
 
 /** 列表/接口只暴露元数据，录制本体按需下载，避免把整段抓包塞进 RPC。 */
@@ -92,12 +92,9 @@ export function createRecordingId(
   now = Date.now(),
   random: () => string = () => randomBytes(3).toString('hex'),
 ): string {
-  const iso = new Date(now).toISOString()
-  const [date, time] = iso.slice(0, 23).split('T')
+  const [date, time] = new Date(now).toISOString().slice(0, 23).split('T')
   const stamp = `${date.replaceAll('-', '')}-${time.slice(0, 8).replaceAll(':', '')}-${time.slice(9)}`
-  const id = `mtproto-${stamp}-${random()}`
-  if (!RECORDING_ID.test(id)) throw new Error(`Invalid recording id: ${id}`)
-  return id
+  return `mtproto-${stamp}-${random()}`
 }
 
 export function isRecordingId(value: unknown): value is string {
@@ -148,7 +145,7 @@ export function buildRecordingDocument(input: BuildRecordingDocumentInput): Capt
     capturing: input.capturing,
     dropped: input.dropped,
     maxEvents: input.maxEvents,
-    events: [...input.events],
+    events: input.events,
   }
 }
 
@@ -222,14 +219,9 @@ export class RecordingStore {
       if (!isRecordingId(id)) continue
       try {
         const value: unknown = JSON.parse(await readFile(join(this.root, entry), 'utf8'))
-        if (!isRecordingSummary(value) || value.id !== id) continue
-        // Metas written before labelled file names existed have no fileName.
-        summaries.push({
-          ...value,
-          fileName: isSafeFileName(value.fileName) ? value.fileName : id + JSON_SUFFIX,
-        })
+        if (isRecordingSummary(value) && value.id === id) summaries.push(value)
       } catch {
-        // 单个损坏的元数据不应让整个列表不可用；录制本体仍可单独下载。
+        // 单个损坏的元数据不应让整个列表不可用。
       }
     }
     return summaries.sort((left, right) =>
@@ -237,69 +229,47 @@ export class RecordingStore {
     )
   }
 
-  async readText(id: string): Promise<string> {
+  /** Read a recording payload and its stored download name with a single meta lookup. */
+  async readText(id: string): Promise<{ fileName: string, text: string }> {
     this.assertId(id)
-    const filename = await this.dataPath(id)
+    const fileName = await this.requireFileName(id)
     try {
-      return await readFile(filename, 'utf8')
+      return { fileName, text: await readFile(join(this.root, fileName), 'utf8') }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new RecordingError(404, `Recording ${id} not found`)
       }
       throw error
     }
-  }
-
-  /** On-disk name of a saved recording; the download and delete routes both use it. */
-  async fileName(id: string): Promise<string> {
-    this.assertId(id)
-    return (await this.storedFileName(id)) ?? id + JSON_SUFFIX
-  }
-
-  async read(id: string): Promise<CaptureRecording> {
-    const text = await this.readText(id)
-    let value: unknown
-    try {
-      value = JSON.parse(text)
-    } catch {
-      throw new RecordingError(500, `Recording ${id} is not valid JSON`)
-    }
-    if (!isCaptureRecording(value)) {
-      throw new RecordingError(500, `Recording ${id} has an unsupported format`)
-    }
-    return value
   }
 
   async remove(id: string): Promise<void> {
     this.assertId(id)
-    const filename = await this.dataPath(id)
+    const fileName = await this.requireFileName(id)
     try {
-      await stat(filename)
+      await rm(join(this.root, fileName))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new RecordingError(404, `Recording ${id} not found`)
       }
       throw error
     }
-    await rm(filename, { force: true })
     await rm(this.metaPath(id), { force: true })
   }
 
-  /** Resolve the payload through the meta sidecar, because its name carries the label. */
-  private async dataPath(id: string): Promise<string> {
-    return join(this.root, (await this.storedFileName(id)) ?? id + JSON_SUFFIX)
-  }
-
-  private async storedFileName(id: string): Promise<string | undefined> {
+  private async requireFileName(id: string): Promise<string> {
     try {
       const value: unknown = JSON.parse(await readFile(this.metaPath(id), 'utf8'))
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-      const fileName = (value as { fileName?: unknown }).fileName
-      return typeof fileName === 'string' && isSafeFileName(fileName) ? fileName : undefined
-    } catch {
-      // Missing or corrupt meta: fall back to the legacy unlabelled name.
-      return undefined
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const fileName = (value as { fileName?: unknown }).fileName
+        if (isSafeFileName(fileName)) return fileName
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof SyntaxError)) {
+        throw error
+      }
     }
+    throw new RecordingError(404, `Recording ${id} not found`)
   }
 
   private metaPath(id: string): string {
@@ -318,18 +288,6 @@ export class RecordingStore {
   }
 }
 
-function isCaptureRecording(value: unknown): value is CaptureRecording {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const recording = value as Partial<CaptureRecording>
-  return recording.format === RECORDING_FORMAT
-    && recording.version === RECORDING_VERSION
-    && typeof recording.createdAt === 'number'
-    && typeof recording.capturing === 'boolean'
-    && typeof recording.dropped === 'number'
-    && typeof recording.maxEvents === 'number'
-    && Array.isArray(recording.events)
-}
-
 function isRecordingSummary(value: unknown): value is RecordingSummary {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const summary = value as Partial<RecordingSummary>
@@ -340,23 +298,17 @@ function isRecordingSummary(value: unknown): value is RecordingSummary {
     && typeof summary.maxEvents === 'number'
     && typeof summary.bytes === 'number'
     && (summary.label === undefined || typeof summary.label === 'string')
-    // Legacy metas predate labelled file names; list() fills the fallback in.
-    && (summary.fileName === undefined || typeof summary.fileName === 'string')
+    && isSafeFileName(summary.fileName)
     && (summary.firstTimestamp === undefined || typeof summary.firstTimestamp === 'number')
     && (summary.lastTimestamp === undefined || typeof summary.lastTimestamp === 'number')
 }
 
 /** Meta files come from disk, so never join a name that could escape the directory. */
 function isSafeFileName(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length > 0
-    && value !== '.' && value !== '..'
-    && value.endsWith(JSON_SUFFIX)
-    && basename(value) === value
+  return typeof value === 'string' && value.endsWith(JSON_SUFFIX) && basename(value) === value
 }
 
 async function atomicWrite(filename: string, text: string): Promise<void> {
-  await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
   const temporary = `${filename}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
   try {
     await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })

@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import { chromium } from 'playwright'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -9,18 +10,23 @@ import ReactWebUI from './index.js'
 describe('React statistics with the real collector and runtime sampler', () => {
   it('renders all five sections, bounds chart/table work, receives live samples and resets through RPC on desktop/mobile', async () => {
     const statistics = await vi.importActual<{
-      apply(
-        ctx: Context,
-        config: { sampleIntervalMs: number; topMethods: number },
-      ): void
-      inject: string[]
+      default: {
+        new (
+          ctx: Context,
+          config: { sampleIntervalMs: number; topMethods: number },
+        ): unknown
+        inject: string[]
+      }
     }>('../../mtproto-statistics/src/index.ts')
     const ctx = new Context(),
       disposeMtproto = ctx.provide('mtproto', {} as never)
+    const timerFiber = ctx.plugin(Timer)
+    await timerFiber
     const fibers = [
+      timerFiber,
       ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
       ctx.plugin(ReactWebUI),
-      ctx.plugin(statistics, { sampleIntervalMs: 500, topMethods: 100 }),
+      ctx.plugin(statistics.default, { sampleIntervalMs: 500, topMethods: 100 }),
     ]
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
     try {
@@ -100,9 +106,10 @@ describe('React statistics with the real collector and runtime sampler', () => {
         { _: 'upload.getFile', location, offset: 0, limit: 131072 },
         { _: 'upload.file', bytes: new Uint8Array(128) },
       )
-      await vi.waitFor(() => expect(entry.data.snapshot.rpc.count).toBe(68), {
-        timeout: 3000,
-      })
+      const stats = ctx.get('mtprotoStatistics' as never) as unknown as {
+        read(): { snapshot: { rpc: { count: number } } }
+      }
+      expect(stats.read().snapshot.rpc.count).toBe(68)
       browser = await chromium.launch({
         executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
       })

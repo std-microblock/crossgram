@@ -1,14 +1,14 @@
 import 'cordis'
 import type { tl } from '@mtcute/core'
 import type {
-  MtprotoConnectionScope,
-  MtprotoPacketScope,
-  MtprotoTrafficSample,
-  MtprotoRpcScope,
   CordisServerRpcContext,
+  MtprotoConnectionScope,
+  MtprotoDebugEvent,
+  MtprotoPacketScope,
+  MtprotoRpcScope,
+  MtprotoTrafficSample,
 } from './rpc/context.js'
 import type { RpcResult } from './rpc/protocol.js'
-import type { MtprotoDebugEvent } from './debug.js'
 import type { Mtproto } from './service.js'
 
 declare module 'cordis' {
@@ -18,7 +18,7 @@ declare module 'cordis' {
     mtprotoConnection: MtprotoConnectionScope
     /** Present while one decoded transport packet is being processed. */
     mtprotoPacket: MtprotoPacketScope
-    /** Present on the short-lived fiber of one RPC invocation. */
+    /** Present on the derived context of one RPC invocation. */
     mtprotoRpc: MtprotoRpcScope
   }
 
@@ -35,11 +35,6 @@ declare module 'cordis' {
       this: CordisServerRpcContext,
       request: tl.RpcMethod,
       next: () => Promise<RpcResult | undefined>,
-    ): Promise<RpcResult | undefined>
-    'mtproto/rpc/method'(
-      this: CordisServerRpcContext,
-      method: string,
-      request: tl.RpcMethod,
     ): Promise<RpcResult | undefined>
   }
 }

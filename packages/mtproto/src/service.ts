@@ -1,33 +1,36 @@
-import { Context, Service, type Fiber } from 'cordis'
+import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { Server } from 'node:net'
-import type { IncomingMessage } from 'node:http'
 import { resolve } from 'node:path'
-import { __tlWriterMap, LogManager, type ICryptoProvider, type Logger } from '@mtcute/core/utils.js'
+import { Context, Service, type Fiber, type Logger } from 'cordis'
+import type {} from '@cordisjs/plugin-server'
+import type {} from '@cordisjs/plugin-timer'
+import { hex, typed } from '@fuman/utils'
+import { __tlWriterMap, type ICryptoProvider } from '@mtcute/core/utils.js'
 import type { tl } from '@mtcute/core'
 import type { TlReaderMap, TlWriterMap } from '@mtcute/tl-runtime'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
 import Long from 'long'
+import z from 'schemastery'
 import { getServerReaderMap } from './rpc/server-reader-map.js'
-import { ServerConnection } from './transport/server-connection.js'
-import type { ServerTransportSocket } from './transport/server-socket.js'
-import { listenWebSocketServer, WebSocketBridge, type WebSocketServerHandle } from './transport/ws-server.js'
-import type { WebSocket } from 'ws'
-import { RpcDependencyRegistry, ServerSession } from './session/server-session.js'
+import { ServerConnection, type ServerTransportSocket } from './transport/server-connection.js'
+import { listenNetServer, listenWebSocketServer, WebSocketBridge, type WebSocketServerHandle } from './transport/ws-server.js'
+import { ServerSession } from './session/server-session.js'
+import { RpcDependencyRegistry } from './session/rpc-registry.js'
 import { PqChallengeStore } from './session/server-authorization.js'
 import {
-  AuthKeyStorePublishedError, MemoryAuthKeyStore, FileAuthKeyStore, type AuthKeyStore,
+  AuthKeyStorePublishedError, FileAuthKeyStore, MemoryAuthKeyStore, type AuthKeyStore,
 } from './session/auth-key-store.js'
-import { AuthKeyDataStore, authKeyIdHex } from './session/auth-key-data-store.js'
-import type { RpcHandler, RpcResult } from './rpc/protocol.js'
-import type { MtprotoClientInfo } from './rpc/context.js'
-import { invokeRpc, registerRpcRoute } from './rpc/router.js'
-import type { MtprotoConnectionScope, MtprotoTrafficSample, ServerRpcContext } from './rpc/context.js'
+import type { Awaitable, RpcHandler, RpcResult } from './rpc/protocol.js'
+import {
+  hasListeners, type MtprotoClientInfo, type MtprotoConnectionScope, type MtprotoTrafficSample, type ServerRpcContext,
+} from './rpc/context.js'
+import { RpcRouter } from './rpc/router.js'
 import { generateRsaKeyPair, loadOrCreateRsaKeyPair, type ServerRsaKey } from './crypto/rsa-keygen.js'
-import { createCordisLogManager } from './cordis-logger.js'
-import type { MtprotoDebugEvent } from './debug.js'
-import z from 'schemastery'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
+
+export const AUTH_KEY_DATA_IDLE_TTL_MS = 5 * 60_000
+export const authKeyIdHex = (authKeyId: Uint8Array): string => hex.encode(authKeyId)
 
 export interface MtprotoConfig {
   /** TCP 监听端口（默认 4430；0 表示随机端口） */
@@ -52,8 +55,8 @@ export interface MtprotoConfig {
   authKeyStorePath?: string
   /** 自定义 auth key 存储实例（优先于 authKeyStorePath） */
   authKeyStore?: AuthKeyStore
-  /** 自定义 mtcute 日志器（默认转发至 `ctx.logger`） */
-  log?: Logger | LogManager
+  /** 自定义 Cordis 日志器（默认 `ctx.logger('mtproto')`） */
+  log?: Logger
   /** 全局最大并发 TCP 连接数（默认 256） */
   maxConnections?: number
   /** 单 IP 最大并发 TCP 连接数（默认 64） */
@@ -71,8 +74,8 @@ export const Config = z.object({
   host: z.string().default('127.0.0.1'),
   rsaKeyPath: z.string(),
   authKeyStorePath: z.string(),
-  maxConnections: z.natural().max(65_535).default(256),
-  maxConnectionsPerIp: z.natural().max(65_535).default(64),
+  maxConnections: z.natural().min(1).max(65_535).default(256),
+  maxConnectionsPerIp: z.natural().min(1).max(65_535).default(64),
   connectionIdleTimeoutMs: z.natural().max(86_400_000).default(600_000),
   keepAliveInitialDelayMs: z.natural().max(86_400_000).default(60_000),
 }).i18n({
@@ -82,105 +85,63 @@ export const Config = z.object({
 
 const STALL_TIMEOUT_MS = 30_000
 const STALL_WATCH_INTERVAL_MS = 5_000
-const DEFAULT_MAX_CONNECTIONS = 256
-const DEFAULT_MAX_CONNECTIONS_PER_IP = 64
-const DEFAULT_CONNECTION_IDLE_TIMEOUT_MS = 10 * 60_000
-const DEFAULT_KEEPALIVE_INITIAL_DELAY_MS = 60_000
+const MAX_CLIENT_API_LAYERS = 4096
 
-interface SocketRecord {
+interface ConnectionEntry {
   connectionId: string
   remoteAddress: string
   remotePort?: number
   connectedAt: number
+  fiber?: Fiber
+  session?: ServerSession
 }
 
-/** 宿主 Cordis HTTP 服务用于挂载同源 WebSocket 的最小接口 */
-interface WsCapableServer {
-  ws(path: string, handler: (
-    req: { _req: IncomingMessage },
-    accept: () => Promise<WebSocket>,
-  ) => unknown): unknown
-}
-
-interface ConnectionFiberConfig {
-  open(ctx: Context): void | (() => void | Promise<void>)
-}
-
-function connectionFiber(ctx: Context, config: ConnectionFiberConfig) {
+function connectionFiber(ctx: Context, config: { open(ctx: Context): void | (() => void | Promise<void>) }) {
   return config.open(ctx)
 }
 
 /**
  * 基于 Cordis 的 MTProto 服务端。
  *
- * 每个客户端连接与每次 RPC 调用分别运行在独立的子 Fiber 中，
- * 协议扩展点通过携带连接/报文/RPC 上下文的 Cordis 事件派发。
+ * 每个客户端连接运行在独立的子 Fiber 中，RPC 通过 O(1) 路由器在派生上下文上派发，
+ * 协议扩展点通过携带连接/报文/RPC 上下文的 Cordis 事件触发。
  */
 export class Mtproto extends Service {
+  static inject = ['timer']
   static Config = Config
-  readonly rsaKey: ServerRsaKey
+  rsaKey!: ServerRsaKey
 
   private readonly _crypto: ICryptoProvider
   private readonly _readerMap: TlReaderMap
   private readonly _writerMap: TlWriterMap
-  private readonly _authKeyStore: AuthKeyStore
-  private readonly _authKeyData = new AuthKeyDataStore()
   private readonly _log: Logger
-  private readonly _sessions = new Set<ServerSession>()
-  private readonly _sockets = new Set<ServerTransportSocket>()
-  private readonly _socketRecords = new Map<ServerTransportSocket, SocketRecord>()
-  private readonly _connectionFibers = new Map<string, Fiber>()
+  private readonly _router: RpcRouter
+  private readonly _authKeyData = new Map<string, { data: unknown, lastUsed: number }>()
+  private readonly _connections = new Map<ServerTransportSocket, ConnectionEntry>()
   private readonly _authApiLayers = new Map<string, number>()
-  /**
-   * 按客户端指纹（api_id + 设备 + 版本）记住的 API layer。
-   *
-   * 媒体连接、下载连接都是新的 socket + 新的 auth key，各自的 `_apiLayer` 从 null 开始；
-   * 客户端只在“它认为这个 DC 还没 init”时才套 invokeWithLayer(initConnection(...))，
-   * 而同账号的其它连接早就协商过 layer。只按 auth key 记层的话，这些新连接会先吃一次
-   * CONNECTION_NOT_INITED —— 普通 RPC 客户端会重发，auth.importAuthorization 不会
-   * （Telegram Desktop 对 400 不重试），媒体连接就此废掉。层跟着客户端走就没有这段空窗。
-   */
+  /** 按客户端指纹（api_id + 设备 + 版本）记住的 API layer，供同账号新建的媒体/下载连接直接继承 */
   private readonly _clientApiLayers = new Map<string, number>()
   private readonly _rpcDependencies = new RpcDependencyRegistry()
   private readonly _pqChallenges = new PqChallengeStore()
+  private _rsaPrivateKey!: KeyObject
+  private _rsaKeyFingerprint!: Long
+  private _authKeyStore!: AuthKeyStore
   private _connectionSeq = 0
   private _server: Server | null = null
   private _wsServer: WebSocketServerHandle | null = null
-  private readonly _maxConnections: number
-  private readonly _maxConnectionsPerIp: number
-  private readonly _connectionIdleTimeoutMs: number
-  private readonly _keepAliveInitialDelayMs: number
 
   constructor(ctx: Context, public config: MtprotoConfig = {}) {
     super(ctx, 'mtproto')
-
-    this.rsaKey = config.rsaKeyPath
-      ? loadOrCreateRsaKeyPair(resolve(process.cwd(), config.rsaKeyPath))
-      : config.rsaKey ?? generateRsaKeyPair()
     this._crypto = config.crypto ?? new NodeCryptoProvider()
     this._readerMap = config.readerMap ?? getServerReaderMap()
     this._writerMap = config.writerMap ?? __tlWriterMap
-    this._authKeyStore = config.authKeyStore
-      ?? (config.authKeyStorePath
-        ? new FileAuthKeyStore(resolve(process.cwd(), config.authKeyStorePath))
-        : new MemoryAuthKeyStore())
-    this._maxConnections = positiveLimit(config.maxConnections, DEFAULT_MAX_CONNECTIONS)
-    this._maxConnectionsPerIp = positiveLimit(config.maxConnectionsPerIp, DEFAULT_MAX_CONNECTIONS_PER_IP)
-    this._connectionIdleTimeoutMs = nonNegativeInteger(
-      config.connectionIdleTimeoutMs,
-      DEFAULT_CONNECTION_IDLE_TIMEOUT_MS,
-    )
-    this._keepAliveInitialDelayMs = nonNegativeInteger(
-      config.keepAliveInitialDelayMs,
-      DEFAULT_KEEPALIVE_INITIAL_DELAY_MS,
-    )
+    this._log = config.log ?? ctx.logger('mtproto')
+    this._router = new RpcRouter(this._log)
+  }
 
-    if (config.log) {
-      this._log = 'create' in config.log && typeof config.log.create === 'function'
-        ? config.log.create('mtproto')
-        : config.log as Logger
-    } else {
-      this._log = createCordisLogManager(ctx.logger)
+  private *_activeSessions(): IterableIterator<ServerSession> {
+    for (const { session } of this._connections.values()) {
+      if (session) yield session
     }
   }
 
@@ -197,31 +158,38 @@ export class Mtproto extends Service {
 
   /** 当前活跃的传输层连接数 */
   get activeConnectionCount(): number {
-    return this._sessions.size
+    let count = 0
+    for (const _ of this._activeSessions()) count++
+    return count
   }
 
   /** 已完成 auth key 协商的连接数 */
   get authorizedConnectionCount(): number {
     let count = 0
-    for (const session of this._sessions) {
+    for (const session of this._activeSessions()) {
       if (session.authKeyId) count++
     }
     return count
   }
 
   /** 在调用方插件的 Fiber 上注册一条 RPC 路由，随插件生命周期自动卸载 */
-  register(method: string, handler: RpcHandler): () => boolean {
-    return registerRpcRoute(this.ctx, method, handler)
+  register<M extends tl.RpcMethod['_']>(
+    method: M,
+    handler: (rpc: ServerRpcContext, request: Extract<tl.RpcMethod, { _: M }>) => Awaitable<RpcResult | undefined>,
+  ): () => void
+  register(method: string, handler: RpcHandler): () => void
+  register(method: string, handler: RpcHandler): () => void {
+    return this._router.register(this.ctx, method, handler)
   }
 
-  /** 在短生命周期的调用子 Fiber 中派发一次已解码的 RPC 请求 */
-  async dispatch(source: ServerRpcContext, request: tl.RpcMethod): Promise<RpcResult> {
-    return invokeRpc(this.ctx, source, request)
+  /** 在派生上下文中派发一次已解码的 RPC 请求 */
+  dispatch(source: ServerRpcContext, request: tl.RpcMethod, unwrapped = false): Promise<RpcResult> {
+    return this._router.dispatch(this.ctx, source, request, unwrapped)
   }
 
   /** 向所有已授权且未卡死的会话广播服务端主动推送的 Update */
   broadcastUpdate(update: tl.TypeUpdates): void {
-    for (const session of this._sessions) {
+    for (const session of this._activeSessions()) {
       if (session.connection.stalledForMs >= STALL_TIMEOUT_MS) continue
       this._applyKnownApiLayer(session)
       session.sendUpdate(update)
@@ -234,14 +202,14 @@ export class Mtproto extends Service {
     update: tl.TypeUpdates,
     excludeConnection?: ServerConnection,
   ): number {
-    const candidates = [...this._sessions].filter((session) =>
-      equalBytes(session.authKeyId, authKeyId) && session.connection !== excludeConnection)
-    const healthy = candidates.filter((session) =>
-      session.connection.stalledForMs < STALL_TIMEOUT_MS)
+    const healthy = [...this._activeSessions()].filter((session) =>
+      session.authKeyId !== null
+      && typed.equal(session.authKeyId, authKeyId)
+      && session.connection !== excludeConnection
+      && session.connection.stalledForMs < STALL_TIMEOUT_MS)
     const updateSessions = healthy.filter((session) => session.acceptsUpdates)
-    // 客户端仅在调用 updates.getState/getDifference/getChannelDifference 后才会标记连接接收推送。
-    // 重连初期尚未调用这些方法，且 Telegram Desktop 会在同一 key 下并行维持主连接与媒体连接；
-    // 若此时尚无明确接收推送的连接，则向该 key 下所有健康连接投递（ServerSession 会缓存至协商出 API layer，客户端也会按 pts 去重）。
+    // 客户端仅在调用 updates.getState/getDifference/getChannelDifference 后才会标记连接接收推送；
+    // 重连初期尚无明确接收推送的连接时向该 key 下所有健康连接投递。
     const targets = updateSessions.length ? updateSessions : healthy
     for (const session of targets) {
       this._applyKnownApiLayer(session)
@@ -253,8 +221,8 @@ export class Mtproto extends Service {
   /** 通知指定 auth key 下等待扫码登录的连接：二维码已被确认 */
   sendLoginTokenUpdateToAuthKey(authKeyId: Uint8Array, token: Uint8Array): number {
     let delivered = 0
-    for (const session of this._sessions) {
-      if (!equalBytes(session.authKeyId, authKeyId) || session.connection.stalledForMs >= STALL_TIMEOUT_MS) continue
+    for (const session of this._activeSessions()) {
+      if (!session.authKeyId || !typed.equal(session.authKeyId, authKeyId) || session.connection.stalledForMs >= STALL_TIMEOUT_MS) continue
       this._applyKnownApiLayer(session)
       if (session.sendLoginTokenUpdate(token)) delivered++
     }
@@ -282,23 +250,24 @@ export class Mtproto extends Service {
     try {
       return await this._authKeyStore.finishRevocation(authKeyId)
     } finally {
-      this._authKeyData.delete(authKeyId)
-      this._authApiLayers.delete(bytesHex(authKeyId))
+      const key = hex.encode(authKeyId)
+      this._authKeyData.delete(key)
+      this._authApiLayers.delete(key)
       this._closeAuthKeyConnections(authKeyId)
     }
   }
 
   private _closeAuthKeyConnections(authKeyId: Uint8Array, exceptConnection?: ServerConnection): void {
-    for (const session of [...this._sessions]) {
-      if (session.connection !== exceptConnection && equalBytes(session.authKeyId, authKeyId)) {
+    for (const session of [...this._activeSessions()]) {
+      if (session.connection !== exceptConnection && session.authKeyId && typed.equal(session.authKeyId, authKeyId)) {
         session.connection.close()
       }
     }
   }
 
   private _supersedeLoginToken(authKeyId: Uint8Array, token: Uint8Array, origin: ServerConnection): void {
-    for (const session of this._sessions) {
-      if (session.connection !== origin && equalBytes(session.authKeyId, authKeyId)) {
+    for (const session of this._activeSessions()) {
+      if (session.connection !== origin && session.authKeyId && typed.equal(session.authKeyId, authKeyId)) {
         session.supersedeLoginToken(token)
       }
     }
@@ -311,6 +280,16 @@ export class Mtproto extends Service {
   }
 
   async* [Service.init]() {
+    this.rsaKey = this.config.rsaKeyPath
+      ? loadOrCreateRsaKeyPair(resolve(process.cwd(), this.config.rsaKeyPath))
+      : this.config.rsaKey ?? generateRsaKeyPair()
+    this._rsaPrivateKey = createPrivateKey(this.rsaKey.privateKeyPem)
+    this._rsaKeyFingerprint = Long.fromString(this.rsaKey.fingerprint, true, 16)
+    this._authKeyStore = this.config.authKeyStore
+      ?? (this.config.authKeyStorePath
+        ? new FileAuthKeyStore(resolve(process.cwd(), this.config.authKeyStorePath))
+        : new MemoryAuthKeyStore())
+
     await this._crypto.initialize?.()
     try {
       await this._authKeyStore.recoverPendingRevocations()
@@ -318,47 +297,52 @@ export class Mtproto extends Service {
       this._log.warn('failed to recover pending auth key revocations: %s', error instanceof Error ? error.message : error)
     }
 
-    const server = new Server((socket) => this._handleConnection(socket))
-    this._server = server
     const host = this.config.host ?? '127.0.0.1'
     const port = this.config.port ?? 4430
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => reject(error)
-      server.once('error', onError)
-      server.listen(port, host, () => {
-        server.off('error', onError)
-        this._log.info('listening on %s:%d', host, this.port)
-        resolve()
-      })
-    })
+    const server = new Server((socket) => this._handleConnection(socket))
+    await listenNetServer(server, host, port)
+    this._server = server
+    this._log.info('listening on %s:%d', host, this.port)
+    yield async () => {
+      for (const socket of this._connections.keys()) socket.destroy()
+      this._connections.clear()
+      this._rpcDependencies.clear()
+      this._authKeyData.clear()
+      this._authApiLayers.clear()
+      this._clientApiLayers.clear()
+      await new Promise<void>((res) => (server.listening ? server.close(() => res()) : res()))
+      if (this._server === server) this._server = null
+    }
 
     if (this.config.wsPort !== undefined) {
-      this._wsServer = await listenWebSocketServer(
+      const wsServer = await listenWebSocketServer(
         { host, port: this.config.wsPort },
         (socket) => this._handleConnection(socket),
       )
-      this._log.info('websocket listening on %s:%d', host, this._wsServer.port)
+      this._wsServer = wsServer
+      this._log.info('websocket listening on %s:%d', host, wsServer.port)
+      yield async () => {
+        await wsServer.close()
+        if (this._wsServer === wsServer) this._wsServer = null
+      }
     }
 
-    if (this.config.wsPath) {
+    const wsPath = this.config.wsPath
+    if (wsPath) {
       // 仅在宿主同时启用了 HTTP server 服务时注册同源 WebSocket 路由
       this.ctx.inject(['server'], (ctx) => {
-        const wsServer = (ctx as unknown as { server: WsCapableServer }).server
-        const handleWs = async (req: { _req: IncomingMessage }, accept: () => Promise<WebSocket>) => {
-          const ws = await accept()
-          this._handleConnection(new WebSocketBridge(ws, req._req))
-        }
         // Web 客户端会按 test/premium 会话在路径后追加 _test/_premium 后缀
-        for (const path of [this.config.wsPath!, `${this.config.wsPath!}_test`, `${this.config.wsPath!}_premium`]) {
-          wsServer.ws(path, handleWs)
+        for (const path of [wsPath, `${wsPath}_test`, `${wsPath}_premium`]) {
+          ctx.server.ws(path, async (req, accept) => {
+            this._handleConnection(new WebSocketBridge(await accept(), req._req))
+          })
         }
       })
     }
 
-    const stallWatcher = setInterval(() => {
+    this.ctx.interval(() => {
       this._pruneIdleState()
-      for (const session of this._sessions) {
+      for (const session of this._activeSessions()) {
         const stalled = session.connection.stalledForMs
         if (stalled < STALL_TIMEOUT_MS) continue
         this._log.warn(
@@ -368,99 +352,87 @@ export class Mtproto extends Service {
         session.connection.close()
       }
     }, STALL_WATCH_INTERVAL_MS)
-    stallWatcher.unref?.()
+  }
 
-    yield async () => {
-      clearInterval(stallWatcher)
-      for (const socket of this._sockets) socket.destroy()
-      await Promise.allSettled([...this._connectionFibers.values()].map((fiber) => fiber.dispose()))
-      this._connectionFibers.clear()
-      this._sockets.clear()
-      this._socketRecords.clear()
-      this._rpcDependencies.clear()
-      this._authKeyData.clear()
-      this._authApiLayers.clear()
-      this._clientApiLayers.clear()
-      await new Promise<void>((resolve) => {
-        if (!server.listening) return resolve()
-        server.close(() => resolve())
-      })
-      this._server = null
-      await this._wsServer?.close()
-      this._wsServer = null
-    }
+  private _getAuthKeyData<T>(authKeyId: Uint8Array): T | null {
+    const entry = this._authKeyData.get(hex.encode(authKeyId))
+    if (!entry) return null
+    entry.lastUsed = Date.now()
+    return entry.data as T
+  }
+
+  private _setAuthKeyData(authKeyId: Uint8Array, data: unknown): void {
+    this._authKeyData.set(hex.encode(authKeyId), { data, lastUsed: Date.now() })
   }
 
   private _pruneIdleState(): void {
+    const now = Date.now()
     const activeKeys = new Set(this._rpcDependencies.inFlightAuthKeyIds)
-    for (const session of this._sessions) {
-      if (!session.connection.closed && session.authKeyId) {
-        activeKeys.add(authKeyIdHex(session.authKeyId))
+    for (const session of this._activeSessions()) {
+      if (!session.connection.closed && session.authKeyId) activeKeys.add(hex.encode(session.authKeyId))
+    }
+    for (const [key, entry] of this._authKeyData) {
+      if (activeKeys.has(key)) entry.lastUsed = now
+      else if (now - entry.lastUsed >= AUTH_KEY_DATA_IDLE_TTL_MS) {
+        this._authKeyData.delete(key)
+        this._authApiLayers.delete(key)
       }
     }
-    for (const key of this._authKeyData.prune(activeKeys)) this._authApiLayers.delete(key)
-    this._rpcDependencies.prune()
+    this._rpcDependencies.prune(now)
   }
 
   private _handleConnection(socket: ServerTransportSocket): void {
-    const connectionId = `conn-${++this._connectionSeq}`
-    const record: SocketRecord = {
-      connectionId,
+    const entry: ConnectionEntry = {
+      connectionId: `conn-${++this._connectionSeq}`,
       remoteAddress: normalizeRemoteAddress(socket.remoteAddress),
       remotePort: socket.remotePort,
       connectedAt: Date.now(),
     }
-    this._evictConnectionsFor(record)
-    this._sockets.add(socket)
-    this._socketRecords.set(socket, record)
+    this._evictConnectionsFor(entry)
+    this._connections.set(socket, entry)
 
     const fiber = this.ctx.plugin(connectionFiber, {
-      open: (ctx) => this._openConnection(ctx, socket, connectionId),
+      open: (ctx) => this._openConnection(ctx, socket, entry),
     })
-    this._connectionFibers.set(connectionId, fiber)
+    entry.fiber = fiber
 
-    const dispose = () => {
-      this._sockets.delete(socket)
-      this._socketRecords.delete(socket)
-      this._connectionFibers.delete(connectionId)
+    socket.once('close', () => {
+      this._connections.delete(socket)
       void fiber.dispose()
-    }
-    socket.once('close', dispose)
+    })
     void fiber.await().catch((error) => {
-      this._log.error('failed to initialize connection %s: %s', connectionId, error)
+      this._log.error('failed to initialize connection %s: %s', entry.connectionId, error)
       socket.destroy()
     })
   }
 
-  private _openConnection(ctx: Context, socket: ServerTransportSocket, connectionId: string) {
-    const connLog = this._log.create(`conn:${socket.remoteAddress}:${socket.remotePort}`)
+  private _openConnection(ctx: Context, socket: ServerTransportSocket, entry: ConnectionEntry) {
+    const { connectionId } = entry
     socket.setNoDelay?.(true)
-    socket.setKeepAlive?.(true, this._keepAliveInitialDelayMs)
+    socket.setKeepAlive?.(true, this.config.keepAliveInitialDelayMs ?? 60_000)
 
     let connectionCtx!: Context
     let scope!: MtprotoConnectionScope
     let trafficObserverEnabled = true
-    const connection = new ServerConnection(socket, this._crypto, connLog, (sample) => {
-      if (!trafficObserverEnabled) return
+    const connection = new ServerConnection(socket, this._crypto, this._log, (sample) => {
+      if (!trafficObserverEnabled || !hasListeners(connectionCtx, 'mtproto/traffic')) return
       try {
         const event: MtprotoTrafficSample = { ...sample, connection: scope }
         connectionCtx.emit(connectionCtx, 'mtproto/traffic', event)
       } catch (error) {
         trafficObserverEnabled = false
-        connLog.error('MTProto traffic observer failed and was disabled: %s', error)
+        this._log.error('[%s] MTProto traffic observer failed and was disabled: %s', connectionId, error)
       }
     })
-    const idleTimeout = this._connectionIdleTimeoutMs
+    const idleTimeoutMs = this.config.connectionIdleTimeoutMs ?? 600_000
+    const idleTimeout = idleTimeoutMs
       ? () => {
-          connLog.warn(
-            'connection idle for %d ms; closing to release retained session resources',
-            this._connectionIdleTimeoutMs,
-          )
+          this._log.warn('[%s] connection idle for %d ms; closing to release retained session resources', connectionId, idleTimeoutMs)
           connection.close()
         }
       : undefined
     if (idleTimeout) {
-      socket.setTimeout?.(this._connectionIdleTimeoutMs)
+      socket.setTimeout?.(idleTimeoutMs)
       socket.on('timeout', idleTimeout)
     }
     scope = {
@@ -470,65 +442,63 @@ export class Mtproto extends Service {
       remoteAddress: socket.remoteAddress,
       remotePort: socket.remotePort,
       connectedAt: Date.now(),
-    } satisfies MtprotoConnectionScope
+    }
     connectionCtx = ctx.extend({ mtprotoConnection: scope })
-    const debug = (event: Omit<MtprotoDebugEvent, 'connectionId'>) => {
-      const scoped = { ...event, connectionId }
-      connectionCtx.emit(connectionCtx, 'mtproto/debug', scoped)
+
+    const session = new ServerSession({
+      context: connectionCtx,
+      connection,
+      crypto: this._crypto,
+      readerMap: this._readerMap,
+      writerMap: this._writerMap,
+      log: this._log,
+      rsaPrivateKey: this._rsaPrivateKey,
+      rsaKeyFingerprint: this._rsaKeyFingerprint,
+      dispatchRpc: (rpc, request) => this.dispatch(rpc, request, true),
+      keyStore: this._authKeyStore,
+      getPlatformData: (id) => this._getAuthKeyData(id),
+      setPlatformData: (id, data) => this._setAuthKeyData(id, data),
+      onApiLayer: (id, layer, clientInfo) => { void this._rememberApiLayer(id, layer, clientInfo) },
+      getApiLayer: (id, clientInfo) => this._lookupApiLayer(id, clientInfo),
+      onLoginTokenIssued: (id, token, origin) => this._supersedeLoginToken(id, token, origin),
+      dependencyRegistry: this._rpcDependencies,
+      pqChallenges: this._pqChallenges,
+    })
+    scope.session = session
+    entry.session = session
+
+    const emitConnDebug = (payload: Record<string, unknown>) => {
+      if (!hasListeners(connectionCtx, 'mtproto/debug')) return
+      connectionCtx.emit('mtproto/debug', {
+        direction: 'client->server',
+        phase: 'connection',
+        connectionId,
+        timestamp: Date.now(),
+        authKeyId: session.authKeyId ? new Uint8Array(session.authKeyId) : null,
+        payload,
+      })
     }
 
-    const session = new ServerSession(
-      connectionCtx,
-      connection,
-      this._crypto,
-      this._readerMap,
-      this._writerMap,
-      connLog,
-      this.rsaKey.privateKeyPem,
-      Long.fromString(this.rsaKey.fingerprint, true, 16),
-      (rpc, request) => this.dispatch(rpc, request),
-      this._authKeyData,
-      this._authKeyStore,
-      debug,
-      (authKeyId, layer, clientInfo) => { void this._rememberApiLayer(authKeyId, layer, clientInfo) },
-      (authKeyId, clientInfo) => this._lookupApiLayer(authKeyId, clientInfo),
-      (authKeyId, token, origin) => this._supersedeLoginToken(authKeyId, token, origin),
-      this._rpcDependencies,
-      this._pqChallenges,
-    )
-    scope.session = session
-    this._sessions.add(session)
-
-    debug({
-      direction: 'client->server', phase: 'connection', timestamp: Date.now(),
-      payload: {
-        _: 'connection_opened',
-        remoteAddress: socket.remoteAddress ?? null,
-        remotePort: socket.remotePort ?? null,
-      },
+    emitConnDebug({
+      _: 'connection_opened',
+      remoteAddress: socket.remoteAddress ?? null,
+      remotePort: socket.remotePort ?? null,
     })
     connectionCtx.emit(connectionCtx, 'mtproto/connection', scope, 'open')
-
     session.start()
 
     let closeEmitted = false
     const emitClose = () => {
       if (closeEmitted) return
       closeEmitted = true
-      // 立即从活跃会话集合中移除，避免异步 Fiber 清理完成前继续向已断开的连接推送消息
-      this._sessions.delete(session)
-      debug({
-        direction: 'client->server', phase: 'connection', timestamp: Date.now(),
-        payload: { _: 'connection_closed' },
-      })
+      // 立即清除活跃会话引用，避免异步 Fiber 清理完成前继续向已断开的连接推送消息
+      entry.session = undefined
+      emitConnDebug({ _: 'connection_closed' })
       connectionCtx.emit(connectionCtx, 'mtproto/connection', scope, 'close')
     }
     socket.once('close', emitClose)
 
-    let disposed = false
-    return async () => {
-      if (disposed) return
-      disposed = true
+    return () => {
       socket.off('close', emitClose)
       if (idleTimeout) socket.off('timeout', idleTimeout)
       emitClose()
@@ -537,13 +507,15 @@ export class Mtproto extends Service {
     }
   }
 
-  private _evictConnectionsFor(incoming: SocketRecord): void {
-    while (this._countConnectionsFrom(incoming.remoteAddress) >= this._maxConnectionsPerIp) {
-      const oldest = this._oldestSocket((record) => record.remoteAddress === incoming.remoteAddress)
+  private _evictConnectionsFor(incoming: ConnectionEntry): void {
+    const maxPerIp = this.config.maxConnectionsPerIp ?? 64
+    const maxTotal = this.config.maxConnections ?? 256
+    while (this._countConnectionsFrom(incoming.remoteAddress) >= maxPerIp) {
+      const oldest = this._oldestSocket((entry) => entry.remoteAddress === incoming.remoteAddress)
       if (!oldest) break
       this._evictSocket(oldest[0], oldest[1], 'per-IP connection limit', incoming)
     }
-    while (this._socketRecords.size >= this._maxConnections) {
+    while (this._connections.size >= maxTotal) {
       const oldest = this._oldestSocket(() => true)
       if (!oldest) break
       this._evictSocket(oldest[0], oldest[1], 'global connection limit', incoming)
@@ -552,36 +524,30 @@ export class Mtproto extends Service {
 
   private _countConnectionsFrom(remoteAddress: string): number {
     let count = 0
-    for (const record of this._socketRecords.values()) {
-      if (record.remoteAddress === remoteAddress) count++
+    for (const entry of this._connections.values()) {
+      if (entry.remoteAddress === remoteAddress) count++
     }
     return count
   }
 
-  private _oldestSocket(predicate: (record: SocketRecord) => boolean): [ServerTransportSocket, SocketRecord] | undefined {
-    for (const entry of this._socketRecords) {
-      if (predicate(entry[1])) return entry
+  private _oldestSocket(predicate: (entry: ConnectionEntry) => boolean): [ServerTransportSocket, ConnectionEntry] | undefined {
+    for (const pair of this._connections) {
+      if (predicate(pair[1])) return pair
     }
   }
 
   private _evictSocket(
     socket: ServerTransportSocket,
-    record: SocketRecord,
+    entry: ConnectionEntry,
     reason: string,
-    incoming: SocketRecord,
+    incoming: ConnectionEntry,
   ): void {
-    this._socketRecords.delete(socket)
-    this._sockets.delete(socket)
+    this._connections.delete(socket)
     this._log.warn(
       '%s reached while accepting %s:%d (%s); evicting oldest %s:%d (%s, age=%d ms)',
-      reason,
-      incoming.remoteAddress,
-      incoming.remotePort ?? 0,
-      incoming.connectionId,
-      record.remoteAddress,
-      record.remotePort ?? 0,
-      record.connectionId,
-      Math.max(0, incoming.connectedAt - record.connectedAt),
+      reason, incoming.remoteAddress, incoming.remotePort ?? 0, incoming.connectionId,
+      entry.remoteAddress, entry.remotePort ?? 0, entry.connectionId,
+      Math.max(0, incoming.connectedAt - entry.connectedAt),
     )
     socket.destroy()
   }
@@ -591,20 +557,19 @@ export class Mtproto extends Service {
     layer: number,
     clientInfo?: MtprotoClientInfo,
   ): Promise<void> {
-    const key = bytesHex(authKeyId)
     const fingerprint = clientFingerprint(clientInfo)
-    this._authApiLayers.set(key, layer)
-    if (fingerprint) this._clientApiLayers.set(fingerprint, layer)
-    // 同账号的其它连接（媒体、下载、刚握完手的）拿到同一层就不必再等一轮 initConnection；
-    // 这条连接自己协商的层也要顺手发给同一客户端的兄弟连接。
-    for (const session of this._sessions) {
-      if (equalBytes(session.authKeyId, authKeyId)) {
+    this._authApiLayers.set(hex.encode(authKeyId), layer)
+    if (fingerprint) {
+      this._clientApiLayers.set(fingerprint, layer)
+      if (this._clientApiLayers.size > MAX_CLIENT_API_LAYERS) {
+        const oldest = this._clientApiLayers.keys().next().value
+        if (oldest !== undefined) this._clientApiLayers.delete(oldest)
+      }
+    }
+    for (const session of this._activeSessions()) {
+      if (session.authKeyId && typed.equal(session.authKeyId, authKeyId)) {
         session.applyApiLayer(layer)
-      } else if (
-        session.apiLayer === null
-        && fingerprint
-        && clientFingerprint(session.clientInfo) === fingerprint
-      ) {
+      } else if (session.apiLayer === null && fingerprint && clientFingerprint(session.clientInfo) === fingerprint) {
         session.applyApiLayer(layer)
       }
     }
@@ -614,62 +579,33 @@ export class Mtproto extends Service {
         await this._authKeyStore.save(authKeyId, { ...stored, apiLayer: layer })
       }
     } catch (error) {
-      this._log.warn('failed to persist API layer for auth key %h: %s', authKeyId, error)
+      this._log.warn('failed to persist API layer for auth key %s: %s', hex.encode(authKeyId), error)
     }
   }
 
   /** 先按 auth key 找层，再退回到同一客户端在别的连接上协商出的层。 */
   private _lookupApiLayer(authKeyId: Uint8Array, clientInfo?: MtprotoClientInfo): number | undefined {
-    const layer = this._authApiLayers.get(bytesHex(authKeyId))
+    const layer = this._authApiLayers.get(hex.encode(authKeyId))
     if (layer !== undefined) return layer
     const fingerprint = clientFingerprint(clientInfo)
     return fingerprint ? this._clientApiLayers.get(fingerprint) : undefined
   }
 
   private _applyKnownApiLayer(session: ServerSession): void {
-    if (session.apiLayer !== null) return
-    const authKeyId = session.authKeyId
-    if (!authKeyId) return
-    const layer = this._lookupApiLayer(authKeyId, session.clientInfo)
+    if (session.apiLayer !== null || !session.authKeyId) return
+    const layer = this._lookupApiLayer(session.authKeyId, session.clientInfo)
     if (layer !== undefined) session.applyApiLayer(layer)
   }
 }
 
-function normalizeRemoteAddress(address?: string): string {
+export function normalizeRemoteAddress(address?: string): string {
   if (!address) return 'unknown'
   return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
 }
 
-function positiveLimit(value: number | undefined, fallback: number): number {
-  if (!Number.isSafeInteger(value) || value === undefined || value <= 0) return fallback
-  return value
-}
-
-function nonNegativeInteger(value: number | undefined, fallback: number): number {
-  if (!Number.isSafeInteger(value) || value === undefined || value < 0) return fallback
-  return value
-}
-
-function equalBytes(left: Uint8Array | null, right: Uint8Array): boolean {
-  if (!left || left.length !== right.length) return false
-  for (let index = 0; index < left.length; index++) {
-    if (left[index] !== right[index]) return false
-  }
-  return true
-}
-
-/**
- * 客户端指纹：同一份客户端的所有连接共享 API layer，即使它们各自的 auth key 不同。
- *
- * 只取 initConnection 里声明的三元组，避免把两个不同版本的同型号设备混成一条。
- */
+/** 客户端指纹：同一份客户端的所有连接共享 API layer，即使它们各自的 auth key 不同。 */
 function clientFingerprint(clientInfo?: MtprotoClientInfo): string | undefined {
-  if (!clientInfo) return undefined
-  return `${clientInfo.apiId}\u0000${clientInfo.deviceModel}\u0000${clientInfo.appVersion}`
-}
-
-function bytesHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString('hex')
+  return clientInfo ? `${clientInfo.apiId}\u0000${clientInfo.deviceModel}\u0000${clientInfo.appVersion}` : undefined
 }
 
 export default Mtproto

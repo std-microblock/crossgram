@@ -90,7 +90,7 @@
   name: '@mtproto-relay/platform-matrix'
   disabled: true
   config:
-    homeserver: https://matrix-client.matrix.org/_matrix/client/v3
+    homeserver: https://matrix-client.matrix.org
     proxy: http://127.0.0.1:7890
     syncTimeoutMs: 30000
     requestTimeoutMs: 30000
@@ -162,7 +162,7 @@
       name: '@cordisjs/plugin-database-mongo'
       disabled: true
 - id: update-store-database
-  name: '@mtproto-relay/update-store-database'
+  name: '@mtproto-relay/update-store'
   config:
     retention: 10000
 - id: debug-scripts
@@ -219,6 +219,5 @@
       name: '@cordisjs/plugin-hmr'
       config:
         root:
-          - external
           - packages
           - app.yml

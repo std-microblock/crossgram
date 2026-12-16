@@ -1,5 +1,6 @@
 import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import WebUI from 'cordis-webui-react'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -19,6 +20,7 @@ async function startCapture(options: {
   await Promise.resolve(disposeMtproto as any)
   const fibers = [
     ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
+    ctx.plugin(Timer),
     ctx.plugin(WebUI, { uiPath: '', apiPath: '/api' }),
     ctx.plugin(debug, {
       maxEvents: 100,
@@ -111,7 +113,6 @@ describe('MTProto capture recordings HTTP API e2e', () => {
         name: 'messages.sendMessage',
         connectionId: 'conn-e2e',
         payload: { message: 'hello recording' },
-        searchText: expect.stringContaining('hello recording'),
       })
 
       const list = await fetch(capture.recordings)

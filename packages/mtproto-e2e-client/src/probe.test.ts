@@ -23,8 +23,16 @@ describe('MTProto E2E probes', () => {
   })
 
   it('serializes protocol values and rejects oversized output', () => {
-    expect(serializeProbeResult({ id: 42n, bytes: Uint8Array.of(1, 2, 3) })).toEqual({
-      id: '42n', bytes: { type: 'bytes', length: 3, base64: 'AQID' },
+    const shared = { nested: 1 }
+    const cyclic: Record<string, unknown> = { ok: true }
+    cyclic.self = cyclic
+    expect(serializeProbeResult({
+      id: 42n, bytes: Uint8Array.of(1, 2, 3), pair: [shared, shared], cyclic,
+    })).toEqual({
+      id: '42n',
+      bytes: { type: 'bytes', length: 3, base64: 'AQID' },
+      pair: [{ nested: 1 }, { nested: 1 }],
+      cyclic: { ok: true, self: '[Circular]' },
     })
     expect(() => serializeProbeResult('x'.repeat(100), 10)).toThrow(/exceeds/)
   })

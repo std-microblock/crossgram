@@ -57,6 +57,58 @@ const slowColumns: Column<any>[] = [
   { label: 'Error', key: 'error' },
 ]
 const rateColumns = (value: number) => formatBytes(value) + '/s'
+const failureReasonColumns: Column<any>[] = [
+  { label: 'Method', key: 'method' },
+  { label: 'Category', key: 'category' },
+  { label: 'Code', key: 'errorCode' },
+  { label: 'Reason', key: 'errorMessage' },
+  { label: 'Count', key: 'count' },
+  { label: 'Method error rate', key: 'methodErrorRate', format: formatPercent },
+  { label: 'Share of calls', key: 'rate', format: formatPercent },
+  { label: 'Last seen', key: 'lastSeenAt', format: formatTimestamp },
+]
+const failureCategoryColumns: Column<any>[] = [
+  { label: 'Category', key: 'category' },
+  { label: 'Code', key: 'errorCode' },
+  { label: 'Count', key: 'count' },
+  { label: 'Share', key: 'rate', format: formatPercent },
+]
+const missingRpcColumns: Column<any>[] = [
+  { label: 'Method', key: 'method' },
+  { label: 'Count', key: 'count' },
+  { label: 'Last seen', key: 'lastSeenAt', format: formatTimestamp },
+]
+const recentFailureColumns: Column<any>[] = [
+  { label: 'When', key: 'at', format: formatTimestamp },
+  { label: 'Method', key: 'method' },
+  { label: 'Request', key: 'requestSummary' },
+  { label: 'Code', key: 'errorCode' },
+  { label: 'Reason', key: 'errorMessage' },
+  { label: 'Connection', key: 'connectionId' },
+  { label: 'IP', key: 'remoteAddress' },
+]
+const ipColumns: Column<any>[] = [
+  { label: 'IP', key: 'address' },
+  { label: 'Active', key: 'activeConnections' },
+  { label: 'Total', key: 'totalConnections' },
+  { label: 'RPCs', key: 'rpcCount' },
+  { label: 'Received', key: 'receivedBytes', format: formatBytes },
+  { label: 'Receive rate', key: 'receivedBytesPerSecond', format: rateColumns },
+  { label: 'Sent', key: 'sentBytes', format: formatBytes },
+  { label: 'Send rate', key: 'sentBytesPerSecond', format: rateColumns },
+  { label: 'Last seen', key: 'lastSeenAt', format: formatTimestamp },
+]
+const fileRouteDeviceColumns: Column<any>[] = [
+  { label: 'Device', key: 'deviceModel' },
+  { label: 'System', key: 'systemVersion' },
+  { label: 'Client version', key: 'appVersion' },
+  { label: 'Language pack', key: 'langPack' },
+  { label: 'API ID', key: 'apiId' },
+  { label: 'Direct', key: 'directFiles' },
+  { label: 'Relayed', key: 'relayFiles' },
+  { label: 'Direct rate', key: 'directRate', format: formatPercent },
+  { label: 'Last seen', key: 'lastSeenAt', format: formatTimestamp },
+]
 export default function StatisticsPage(props: PageProps) {
   const rpc = useRpc<MtprotoStatisticsData>(props.entryId)
   return (
@@ -296,64 +348,26 @@ export function StatisticsDashboard(props: {
           <StatsTable
             title="RPC failure reasons"
             rows={snapshot.failureReasons}
-            columns={[
-              { label: 'Method', key: 'method' },
-              { label: 'Category', key: 'category' },
-              { label: 'Code', key: 'errorCode' },
-              { label: 'Reason', key: 'errorMessage' },
-              { label: 'Count', key: 'count' },
-              {
-                label: 'Method error rate',
-                key: 'methodErrorRate',
-                format: formatPercent,
-              },
-              { label: 'Share of calls', key: 'rate', format: formatPercent },
-              {
-                label: 'Last seen',
-                key: 'lastSeenAt',
-                format: formatTimestamp,
-              },
-            ]}
+            columns={failureReasonColumns}
           />
           <div className="stats-two-columns">
             <StatsTable
               title="Failure categories"
               rows={snapshot.failures}
-              columns={[
-                { label: 'Category', key: 'category' },
-                { label: 'Code', key: 'errorCode' },
-                { label: 'Count', key: 'count' },
-                { label: 'Share', key: 'rate', format: formatPercent },
-              ]}
+              columns={failureCategoryColumns}
             />
             <StatsTable
               title={
                 'Missing RPC methods · ' + snapshot.missingRpcs.count + ' hits'
               }
               rows={snapshot.missingRpcs.methods}
-              columns={[
-                { label: 'Method', key: 'method' },
-                { label: 'Count', key: 'count' },
-                {
-                  label: 'Last seen',
-                  key: 'lastSeenAt',
-                  format: formatTimestamp,
-                },
-              ]}
+              columns={missingRpcColumns}
             />
           </div>
           <StatsTable
             title="Recent RPC errors"
             rows={snapshot.recentFailures}
-            columns={[
-              { label: 'When', key: 'at', format: formatTimestamp },
-              { label: 'Method', key: 'method' },
-              { label: 'Request', key: 'requestSummary' },
-              { label: 'Code', key: 'errorCode' },
-              { label: 'Reason', key: 'errorMessage' },
-              { label: 'Connection', key: 'connectionId' },
-              { label: 'IP', key: 'remoteAddress' },
-            ]}
+            columns={recentFailureColumns}
           />
           <StatsTable
             title="Slow requests"
@@ -404,29 +418,7 @@ export function StatisticsDashboard(props: {
           <StatsTable
             title="Traffic by source IP"
             rows={snapshot.ips}
-            columns={[
-              { label: 'IP', key: 'address' },
-              { label: 'Active', key: 'activeConnections' },
-              { label: 'Total', key: 'totalConnections' },
-              { label: 'RPCs', key: 'rpcCount' },
-              { label: 'Received', key: 'receivedBytes', format: formatBytes },
-              {
-                label: 'Receive rate',
-                key: 'receivedBytesPerSecond',
-                format: rateColumns,
-              },
-              { label: 'Sent', key: 'sentBytes', format: formatBytes },
-              {
-                label: 'Send rate',
-                key: 'sentBytesPerSecond',
-                format: rateColumns,
-              },
-              {
-                label: 'Last seen',
-                key: 'lastSeenAt',
-                format: formatTimestamp,
-              },
-            ]}
+            columns={ipColumns}
           />
         </>
       ) : null}
@@ -482,25 +474,7 @@ export function StatisticsDashboard(props: {
           <StatsTable
             title="File routes by device"
             rows={snapshot.fileRoutes.devices}
-            columns={[
-              { label: 'Device', key: 'deviceModel' },
-              { label: 'System', key: 'systemVersion' },
-              { label: 'Client version', key: 'appVersion' },
-              { label: 'Language pack', key: 'langPack' },
-              { label: 'API ID', key: 'apiId' },
-              { label: 'Direct', key: 'directFiles' },
-              { label: 'Relayed', key: 'relayFiles' },
-              {
-                label: 'Direct rate',
-                key: 'directRate',
-                format: formatPercent,
-              },
-              {
-                label: 'Last seen',
-                key: 'lastSeenAt',
-                format: formatTimestamp,
-              },
-            ]}
+            columns={fileRouteDeviceColumns}
           />
         </>
       ) : null}

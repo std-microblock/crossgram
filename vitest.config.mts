@@ -1,10 +1,9 @@
 import { configDefaults, defineConfig } from 'vitest/config'
 import unyaml from '@cordisjs/unyaml/vite'
-import { jsToTsPlugin } from './vitest.plugins.mts'
 
 export default defineConfig({
   root: import.meta.dirname,
-  plugins: [unyaml(), jsToTsPlugin()],
+  plugins: [unyaml()],
   test: {
     include: ['packages/**/*.test.ts', 'deploy/**/*.test.ts'],
     exclude: [

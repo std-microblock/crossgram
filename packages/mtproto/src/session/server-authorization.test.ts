@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { Logger } from '@mtcute/core/utils.js'
+import type { Logger } from 'cordis'
 import { __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryWriter, TlSerializationCounter } from '@mtcute/tl-runtime'
 import Long from 'long'

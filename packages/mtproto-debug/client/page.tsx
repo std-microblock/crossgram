@@ -6,7 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
-import type { CapturedMtprotoEvent, MtprotoDebugData } from '../src/types.js'
+import type { MtprotoDebugData } from '../src/types.js'
 import {
   completeEventGroup,
   getRpcResultMetrics,
@@ -16,31 +16,36 @@ import { useRpc, type PageProps } from 'cordis-webui-react/client'
 import { Icon } from 'cordis-webui-react/icons'
 import {
   ActionError,
-  ConfirmAction,
   LiveContent,
-  Modal,
   Notice,
-  formatBytes,
   useAction,
 } from 'cordis-webui-react/components'
+import { copyText, formatMs, sameOriginPath } from 'cordis-webui-react/utils'
 import { useCapturePages, type CaptureFilters } from './capture.js'
 import {
   DEFAULT_BUFFER_SIZE,
-  MAX_BUFFER_SIZE,
-  MIN_BUFFER_SIZE,
   parseBufferSize,
   readStoredBufferSize,
   storeBufferSize,
 } from './buffer-size.js'
 import {
-  currentLogDownloadUrl,
   deleteRecording,
   listRecordings,
-  recordingDownloadUrl,
   saveRecording,
   type SavedLogs,
 } from './recordings.js'
-import { copyText, formatMs, sameOriginPath } from 'cordis-webui-react/utils'
+import { CaptureInspector, formatClock } from './inspector.js'
+import {
+  BufferSizeModal,
+  EventContextMenu,
+  SaveLogModal,
+  SavedLogsModal,
+  useDismiss,
+} from './modals.js'
+
+export { JsonTree } from './json-tree.js'
+export { formatClock } from './inspector.js'
+export { formatLogTime, joinPath } from './modals.js'
 
 /** Distance from the bottom that still counts as "tailing the newest event". */
 const TAIL_BOTTOM_SLACK_PX = 24
@@ -66,9 +71,7 @@ export default function CapturePage(props: PageProps) {
   const [saveOpen, setSaveOpen] = useState(false)
   const [logsOpen, setLogsOpen] = useState(false)
   const [bufferOpen, setBufferOpen] = useState(false)
-  const [bufferDraft, setBufferDraft] = useState(
-    String(DEFAULT_BUFFER_SIZE),
-  )
+  const [bufferDraft, setBufferDraft] = useState(String(DEFAULT_BUFFER_SIZE))
   const [logName, setLogName] = useState('')
   const [savedLogs, setSavedLogs] = useState<SavedLogs>()
   const [follow, setFollow] = useState(true)
@@ -90,20 +93,20 @@ export default function CapturePage(props: PageProps) {
       ),
     [capture.events],
   )
-  // The list tails the buffer: oldest event on top, newest at the bottom, so an
-  // arriving event never pushes what the operator is reading out of place.
+  // The list tails the buffer: oldest event on top, newest at the bottom.
   const ids = useMemo(() => [...groups.keys()], [groups])
   const newestId = ids.at(-1)
   const followRef = useRef(follow)
   const newestSeen = useRef<number | undefined>(undefined)
   followRef.current = follow
+
   useEffect(() => {
     if (expanded !== undefined && !groups.has(expanded)) {
       setExpanded(undefined)
       capture.keepDetails([])
     }
-    // `capture` reads through refs, so only the window identity matters here.
   }, [expanded, groups])
+
   const setFilter = (key: keyof CaptureFilters, value: string) =>
     setFilters((previous) => ({ ...previous, [key]: value }))
   const filterType = (mode: 'include' | 'exclude', name: string) =>
@@ -122,27 +125,24 @@ export default function CapturePage(props: PageProps) {
     const group = groups.get(id)
     if (!group) return
     setExpanded(id)
-    // A row that is itself an RPC result opens on its own payload; the request
-    // stays one tab away once the counterpart is available.
     setPane(group.event.requestMessageId ? 'result' : 'event')
     capture.keepDetails([id, ...(group.result ? [group.result.id] : [])])
     void capture.loadDetails(group.event)
     if (group.result) void capture.loadDetails(group.result)
-    // Without a result in the window the other half is missing, not absent:
-    // fetch it so the inspector can still switch between request and result.
     else void capture.loadPair(group.event)
   }
+
   useEffect(() => {
-    // The size lives in this browser; re-apply it after a reload so the
-    // operator does not have to set it again every time the page opens.
+    // Re-apply the per-browser buffer size after reload without replacing the
+    // page with an error banner if a lower bound rejects a stale value.
     if (!rpc.ready) return
     const stored = readStoredBufferSize()
     if (stored === undefined || stored === rpc.data.maxEvents) return
-    void rpc.data.setMaxEvents(stored).catch(() => {
-      // A rejected value (for example a config bound that is now lower) must
-      // not turn into an error banner on every page load.
+    void rpc.data.setMaxEvents(stored).catch((error: unknown) => {
+      console.warn('Could not re-apply stored capture buffer size:', error)
     })
   }, [rpc.ready])
+
   const openBufferSize = () => {
     setBufferDraft(String(rpc.data.maxEvents))
     setBufferOpen(true)
@@ -161,9 +161,9 @@ export default function CapturePage(props: PageProps) {
     url.searchParams.set('limit', '1')
     return url.href
   }
+
   const filtersKey = JSON.stringify(filters)
   useEffect(() => {
-    // A new filter starts a new window at the newest event.
     setExpanded(undefined)
     capture.keepDetails([])
     setFollow(true)
@@ -171,8 +171,8 @@ export default function CapturePage(props: PageProps) {
     requestAnimationFrame(() => {
       if (list.current) list.current.scrollTop = list.current.scrollHeight
     })
-    // `capture` is a stable imperative handle; only the filter identity matters.
   }, [filtersKey])
+
   const tailToLatest = useCallback(() => {
     setFollow(true)
     setNewCount(0)
@@ -181,6 +181,7 @@ export default function CapturePage(props: PageProps) {
       if (element) element.scrollTop = element.scrollHeight
     })
   }, [])
+
   const onScroll = () => {
     const element = list.current
     if (!element) return
@@ -193,11 +194,19 @@ export default function CapturePage(props: PageProps) {
       if (atBottom) {
         setNewCount(0)
         newestSeen.current = newestId
-      } else newestSeen.current ??= newestId
+      } else {
+        newestSeen.current ??= newestId
+      }
     }
-    if (element.scrollTop <= OLDER_TRIGGER_PX)
-      if (capture.snapshot?.hasOlder && !capture.loading) void capture.load('older')
+    if (
+      element.scrollTop <= OLDER_TRIGGER_PX &&
+      capture.snapshot?.hasOlder &&
+      !capture.loading
+    ) {
+      void capture.load('older')
+    }
   }
+
   useEffect(() => {
     const element = list.current
     if (!element || newestId === undefined) return
@@ -207,93 +216,53 @@ export default function CapturePage(props: PageProps) {
     } else if (newestSeen.current !== undefined) {
       setNewCount(ids.filter((id) => id > newestSeen.current!).length)
     }
-    // `ids` changes identity on every page, so scroll only when the tail moved.
   }, [newestId])
+
   useEffect(() => {
-    // A filtered window can be shorter than the viewport; keep paging so the
-    // scroll handler has somewhere to go.
     const element = list.current
     if (!element || capture.loading || !capture.snapshot?.hasOlder) return
-    if (element.scrollHeight <= element.clientHeight + 1) void capture.load('older')
+    if (element.scrollHeight <= element.clientHeight + 1)
+      void capture.load('older')
   }, [capture.events.length, capture.loading, capture.snapshot?.hasOlder])
+
   useEffect(() => {
     if (!flash) return
     const timer = setTimeout(() => setFlash(''), 2200)
     return () => clearTimeout(timer)
   }, [flash])
+
+  const closeMenu = () => setMenu(undefined)
+  useDismiss(menuRef, !!menu, closeMenu)
+  useDismiss(moreRef, moreOpen, () => setMoreOpen(false))
+  useDismiss(clearRef, clearArmed, () => setClearArmed(false))
+
   useEffect(() => {
     if (!menu) return
-    const close = () => setMenu(undefined)
-    const outside = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) close()
-    }
-    const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close()
-    }
-    // Opening the menu selects the event, which can resize the list and emit a
-    // scroll as the browser keeps the selected row in view. Ignore scrolls from
-    // that first layout, and only react to the list itself: scrolling inside the
-    // menu (a keyboard focus or a long menu) must not dismiss it.
+    // Ignore scrolls emitted during the initial layout right after opening.
     const opened = performance.now()
     const scrolled = () => {
-      if (performance.now() - opened > 150) close()
+      if (performance.now() - opened > 150) setMenu(undefined)
     }
     const target = list.current
-    window.addEventListener('pointerdown', outside)
-    window.addEventListener('keydown', key)
-    window.addEventListener('resize', close)
+    window.addEventListener('resize', closeMenu)
     target?.addEventListener('scroll', scrolled)
     requestAnimationFrame(() =>
       menuRef.current
-        ?.querySelector<HTMLButtonElement>(
-          '.capture-menu-item:not(:disabled)',
-        )
+        ?.querySelector<HTMLButtonElement>('.capture-menu-item:not(:disabled)')
         ?.focus(),
     )
     return () => {
-      window.removeEventListener('pointerdown', outside)
-      window.removeEventListener('keydown', key)
-      window.removeEventListener('resize', close)
+      window.removeEventListener('resize', closeMenu)
       target?.removeEventListener('scroll', scrolled)
     }
   }, [menu])
-  useEffect(() => {
-    if (!moreOpen) return
-    const outside = (event: PointerEvent) => {
-      if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false)
-    }
-    const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMoreOpen(false)
-    }
-    window.addEventListener('pointerdown', outside)
-    window.addEventListener('keydown', key)
-    return () => {
-      window.removeEventListener('pointerdown', outside)
-      window.removeEventListener('keydown', key)
-    }
-  }, [moreOpen])
+
   useEffect(() => {
     if (!clearArmed) return
-    // The clear button is always on screen, so its armed state is deliberately
-    // short-lived: it drops on a timer, on Escape and as soon as the operator
-    // reaches for anything else.
     const timer = setTimeout(() => setClearArmed(false), 5000)
-    const outside = (event: PointerEvent) => {
-      if (!clearRef.current?.contains(event.target as Node)) {
-        setClearArmed(false)
-      }
-    }
-    const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setClearArmed(false)
-    }
-    window.addEventListener('pointerdown', outside)
-    window.addEventListener('keydown', key)
-    return () => {
-      clearTimeout(timer)
-      window.removeEventListener('pointerdown', outside)
-      window.removeEventListener('keydown', key)
-    }
+    return () => clearTimeout(timer)
   }, [clearArmed])
+
   const copy = async (label: string, value: string) => {
     try {
       await copyText(value)
@@ -312,8 +281,8 @@ export default function CapturePage(props: PageProps) {
   useEffect(() => {
     if (!rpc.ready) return
     void refreshLogs()
-    // Load the saved-log index once per page, mostly for the header count.
   }, [rpc.ready])
+
   const openSave = (name?: string) => {
     save.clear()
     setLogName(name ?? '')
@@ -342,9 +311,6 @@ export default function CapturePage(props: PageProps) {
     setLogsOpen(true)
     void refreshLogs()
   }
-  // Clearing is destructive but frequent while debugging, so it lives on the
-  // toolbar with the confirmation in the button itself: the first click arms
-  // it, the second one drops the buffer.
   const clearBuffer = () => {
     if (!clearArmed) {
       setClearArmed(true)
@@ -358,6 +324,7 @@ export default function CapturePage(props: PageProps) {
       await capture.load('latest')
     })
   }
+
   const total = capture.snapshot?.total ?? 0
   const shown = capture.events.length
   const maxEvents = rpc.data.maxEvents ?? 0
@@ -369,11 +336,15 @@ export default function CapturePage(props: PageProps) {
   if (filters.excludeName)
     chips.push({ key: 'excludeName', label: 'Exclude: ' + filters.excludeName })
   if (filters.connectionId)
-    chips.push({ key: 'connectionId', label: 'Connection: ' + filters.connectionId })
+    chips.push({
+      key: 'connectionId',
+      label: 'Connection: ' + filters.connectionId,
+    })
   if (filters.since)
     chips.push({ key: 'since', label: 'Since: ' + filters.since })
   if (filters.field)
     chips.push({ key: 'field', label: 'Field: ' + filters.field })
+
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') {
       if (expanded !== undefined) {
@@ -382,8 +353,8 @@ export default function CapturePage(props: PageProps) {
       }
       return
     }
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-    if (!ids.length) return
+    if ((event.key !== 'ArrowDown' && event.key !== 'ArrowUp') || !ids.length)
+      return
     event.preventDefault()
     const current = expanded === undefined ? -1 : ids.indexOf(expanded)
     const next =
@@ -399,6 +370,7 @@ export default function CapturePage(props: PageProps) {
       )
     }
   }
+
   const menuGroup = menu ? groups.get(menu.id) : undefined
   const menuEvent = menu
     ? (capture.details.get(menu.id) ?? menuGroup?.event)
@@ -407,8 +379,6 @@ export default function CapturePage(props: PageProps) {
     menuGroup?.result &&
     (capture.details.get(menuGroup.result.id) ?? menuGroup.result)
   const selected = expanded === undefined ? undefined : groups.get(expanded)
-  // The pair can live outside the window: a direction/grep filter or a page
-  // boundary hides one half of the RPC, so `capture.pairs` supplies it.
   const selectedGroup = selected
     ? completeEventGroup(selected, capture.pairs.get(selected.event.id))
     : undefined
@@ -419,7 +389,9 @@ export default function CapturePage(props: PageProps) {
       : selectedGroup
         ? (capture.details.get(selectedGroup.event.id) ?? selectedGroup.event)
         : undefined
-  const filtered = !!chips.length || !!filters.direction || !!filters.phase || !!filters.grep
+  const filtered =
+    !!chips.length || !!filters.direction || !!filters.phase || !!filters.grep
+
   return (
     <>
       <ActionError error={action.error} />
@@ -439,7 +411,9 @@ export default function CapturePage(props: PageProps) {
             </div>
             <span className="workbench-sub capture-metrics">
               {total.toLocaleString()} retained
-              <span className="capture-dot" aria-hidden="true">·</span>
+              <span className="capture-dot" aria-hidden="true">
+                ·
+              </span>
               <button
                 className="capture-max"
                 disabled={!rpc.ready}
@@ -449,7 +423,9 @@ export default function CapturePage(props: PageProps) {
               >
                 {maxEvents.toLocaleString()} max
               </button>
-              <span className="capture-dot" aria-hidden="true">·</span>
+              <span className="capture-dot" aria-hidden="true">
+                ·
+              </span>
               {dropped.toLocaleString()} dropped
             </span>
             <div className="workbench-actions capture-actions">
@@ -474,10 +450,7 @@ export default function CapturePage(props: PageProps) {
                   })
                 }
               >
-                <Icon
-                name={rpc.data.capturing ? 'pause' : 'play'}
-                size={12}
-              />
+                <Icon name={rpc.data.capturing ? 'pause' : 'play'} size={12} />
                 <span className="capture-label">
                   {rpc.data.capturing ? 'Pause capture' : 'Resume capture'}
                 </span>
@@ -514,7 +487,8 @@ export default function CapturePage(props: PageProps) {
               <button
                 ref={clearRef}
                 className={
-                  'button ' + (clearArmed ? 'danger capture-clear-armed' : 'outlined')
+                  'button ' +
+                  (clearArmed ? 'danger capture-clear-armed' : 'outlined')
                 }
                 disabled={!rpc.ready || !total || action.busy}
                 aria-label={clearArmed ? 'Confirm clear buffer' : 'Clear buffer'}
@@ -592,7 +566,9 @@ export default function CapturePage(props: PageProps) {
               className="capture-select"
               aria-label="Phase"
               value={filters.phase ?? ''}
-              onChange={(event) => setFilter('phase', event.currentTarget.value)}
+              onChange={(event) =>
+                setFilter('phase', event.currentTarget.value)
+              }
             >
               <option value="">All phases</option>
               <option value="handshake">Handshake</option>
@@ -644,8 +620,8 @@ export default function CapturePage(props: PageProps) {
                 />
               </label>
               <span className="muted capture-filter-hint">
-                Filters apply live. Right-click an event to filter by its
-                method or connection.
+                Filters apply live. Right-click an event to filter by its method
+                or connection.
               </span>
             </div>
           ) : null}
@@ -713,9 +689,13 @@ export default function CapturePage(props: PageProps) {
                             return
                           select(expanded === id ? undefined : id)
                         }}
-                        onContextMenu={(event) => {
-                          event.preventDefault()
-                          openMenuFor(id, event.clientX, event.clientY)
+                        onContextMenu={(contextEvent) => {
+                          contextEvent.preventDefault()
+                          openMenuFor(
+                            id,
+                            contextEvent.clientX,
+                            contextEvent.clientY,
+                          )
                         }}
                       >
                         <td className="capture-time">
@@ -865,88 +845,20 @@ export default function CapturePage(props: PageProps) {
               ) : null}
             </div>
             {selectedGroup && detail ? (
-              <section
-                className="capture-inspector"
-                aria-label="Captured event details"
-              >
-                <header className="capture-inspector-header">
-                  <a
-                    className="capture-inspector-name"
-                    href={rawLink(detail.id)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open the raw event JSON"
-                  >
-                    {detail.name}
-                    <Icon name="external" size={11} />
-                  </a>
-                  <div className="capture-inspector-meta">
-                    <span>#{detail.id}</span>
-                    <span>{formatClock(detail.timestamp)}</span>
-                    <span className="capture-conn">
-                      {detail.connectionId || 'no connection'}
-                    </span>
-                    {getRpcResultMetrics(
-                      selectedGroup.event,
-                      selectedGroup.result,
-                    ) ? (
-                      <span>
-                        {formatMs(
-                          getRpcResultMetrics(
-                            selectedGroup.event,
-                            selectedGroup.result,
-                          )!.durationMs,
-                        )}
-                      </span>
-                    ) : null}
-                  </div>
-                  {selectedGroup.result ? (
-                    <div
-                      className="segmented capture-panes"
-                      role="tablist"
-                      aria-label="Captured event sections"
-                    >
-                      <button
-                        role="tab"
-                        aria-selected={pane === 'event'}
-                        className={pane === 'event' ? 'selected' : undefined}
-                        onClick={() => setPane('event')}
-                      >
-                        Request
-                      </button>
-                      <button
-                        role="tab"
-                        aria-selected={pane === 'result'}
-                        className={pane === 'result' ? 'selected' : undefined}
-                        onClick={() => {
-                          setPane('result')
-                          if (selectedGroup.result)
-                            void capture.loadDetails(selectedGroup.result)
-                        }}
-                      >
-                        Result
-                      </button>
-                    </div>
-                  ) : null}
-                  <button
-                    className="icon-button"
-                    aria-label="Close details"
-                    onClick={() => select(undefined)}
-                  >
-                    <Icon name="close" size={14} />
-                  </button>
-                </header>
-                <div className="capture-inspector-body">
-                  <EventDetail
-                    event={detail}
-                    onCopy={(label, value) => void copy(label, value)}
-                    onMenu={(rect) =>
-                      openMenuFor(detail.id, rect.left, rect.bottom)
-                    }
-                    rawLink={rawLink}
-                  />
-                </div>
-              </section>
+              <CaptureInspector
+                group={selectedGroup}
+                detail={detail}
+                pane={pane}
+                onSelectPane={(next) => {
+                  setPane(next)
+                  if (next === 'result' && selectedGroup.result)
+                    void capture.loadDetails(selectedGroup.result)
+                }}
+                onClose={() => select(undefined)}
+                onCopy={(label, value) => void copy(label, value)}
+                onMenu={(rect) => openMenuFor(detail.id, rect.left, rect.bottom)}
+                rawLink={rawLink}
+              />
             ) : null}
           </div>
           <div className="workbench-footer capture-footer">
@@ -963,257 +875,45 @@ export default function CapturePage(props: PageProps) {
             </span>
           </div>
           {bufferOpen ? (
-            <Modal
-              title="Buffer size"
-              onClose={() => {
-                if (!settings.busy) setBufferOpen(false)
-              }}
-            >
-              <p className="muted">
-                How many events the server keeps in memory. The oldest are
-                dropped once the buffer is full; shrinking it drops them right
-                away. This browser remembers the value and re-applies it when
-                the page opens.
-              </p>
-              <label className="field">
-                <span>Maximum retained events</span>
-                <input
-                  type="number"
-                  aria-label="Maximum retained events"
-                  min={MIN_BUFFER_SIZE}
-                  max={MAX_BUFFER_SIZE}
-                  step={1}
-                  value={bufferDraft}
-                  disabled={settings.busy}
-                  onChange={(event) =>
-                    setBufferDraft(event.currentTarget.value)
-                  }
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') applyBufferSize()
-                  }}
-                />
-                <small className="field-hint">
-                  {MIN_BUFFER_SIZE.toLocaleString()}–
-                  {MAX_BUFFER_SIZE.toLocaleString()} events. The configured
-                  default is {DEFAULT_BUFFER_SIZE.toLocaleString()}.
-                </small>
-              </label>
-              <ActionError error={settings.error} />
-              <div className="toolbar">
-                <button
-                  className="button filled"
-                  disabled={settings.busy || !rpc.ready}
-                  onClick={applyBufferSize}
-                >
-                  {settings.busy ? 'Applying…' : 'Apply'}
-                </button>
-                <button
-                  className="button outlined"
-                  disabled={settings.busy}
-                  onClick={() => setBufferOpen(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </Modal>
+            <BufferSizeModal
+              draft={bufferDraft}
+              ready={rpc.ready}
+              status={settings}
+              onDraftChange={setBufferDraft}
+              onApply={applyBufferSize}
+              onClose={() => setBufferOpen(false)}
+            />
           ) : null}
           {saveOpen ? (
-            <Modal
-              title="Save log"
-              onClose={() => {
-                if (!save.busy) setSaveOpen(false)
-              }}
-            >
-              <p className="muted">
-                Writes all {total.toLocaleString()} buffered events to a JSON
-                log on the server. Capture keeps running while the log is
-                written.
-              </p>
-              <label className="field">
-                <span>Log name (optional)</span>
-                <input
-                  aria-label="Log name"
-                  value={logName}
-                  maxLength={120}
-                  placeholder="dialogs-bug"
-                  disabled={save.busy}
-                  onChange={(event) => setLogName(event.currentTarget.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') submitLog()
-                  }}
-                />
-                <small className="field-hint">
-                  Used in the file name; a timestamp keeps names unique.
-                </small>
-              </label>
-              <dl className="capture-facts">
-                <div>
-                  <dt>Events</dt>
-                  <dd>{total.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>Server folder</dt>
-                  <dd>
-                    <code>{savedLogs?.directory ?? 'Loading…'}</code>
-                  </dd>
-                </div>
-              </dl>
-              <ActionError error={save.error} />
-              <div className="toolbar">
-                <button
-                  className="button filled"
-                  disabled={save.busy || !total}
-                  onClick={submitLog}
-                >
-                  {save.busy ? 'Saving…' : 'Save on server'}
-                </button>
-                <a
-                  className="button tonal"
-                  href={currentLogDownloadUrl(
-                    rpc.data.recordingsApiPath,
-                    logName,
-                  )}
-                >
-                  <Icon name="download" size={13} />
-                  Download
-                </a>
-                <button
-                  className="button outlined"
-                  disabled={save.busy}
-                  onClick={() => setSaveOpen(false)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </Modal>
+            <SaveLogModal
+              total={total}
+              logName={logName}
+              recordingsApiPath={rpc.data.recordingsApiPath}
+              directory={savedLogs?.directory}
+              status={save}
+              onLogNameChange={setLogName}
+              onSubmit={submitLog}
+              onClose={() => setSaveOpen(false)}
+            />
           ) : null}
           {logsOpen ? (
-            <Modal
-              title="Saved logs"
+            <SavedLogsModal
+              total={total}
+              recordingsApiPath={rpc.data.recordingsApiPath}
+              savedLogs={savedLogs}
+              status={logs}
+              onCopy={(label, value) => void copy(label, value)}
+              onDelete={async (id) => {
+                await deleteRecording(rpc.data.recordingsApiPath, id)
+                await refreshLogs()
+              }}
+              onRefresh={() => void refreshLogs()}
+              onSaveCurrent={() => {
+                setLogsOpen(false)
+                openSave()
+              }}
               onClose={() => setLogsOpen(false)}
-              className="capture-logs-modal"
-            >
-              <p className="muted capture-logs-note">
-                {savedLogs?.directory
-                  ? 'Stored on the server in '
-                  : 'Saved capture logs live on the server'}
-                {savedLogs?.directory ? (
-                  <code>{savedLogs.directory}</code>
-                ) : null}
-              </p>
-              <ActionError error={logs.error} />
-              {logs.busy && !savedLogs ? (
-                <p className="muted">Loading saved logs…</p>
-              ) : savedLogs?.recordings.length ? (
-                <div className="recording-list">
-                  {savedLogs.recordings.map((recording) => {
-                    const name = recording.label ?? recording.fileName
-                    return (
-                      <div className="recording-row" key={recording.id}>
-                        <div className="recording-info">
-                          <strong className="recording-label" title={recording.id}>
-                            {name}
-                          </strong>
-                          <span className="recording-meta">
-                            {recording.label ? (
-                              <>
-                                <code>{recording.fileName}</code>
-                                <span aria-hidden="true"> · </span>
-                              </>
-                            ) : null}
-                            {recording.eventCount.toLocaleString()} events
-                            <span aria-hidden="true"> · </span>
-                            {formatBytes(recording.bytes)}
-                            <span aria-hidden="true"> · </span>
-                            <time
-                              dateTime={new Date(
-                                recording.createdAt,
-                              ).toISOString()}
-                            >
-                              {formatLogTime(recording.createdAt)}
-                            </time>
-                          </span>
-                        </div>
-                        <div className="recording-actions">
-                          <button
-                            className="icon-button"
-                            aria-label={'Copy file path for ' + name}
-                            title="Copy file path"
-                            onClick={() =>
-                              void copy(
-                                'file path',
-                                joinPath(
-                                  savedLogs.directory,
-                                  recording.fileName,
-                                ),
-                              )
-                            }
-                          >
-                            <Icon name="copy" size={13} />
-                          </button>
-                          <a
-                            className="button outlined recording-download"
-                            href={recordingDownloadUrl(
-                              rpc.data.recordingsApiPath,
-                              recording.id,
-                            )}
-                            download={recording.fileName}
-                            aria-label={'Download ' + name}
-                          >
-                            Download
-                          </a>
-                          <ConfirmAction
-                            label="Delete"
-                            title="Delete this log?"
-                            description={
-                              'This removes ' +
-                              recording.fileName +
-                              ' from the server. Saved logs cannot be recovered.'
-                            }
-                            action={async () => {
-                              await deleteRecording(
-                                rpc.data.recordingsApiPath,
-                                recording.id,
-                              )
-                              await refreshLogs()
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              ) : (
-                <div className="capture-empty capture-empty-inline">
-                  <Icon name="save" size={18} className="capture-empty-icon" />
-                  <h3>No saved logs yet</h3>
-                  <p className="muted">
-                    Save the capture buffer to keep it after the in-memory
-                    window is cleared or the relay restarts.
-                  </p>
-                </div>
-              )}
-              <div className="toolbar">
-                <button
-                  className="button outlined"
-                  disabled={logs.busy}
-                  onClick={() => void refreshLogs()}
-                >
-                  <Icon name="refresh" size={13} />
-                  Refresh
-                </button>
-                <button
-                  className="button filled"
-                  disabled={!total}
-                  onClick={() => {
-                    setLogsOpen(false)
-                    openSave()
-                  }}
-                >
-                  Save current buffer
-                </button>
-              </div>
-            </Modal>
+            />
           ) : null}
         </div>
         {capture.error ? (
@@ -1221,142 +921,21 @@ export default function CapturePage(props: PageProps) {
             <Notice tone="error">{capture.error}</Notice>
           </div>
         ) : null}
-        {menuGroup && menuEvent ? (
-          <div
-            ref={menuRef}
-            className="capture-menu"
-            role="menu"
-            aria-label="Event actions"
-            style={{
-              left: Math.min(menu!.x, globalThis.innerWidth - 248),
-              top: Math.min(menu!.y, globalThis.innerHeight - 340),
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-              const items = [
-                ...(menuRef.current?.querySelectorAll<HTMLButtonElement>(
-                  '.capture-menu-item:not(:disabled)',
-                ) ?? []),
-              ]
-              if (!items.length) return
-              event.preventDefault()
-              const index = items.indexOf(
-                document.activeElement as HTMLButtonElement,
-              )
-              const next =
-                event.key === 'ArrowDown'
-                  ? (index + 1) % items.length
-                  : (index - 1 + items.length) % items.length
-              items[next]?.focus()
-            }}
-          >
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              onClick={() => void copy('method name', menuEvent.name)}
-            >
-              Copy method name
-            </button>
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              disabled={!menuEvent.connectionId}
-              onClick={() => void copy('connection ID', menuEvent.connectionId)}
-            >
-              Copy connection ID
-            </button>
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              disabled={menuEvent.payloadOmitted}
-              onClick={() =>
-                void copy(
-                  'payload',
-                  JSON.stringify(menuEvent.payload ?? null, null, 2),
-                )
-              }
-            >
-              Copy payload
-            </button>
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              onClick={() =>
-                void copy('event JSON', JSON.stringify(menuEvent, null, 2))
-              }
-            >
-              Copy event JSON
-            </button>
-            {menuResult ? (
-              <button
-                className="capture-menu-item"
-                role="menuitem"
-                onClick={() =>
-                  void copy(
-                    'result JSON',
-                    JSON.stringify(menuResult.payload ?? null, null, 2),
-                  )
-                }
-              >
-                Copy result JSON
-              </button>
-            ) : null}
-            <div className="capture-menu-sep" role="separator" />
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              onClick={() => {
-                filterType('include', menuEvent.name)
-                setMenu(undefined)
-              }}
-            >
-              Only this method
-            </button>
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              onClick={() => {
-                filterType('exclude', menuEvent.name)
-                setMenu(undefined)
-              }}
-            >
-              Exclude this method
-            </button>
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              disabled={!menuEvent.connectionId}
-              onClick={() => {
-                setFilter('connectionId', menuEvent.connectionId)
-                setMenu(undefined)
-              }}
-            >
-              Only this connection
-            </button>
-            {filtered ? (
-              <button
-                className="capture-menu-item"
-                role="menuitem"
-                onClick={() => {
-                  setFilters({})
-                  setMenu(undefined)
-                }}
-              >
-                Clear all filters
-              </button>
-            ) : null}
-            <div className="capture-menu-sep" role="separator" />
-            <button
-              className="capture-menu-item"
-              role="menuitem"
-              onClick={() => {
-                window.open(rawLink(menu!.id), '_blank', 'noopener')
-                setMenu(undefined)
-              }}
-            >
-              Open raw event
-            </button>
-          </div>
+        {menu && menuGroup && menuEvent ? (
+          <EventContextMenu
+            menuRef={menuRef}
+            x={menu.x}
+            y={menu.y}
+            event={menuEvent}
+            result={menuResult}
+            filtered={filtered}
+            rawLink={rawLink(menu.id)}
+            onCopy={(label, value) => void copy(label, value)}
+            onFilterType={filterType}
+            onFilterConnection={(id) => setFilter('connectionId', id)}
+            onClearFilters={() => setFilters({})}
+            onClose={closeMenu}
+          />
         ) : null}
         {flash ? (
           <div className="capture-flash" role="status">
@@ -1367,302 +946,3 @@ export default function CapturePage(props: PageProps) {
     </>
   )
 }
-
-export function joinPath(directory: string, fileName: string): string {
-  const separator = directory.includes('\\') ? '\\' : '/'
-  return directory.replace(/[\\/]+$/, '') + separator + fileName
-}
-
-export function formatClock(timestamp: number, withMillis = true): string {
-  const date = new Date(timestamp)
-  const pad = (value: number, length = 2) =>
-    String(value).padStart(length, '0')
-  const base =
-    pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
-  return withMillis ? base + '.' + pad(date.getMilliseconds(), 3) : base
-}
-
-export function formatLogTime(timestamp: number): string {
-  const date = new Date(timestamp)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return (
-    date.getFullYear() +
-    '-' +
-    pad(date.getMonth() + 1) +
-    '-' +
-    pad(date.getDate()) +
-    ' ' +
-    formatClock(timestamp, false)
-  )
-}
-
-function EventDetail(props: {
-  event: CapturedMtprotoEvent
-  onCopy: (label: string, value: string) => void
-  onMenu: (rect: { left: number, bottom: number }) => void
-  rawLink: (id: number) => string
-}) {
-  const fields = [
-    ['Event', props.event.id],
-    ['Message', props.event.messageId],
-    ['Request', props.event.requestMessageId],
-    ['Sequence', props.event.seqNo],
-    ['Session', props.event.sessionId],
-    ['Auth key', props.event.authKeyId],
-  ].filter(([, value]) => value !== undefined && value !== null && value !== '')
-  return (
-    <section className="event-detail">
-      <div className="event-detail-toolbar">
-        <button
-          className="icon-button"
-          aria-label="Copy payload"
-          title="Copy payload JSON"
-          disabled={props.event.payloadOmitted}
-          onClick={() =>
-            props.onCopy(
-              'payload',
-              JSON.stringify(props.event.payload ?? null, null, 2),
-            )
-          }
-        >
-          <Icon name="copy" size={13} />
-        </button>
-        <button
-          className="icon-button"
-          aria-label="Copy event JSON"
-          title="Copy the whole event as JSON"
-          onClick={() =>
-            props.onCopy('event JSON', JSON.stringify(props.event, null, 2))
-          }
-        >
-          <Icon name="code" size={13} />
-        </button>
-        <a
-          className="icon-button"
-          aria-label="Open raw event"
-          title="Open the raw event JSON"
-          href={props.rawLink(props.event.id)}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <Icon name="external" size={13} />
-        </a>
-        <span className="capture-toolbar-sep" aria-hidden="true" />
-        <button
-          className="icon-button"
-          aria-label="Event actions"
-          title="Filters, copy actions"
-          aria-haspopup="menu"
-          onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect()
-            props.onMenu({ left: rect.left, bottom: rect.bottom + 4 })
-          }}
-        >
-          <Icon name="ellipsis" size={14} />
-        </button>
-        <span
-          className={
-            'chip capture-direction-chip ' +
-            (props.event.direction === 'client->server'
-              ? 'outgoing'
-              : 'incoming')
-          }
-        >
-          {props.event.direction === 'client->server' ? 'request' : 'response'}
-        </span>
-        <span className="chip">{props.event.phase}</span>
-      </div>
-      {fields.length ? (
-        <dl className="event-metadata">
-          {fields.map(([key, value]) => (
-            <div key={String(key)}>
-              <dt>{key}</dt>
-              <dd>
-                <code>{String(value)}</code>
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-      {props.event.error ? (
-        <ActionError error={props.event.error} />
-      ) : null}
-      {props.event.payloadOmitted ? (
-        <p className="muted event-detail-loading" role="status">
-          <Icon name="refresh" size={15} /> Loading payload…
-        </p>
-      ) : (
-        <JsonTree value={props.event.payload} />
-      )}
-    </section>
-  )
-}
-
-type JsonKind =
-  | 'object'
-  | 'array'
-  | 'string'
-  | 'number'
-  | 'boolean'
-  | 'null'
-  | 'other'
-
-function kindOf(value: unknown): JsonKind {
-  if (value === null) return 'null'
-  if (Array.isArray(value)) return 'array'
-  switch (typeof value) {
-    case 'object':
-      return 'object'
-    case 'string':
-      return 'string'
-    case 'number':
-      return 'number'
-    case 'boolean':
-      return 'boolean'
-    default:
-      return 'other'
-  }
-}
-
-function previewOf(value: unknown): string {
-  const kind = kindOf(value)
-  if (kind === 'array') return 'Array(' + (value as unknown[]).length + ')'
-  if (kind === 'object') return '{…}'
-  if (kind === 'string') {
-    const text = value as string
-    return text.length > 200
-      ? JSON.stringify(text.slice(0, 200) + '…')
-      : JSON.stringify(text)
-  }
-  if (kind === 'null') return 'null'
-  if (kind === 'other') return String(value)
-  return String(value)
-}
-
-function primitiveClass(kind: JsonKind): string {
-  return 'json-value json-' + kind
-}
-
-function JsonNode(props: {
-  name?: string
-  value: unknown
-  depth: number
-  defaultExpanded?: boolean
-}) {
-  const [expanded, setExpanded] = useState(props.defaultExpanded ?? false)
-  const [showFull, setShowFull] = useState(false)
-  const [limit, setLimit] = useState(100)
-  const kind = kindOf(props.value)
-  const expandable = kind === 'object' || kind === 'array'
-  const entries = useMemo(() => {
-    if (kind === 'array')
-      return (props.value as unknown[]).map(
-        (item, index) => [String(index), item] as const,
-      )
-    if (kind === 'object')
-      return Object.entries(props.value as Record<string, unknown>)
-    return []
-  }, [kind, props.value])
-  const indent = { paddingLeft: 12 + props.depth * 14 }
-  if (!expandable) {
-    const text = props.value as string
-    const longText = kind === 'string' && text.length > 200
-    const shown =
-      longText && !showFull
-        ? JSON.stringify(text.slice(0, 200) + '…')
-        : kind === 'string'
-          ? JSON.stringify(
-              text.length > 2000 ? text.slice(0, 2000) + '…' : text,
-            )
-          : previewOf(props.value)
-    return (
-      <div className="json-row" style={indent}>
-        <span className="json-caret" />
-        {props.name !== undefined ? (
-          <>
-            <span className="json-key">{props.name}</span>
-            <span className="json-punct">:&nbsp;</span>
-          </>
-        ) : null}
-        <span className={primitiveClass(kind)}>{shown}</span>
-        {longText ? (
-          <button
-            className="json-string-toggle"
-            onClick={(event) => {
-              event.stopPropagation()
-              setShowFull(!showFull)
-            }}
-          >
-            {showFull ? 'collapse' : 'show all'}
-          </button>
-        ) : null}
-      </div>
-    )
-  }
-  return (
-    <>
-      <div
-        className={'json-row json-toggle' + (expandable ? ' expandable' : '')}
-        style={indent}
-        role="treeitem"
-        aria-expanded={expanded}
-        tabIndex={0}
-        onClick={() => setExpanded(!expanded)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            setExpanded(!expanded)
-          }
-        }}
-      >
-        <span className="json-caret">{expanded ? '▾' : '▸'}</span>
-        {props.name !== undefined ? (
-          <>
-            <span className="json-key">{props.name}</span>
-            <span className="json-punct">:&nbsp;</span>
-          </>
-        ) : null}
-        <span className="json-punct">
-          {expanded ? (kind === 'array' ? '[' : '{') : previewOf(props.value)}
-        </span>
-      </div>
-      {expanded ? (
-        <>
-          {entries.slice(0, limit).map(([key, value]) => (
-            <JsonNode key={key} name={key} value={value} depth={props.depth + 1} />
-          ))}
-          {entries.length > limit ? (
-            <div className="json-row" style={indent}>
-              <span className="json-caret" />
-              <button
-                className="json-string-toggle json-more"
-                onClick={(event) => {
-                  event.stopPropagation()
-                  setLimit(limit + 100)
-                }}
-              >
-                Show 100 more ({entries.length - limit} remaining)
-              </button>
-            </div>
-          ) : null}
-          <div className="json-row" style={indent}>
-            <span className="json-caret" />
-            <span className="json-punct">
-              {kind === 'array' ? ']' : '}'}
-            </span>
-          </div>
-        </>
-      ) : null}
-    </>
-  )
-}
-
-export function JsonTree({ value }: { value: unknown }) {
-  return (
-    <div className="json-tree" role="tree" aria-label="Payload">
-      <JsonNode value={value} depth={0} defaultExpanded />
-    </div>
-  )
-}
-
-

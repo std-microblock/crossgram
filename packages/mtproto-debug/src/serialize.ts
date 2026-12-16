@@ -7,7 +7,7 @@ const MAX_BYTE_PREVIEW = 512
 
 export function serializeDebugEvent(event: MtprotoDebugEvent, id: number): CapturedMtprotoEvent {
   const payload = toDebugJson(event.payload)
-  const result: CapturedMtprotoEvent = {
+  return {
     id,
     timestamp: event.timestamp,
     direction: event.direction,
@@ -23,8 +23,6 @@ export function serializeDebugEvent(event: MtprotoDebugEvent, id: number): Captu
     error: event.error,
     searchText: '',
   }
-  result.searchText = JSON.stringify({ ...result, searchText: undefined }).toLowerCase()
-  return result
 }
 
 export function toDebugJson(value: unknown): unknown {
@@ -56,21 +54,21 @@ function normalize(value: unknown, depth: number, ancestors: WeakSet<object>): u
   if (value instanceof Error) {
     return { $type: value.name, message: value.message, stack: value.stack }
   }
-  if (typeof value !== 'object') return String(value)
   if (depth >= MAX_DEPTH) return '[Max depth reached]'
-  if (ancestors.has(value)) return '[Circular]'
+  const object = value as object
+  if (ancestors.has(object)) return '[Circular]'
 
-  ancestors.add(value)
+  ancestors.add(object)
   let result: unknown
-  if (Array.isArray(value)) {
-    result = value.map(item => normalize(item, depth + 1, ancestors))
+  if (Array.isArray(object)) {
+    result = object.map(item => normalize(item, depth + 1, ancestors))
   } else {
-    result = Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    result = Object.fromEntries(Object.entries(object).map(([key, item]) => [
       key,
       normalize(item, depth + 1, ancestors),
     ]))
   }
-  ancestors.delete(value)
+  ancestors.delete(object)
   return result
 }
 
@@ -105,5 +103,5 @@ function toLongString(value: unknown): string | undefined {
 }
 
 function toHex(value: Uint8Array): string {
-  return Buffer.from(value).toString('hex')
+  return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex')
 }

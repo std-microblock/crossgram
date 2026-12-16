@@ -1,38 +1,37 @@
 import type { Context } from 'cordis'
 import type { Request, Response } from '@cordisjs/plugin-server'
+import type {} from '@cordisjs/plugin-timer'
+import type {} from 'cordis-webui-react'
 import type { MtprotoDebugEvent } from '@mtproto-relay/mtproto'
 import z from 'schemastery'
 import { serializeDebugEvent } from './serialize.js'
-import {
-  appendChunkedEvents, flattenChunks, replaceChunks, resolveChunkSize, trimChunkedEvents, type EventChunks,
-} from './chunks.js'
 import { CaptureQueryError, parseCaptureQuery, queryCapture } from './capture-api.js'
 import {
   DEFAULT_RECORDINGS_API_PATH, DEFAULT_RECORDINGS_PATH, RecordingError, RecordingStore,
-  buildRecordingDocument, normalizeRecordingLabel, recordingAttachmentFileName, resolveConfiguredPath,
+  buildRecordingDocument, recordingAttachmentFileName, resolveConfiguredPath,
 } from './recordings.js'
+import { DEFAULT_MAX_EVENTS, MAX_MAX_EVENTS, MIN_MAX_EVENTS, normalizeMaxEvents } from './limits.js'
 import type { CapturedMtprotoEvent, MtprotoDebugData } from './types.js'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 
 export const name = 'mtproto-debug'
-export const inject = ['mtproto', 'server', 'webui']
+export const inject = ['mtproto', 'server', 'timer', 'webui']
 
-/** 抓包缓冲的下限/上限：页面上的输入框和配置项共用同一对边界。 */
-export const MIN_MAX_EVENTS = 100
-export const MAX_MAX_EVENTS = 20_000
+const FLUSH_BATCH_SIZE = 250
+const FLUSH_DELAY_MS = 50
 
 export interface Config {
-  maxEvents?: number
-  initiallyPaused?: boolean
-  apiPath?: string
-  recordingsPath?: string
-  recordingsApiPath?: string
-  maxRecordings?: number
+  maxEvents: number
+  initiallyPaused: boolean
+  apiPath: string
+  recordingsPath: string
+  recordingsApiPath: string
+  maxRecordings: number
 }
 
 export const Config = z.object({
-  maxEvents: z.natural().min(MIN_MAX_EVENTS).max(MAX_MAX_EVENTS).default(2_000),
+  maxEvents: z.natural().min(MIN_MAX_EVENTS).max(MAX_MAX_EVENTS).default(DEFAULT_MAX_EVENTS),
   initiallyPaused: z.boolean().default(false),
   apiPath: z.string().default('/api/mtproto-debug/events'),
   recordingsPath: z.string().default(DEFAULT_RECORDINGS_PATH),
@@ -43,42 +42,99 @@ export const Config = z.object({
   'zh-CN': zhCN,
 })
 
-export function apply(ctx: Context, config: Config = {}): void {
-  let maxEvents = config.maxEvents ?? 2_000
-  let chunkSize = resolveChunkSize(maxEvents)
-  const apiPath = normalizeApiPath(config.apiPath ?? '/api/mtproto-debug/events')
-  const recordingsApiPath = normalizeApiPath(config.recordingsApiPath ?? DEFAULT_RECORDINGS_API_PATH)
+export function apply(ctx: Context, config: Config): void {
+  let maxEvents = config.maxEvents
+  const apiPath = normalizeApiPath(config.apiPath)
+  const recordingsApiPath = normalizeApiPath(config.recordingsApiPath)
   const store = new RecordingStore(
-    resolveConfiguredPath(ctx.baseUrl, config.recordingsPath ?? DEFAULT_RECORDINGS_PATH),
-    config.maxRecordings ?? 50,
+    resolveConfiguredPath(ctx.baseUrl, config.recordingsPath),
+    config.maxRecordings,
   )
-  const chunks: EventChunks = {}
+  const events: CapturedMtprotoEvent[] = []
+  let dropped = 0
   let nextId = 0
   let pending: CapturedMtprotoEvent[] = []
-  let flushTimer: ReturnType<typeof setTimeout> | undefined
+  let cancelFlushTimer: (() => void) | undefined
+  let disposeListener: (() => void) | undefined
+
+  const trimEvents = (): number => {
+    const overflow = events.length - maxEvents
+    if (overflow <= 0) return 0
+    events.splice(0, overflow)
+    return overflow
+  }
+  const cancelFlush = () => {
+    cancelFlushTimer?.()
+    cancelFlushTimer = undefined
+  }
+  const syncState = (update: (value: MtprotoDebugData) => void) => {
+    if (entry.hasSubscribers) entry.mutate(update)
+    else update(data)
+  }
+  const flush = () => {
+    cancelFlush()
+    if (!pending.length) return
+    events.push(...pending)
+    pending = []
+    dropped += trimEvents()
+    // Captures stay server-side. Only bump the Muon revision when a client is
+    // subscribed; the page reacts to it and fetches one summary page over HTTP.
+    if (entry.hasSubscribers) {
+      entry.mutate((value) => {
+        value.dropped = dropped
+        value.revision += 1
+      })
+    } else {
+      data.dropped = dropped
+    }
+  }
+  const scheduleFlush = () => {
+    if (cancelFlushTimer) return
+    cancelFlushTimer = ctx.timeout(() => {
+      cancelFlushTimer = undefined
+      flush()
+    }, FLUSH_DELAY_MS)
+  }
+  const onDebug = (event: MtprotoDebugEvent) => {
+    pending.push(serializeDebugEvent(event, ++nextId))
+    if (pending.length >= Math.min(FLUSH_BATCH_SIZE, maxEvents)) flush()
+    else scheduleFlush()
+  }
+  const setCapturing = (enabled: boolean) => {
+    if (enabled && !disposeListener) {
+      disposeListener = ctx.on('mtproto/debug', onDebug)
+    } else if (!enabled && disposeListener) {
+      disposeListener()
+      disposeListener = undefined
+    }
+  }
+  const captureSource = () => {
+    flush()
+    return { capturing: data.capturing, dropped, maxEvents, events }
+  }
 
   const data: MtprotoDebugData = {
-    capturing: !(config.initiallyPaused ?? false),
+    capturing: !config.initiallyPaused,
     apiPath,
     recordingsApiPath,
     dropped: 0,
     maxEvents,
     revision: 0,
     async start() {
-      entry.mutate(value => { value.capturing = true })
+      setCapturing(true)
+      syncState(value => { value.capturing = true })
     },
     async pause() {
-      if (flushTimer) clearTimeout(flushTimer)
-      flushTimer = undefined
+      setCapturing(false)
       flush()
-      entry.mutate(value => { value.capturing = false })
+      syncState(value => { value.capturing = false })
     },
     async clear() {
-      if (flushTimer) clearTimeout(flushTimer)
-      flushTimer = undefined
+      cancelFlush()
       pending = []
-      entry.mutate((value) => {
-        replaceChunks(chunks, [])
+      events.length = 0
+      dropped = 0
+      syncState((value) => {
         value.dropped = 0
         value.revision += 1
       })
@@ -86,14 +142,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     async setMaxEvents(value: number) {
       const next = normalizeMaxEvents(value)
       // 先把攒在 pending 里的事件冲进缓冲，这样缩小时它们才参与淘汰。
-      if (flushTimer) clearTimeout(flushTimer)
-      flushTimer = undefined
       flush()
       maxEvents = next
-      chunkSize = resolveChunkSize(next)
-      entry.mutate((state) => {
+      dropped += trimEvents()
+      syncState((state) => {
         state.maxEvents = next
-        state.dropped += trimChunkedEvents(chunks, next)
+        state.dropped = dropped
         state.revision += 1
       })
     },
@@ -101,141 +155,74 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const entry = ctx.webui.addEntry({
     baseUrl: import.meta.url,
-    source: '../client/index.ts',
     manifest: '../dist/manifest.json',
     routes: ['/mtproto-debug'],
   }, data)
 
-  const flush = () => {
-    if (!pending.length) return
-    const batch = pending
-    pending = []
-    const dropped = appendChunkedEvents(chunks, batch, maxEvents, chunkSize)
-    // Captures stay server-side. Only the revision counter is broadcast; the
-    // debug page reacts to it and fetches one summary page over HTTP, so no
-    // client ever polls on a timer.
-    const nextDropped = data.dropped + dropped
-    entry.mutate((value) => {
-      value.dropped = nextDropped
-      value.revision += 1
-    })
-  }
-  const scheduleFlush = () => {
-    if (flushTimer) return
-    flushTimer = setTimeout(() => {
-      flushTimer = undefined
-      flush()
-    }, 50)
-  }
-
-  ctx.server.get(apiPath, async (req, res) => {
-    try {
-      flush()
-      res.headers.set('cache-control', 'no-store')
-      res.json(queryCapture({
-        capturing: data.capturing,
-        dropped: data.dropped,
-        maxEvents: data.maxEvents,
-        events: flattenChunks(chunks),
-      }, parseCaptureQuery(req.query)))
-    } catch (error) {
-      if (!(error instanceof CaptureQueryError)) throw error
-      res.status = 400
-      res.json({ error: error.message })
-    }
-  })
+  ctx.server.get(apiPath, jsonRoute(req =>
+    queryCapture(captureSource(), parseCaptureQuery(req.query))))
 
   // 录制接口是普通 HTTP 路由而不是 Muon RPC：下载要走附件响应，列表/保存/删除
   // 也能直接被脚本调用，且录制本体永远不会经过 WebSocket。
-  ctx.server.get(recordingsApiPath, async (_req, res) => {
-    try {
-      flush()
-      res.headers.set('cache-control', 'no-store')
-      res.json({ recordings: await store.list(), directory: store.directory })
-    } catch (error) {
-      sendRecordingError(res, error)
-    }
-  })
-  ctx.server.post(recordingsApiPath, async (req, res) => {
-    try {
-      const body = await parseRecordingRequest(req)
-      const label = normalizeRecordingLabel(body.label)
-      flush()
-      const recording = await store.save({
-        events: flattenChunks(chunks),
-        capturing: data.capturing,
-        dropped: data.dropped,
-        maxEvents: data.maxEvents,
-        label,
-      })
-      res.status = 201
-      res.headers.set('cache-control', 'no-store')
-      res.json({ recording })
-    } catch (error) {
-      sendRecordingError(res, error)
-    }
-  })
+  ctx.server.get(recordingsApiPath, jsonRoute(async () => {
+    flush()
+    return { recordings: await store.list(), directory: store.directory }
+  }))
+  ctx.server.post(recordingsApiPath, jsonRoute(async (req, res) => {
+    const body = await parseRecordingRequest(req)
+    const recording = await store.save({ ...captureSource(), label: body.label })
+    res.status = 201
+    return { recording }
+  }))
   // 下载当前内存缓冲但不落盘。必须注册在 `/:id` 之前，否则 `current` 会被当成录制 id。
-  ctx.server.get(`${recordingsApiPath}/current`, async (req, res) => {
-    try {
-      const label = normalizeRecordingLabel(req.query.get('label'))
-      flush()
-      const createdAt = Date.now()
-      const document = buildRecordingDocument({
-        createdAt,
-        label,
-        capturing: data.capturing,
-        dropped: data.dropped,
-        maxEvents: data.maxEvents,
-        events: flattenChunks(chunks),
-      })
-      res.headers.set('content-type', 'application/json; charset=utf-8')
-      res.headers.set(
-        'content-disposition',
-        `attachment; filename="${recordingAttachmentFileName(label, createdAt)}"`,
-      )
-      res.headers.set('cache-control', 'no-store')
-      res.json(document)
-    } catch (error) {
-      sendRecordingError(res, error)
-    }
-  })
-  ctx.server.get(`${recordingsApiPath}/:id`, async (req, res) => {
-    try {
-      const { id } = req.params as { id: string }
-      const text = await store.readText(id)
-      res.headers.set('content-type', 'application/json; charset=utf-8')
-      res.headers.set('content-disposition', `attachment; filename="${await store.fileName(id)}"`)
-      res.headers.set('cache-control', 'no-store')
-      res.text(text)
-    } catch (error) {
-      sendRecordingError(res, error)
-    }
-  })
-  ctx.server.delete(`${recordingsApiPath}/:id`, async (req, res) => {
-    try {
-      const { id } = req.params as { id: string }
-      await store.remove(id)
-      res.headers.set('cache-control', 'no-store')
-      res.json({ deleted: id })
-    } catch (error) {
-      sendRecordingError(res, error)
-    }
-  })
+  ctx.server.get(`${recordingsApiPath}/current`, jsonRoute((req, res) => {
+    const createdAt = Date.now()
+    const document = buildRecordingDocument({
+      createdAt,
+      label: req.query.get('label'),
+      ...captureSource(),
+    })
+    setAttachment(res, recordingAttachmentFileName(document.label, createdAt))
+    return document
+  }))
+  ctx.server.get(`${recordingsApiPath}/:id`, jsonRoute(async (req, res) => {
+    const { id } = req.params as { id: string }
+    const { fileName, text } = await store.readText(id)
+    setAttachment(res, fileName)
+    res.text(text)
+  }))
+  ctx.server.delete(`${recordingsApiPath}/:id`, jsonRoute(async (req) => {
+    const { id } = req.params as { id: string }
+    await store.remove(id)
+    return { deleted: id }
+  }))
 
-  const onDebug = (event: MtprotoDebugEvent) => {
-    if (!data.capturing) return
-    pending.push(serializeDebugEvent(event, ++nextId))
-    if (pending.length >= chunkSize) flush()
-    scheduleFlush()
-  }
-
-  ctx.on('mtproto/debug', onDebug)
+  setCapturing(data.capturing)
   ctx.effect(() => () => {
-    if (flushTimer) clearTimeout(flushTimer)
-    flushTimer = undefined
+    setCapturing(false)
+    cancelFlush()
     pending = []
   }, 'mtproto-debug.capture')
+}
+
+function jsonRoute<Req extends Request>(handler: (req: Req, res: Response) => unknown | Promise<unknown>) {
+  return async (req: Req, res: Response) => {
+    res.headers.set('cache-control', 'no-store')
+    try {
+      const body = await handler(req, res)
+      if (body !== undefined) res.json(body)
+    } catch (error) {
+      if (error instanceof CaptureQueryError) res.status = 400
+      else if (error instanceof RecordingError) res.status = error.status
+      else throw error
+      res.json({ error: error.message })
+    }
+  }
+}
+
+function setAttachment(res: Response, fileName: string): void {
+  res.headers.set('content-type', 'application/json; charset=utf-8')
+  res.headers.set('content-disposition', `attachment; filename="${fileName}"`)
 }
 
 async function parseRecordingRequest(req: Request): Promise<{ label?: unknown }> {
@@ -253,19 +240,15 @@ async function parseRecordingRequest(req: Request): Promise<{ label?: unknown }>
   return body as { label?: unknown }
 }
 
-function sendRecordingError(res: Response, error: unknown): void {
-  if (!(error instanceof RecordingError)) throw error
-  res.status = error.status
-  res.headers.set('cache-control', 'no-store')
-  res.json({ error: error.message })
+function normalizeApiPath(value: string): string {
+  const path = value.trim()
+  if (!path.startsWith('/')) throw new Error(`MTProto debug apiPath must start with '/': ${value}`)
+  return path.length > 1 ? path.replace(/\/+$/, '') : path
 }
 
 export type { CapturedMtprotoEvent, MtprotoDebugData } from './types.js'
+export { DEFAULT_MAX_EVENTS, MAX_MAX_EVENTS, MIN_MAX_EVENTS, normalizeMaxEvents } from './limits.js'
 export { serializeDebugEvent, toDebugJson } from './serialize.js'
-export {
-  appendChunkedEvents, chunkEvents, chunkKeys, countChunkedEvents, flattenChunks,
-  MAX_CHUNK_SIZE, replaceChunks, resolveChunkSize, trimChunkedEvents, type EventChunks,
-} from './chunks.js'
 export {
   CaptureQueryError, parseCaptureQuery, queryCapture,
   type CaptureSource, type MtprotoCaptureFilters, type MtprotoCaptureSnapshot,
@@ -278,18 +261,3 @@ export {
   type BuildRecordingDocumentInput, type CaptureRecording, type RecordingSummary,
   type SaveRecordingInput,
 } from './recordings.js'
-
-/** 页面改缓冲上限时走这里：只接受整数，范围和配置项一致。 */
-export function normalizeMaxEvents(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value))
-    throw new Error('Capture buffer size must be a whole number')
-  if (value < MIN_MAX_EVENTS || value > MAX_MAX_EVENTS)
-    throw new Error(`Capture buffer size must be between ${MIN_MAX_EVENTS} and ${MAX_MAX_EVENTS}`)
-  return value
-}
-
-function normalizeApiPath(value: string): string {
-  const path = value.trim()
-  if (!path.startsWith('/')) throw new Error(`MTProto debug apiPath must start with '/': ${value}`)
-  return path.length > 1 ? path.replace(/\/+$/, '') : path
-}

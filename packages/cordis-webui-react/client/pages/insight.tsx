@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import clsx from 'clsx'
 import { useRpc, type PageProps } from '../sdk.js'
 import { LiveContent, PageHeader } from '../components.js'
-import { pageSlice } from './admin-model.js'
+import { pageSlice } from '../utils.js'
 export interface GraphNode {
   uid: number
   name: string

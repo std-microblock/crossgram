@@ -9,7 +9,7 @@ import Long from 'long'
 import {
   isBareVector, type MtprotoClientInfo, type RpcResult, type ServerRpcContext,
 } from '@mtproto-relay/mtproto'
-import { getApiLayerReaderMap, getApiLayerWriterMap } from '../../mtproto/src/rpc/api-layer.js'
+import { getApiLayerReaderMap, getApiLayerWriterMap } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import {
   ActiveSessionStore, authorizationHash, createAuthorizationReservationQueue, registerActiveSessionRpc, type ReserveAuthorization,

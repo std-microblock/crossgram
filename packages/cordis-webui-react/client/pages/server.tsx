@@ -13,7 +13,7 @@ import {
   LiveContent,
   Modal,
 } from '../components.js'
-import { pageSlice } from './admin-model.js'
+import { pageSlice } from '../utils.js'
 type Row = ServerRequest | ServerRoute
 export default function ServerPage({ entryId, path }: PageProps) {
   const rpc = useRpc<Data>(entryId),

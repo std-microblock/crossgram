@@ -1,16 +1,20 @@
-import { describe, expect, it, vi } from 'vitest'
-import { Context } from 'cordis'
-import type { Logger } from '@mtcute/core/utils.js'
-import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { Context, type Logger } from 'cordis'
+import { u8 } from '@fuman/utils'
+import { __tlReaderMap, __tlWriterMap, createAesIgeForMessageOld } from '@mtcute/core/utils.js'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
-import { AuthKeyDataStore } from './auth-key-data-store.js'
 import { MemoryAuthKeyStore, type AuthKeyStore } from './auth-key-store.js'
+import { RpcDependencyRegistry } from './rpc-registry.js'
 import { ServerAuthKey } from './server-auth-key.js'
-import { RpcDependencyRegistry, ServerSession } from './server-session.js'
+import { ServerSession } from './server-session.js'
 import { getApiLayerReaderMap } from '../rpc/api-layer.js'
+import { RpcErrors, toRpcError } from '../rpc/errors.js'
 import { getServerReaderMap } from '../rpc/server-reader-map.js'
+
+const sharedCrypto = new NodeCryptoProvider()
+beforeAll(() => sharedCrypto.initialize())
 
 describe('ServerAuthKey ID normalization', () => {
   it('copies the final eight bytes from a Buffer view into a standalone Uint8Array', () => {
@@ -18,7 +22,7 @@ describe('ServerAuthKey ID normalization', () => {
     const view = digest.subarray(3, 12)
     const key = new ServerAuthKey(
       { sha1: vi.fn(() => view) } as any,
-      { verbose: vi.fn() } as any,
+      { debug: vi.fn() } as any,
       getServerReaderMap(),
     )
 
@@ -47,7 +51,7 @@ describe('ServerSession RPC error logging', () => {
     internal._apiLayer = 228
     internal._sendEncryptedMessage = vi.fn(() => { order.push('rpc-result') })
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       Long.fromInt(8), { _: 'help.getNearestDc' } as never, Long.fromInt(9),
     )
 
@@ -58,13 +62,13 @@ describe('ServerSession RPC error logging', () => {
     const afterResponse = vi.fn()
     const dispatch = vi.fn(async (context: { afterResponse?: (task: () => void) => void }) => {
       context.afterResponse?.(afterResponse)
-      throw new Error('dispatch failed')
+      return toRpcError(RpcErrors.internal('dispatch failed'))
     })
     const { session } = createSession(dispatch)
     const internal = session as unknown as QueuedSession & { _apiLayer: number }
     internal._apiLayer = 228
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       Long.fromInt(8), { _: 'help.getNearestDc' } as never, Long.fromInt(9),
     )
 
@@ -94,7 +98,7 @@ describe('ServerSession RPC error logging', () => {
       return waitForTransport ? writeCallback : undefined
     })
 
-    const handling = internal._handleRpcCall(
+    const handling = internal._enqueueRpcCall(
       Long.fromInt(8), { _: 'help.getNearestDc' } as never, Long.fromInt(9),
     )
     await vi.waitFor(() => expect(internal._sendEncryptedMessage).toHaveBeenCalledOnce())
@@ -118,7 +122,7 @@ describe('ServerSession RPC error logging', () => {
     const internal = created.session as unknown as QueuedSession & { _apiLayer: number }
     internal._apiLayer = 228
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       Long.fromInt(8), { _: 'help.getNearestDc' } as never, Long.fromInt(9),
     )
 
@@ -129,13 +133,13 @@ describe('ServerSession RPC error logging', () => {
     const cleanup = vi.fn()
     const dispatch = vi.fn(async (context: { afterResponseSettled?: (task: () => void) => void }) => {
       context.afterResponseSettled?.(cleanup)
-      throw new Error('dispatch failed')
+      return toRpcError(RpcErrors.internal('dispatch failed'))
     })
     const { session } = createSession(dispatch)
     const internal = session as unknown as QueuedSession & { _apiLayer: number }
     internal._apiLayer = 228
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       Long.fromInt(8), { _: 'help.getNearestDc' } as never, Long.fromInt(9),
     )
 
@@ -173,8 +177,8 @@ describe('ServerSession RPC error logging', () => {
     sendRpcError(session, 500, 'INTERNAL: database failed', 'messages.getHistory')
 
     expect(logger.error).toHaveBeenCalledWith(
-      '>>> rpc_error for %s (%s): %d %s',
-      '1234', 'messages.getHistory', 500, 'INTERNAL: database failed',
+      '[%s] >>> rpc_error for %s (%s): %d %s',
+      'test', '1234', 'messages.getHistory', 500, 'INTERNAL: database failed',
     )
     expect(logger.warn).not.toHaveBeenCalled()
   })
@@ -185,8 +189,8 @@ describe('ServerSession RPC error logging', () => {
     sendRpcError(session, 500, 'METHOD_NOT_IMPLEMENTED: messages.search', 'messages.search')
 
     expect(logger.warn).toHaveBeenCalledWith(
-      '>>> rpc_error for %s (%s): %d %s',
-      '1234', 'messages.search', 500, 'METHOD_NOT_IMPLEMENTED: messages.search',
+      '[%s] >>> rpc_error for %s (%s): %d %s',
+      'test', '1234', 'messages.search', 500, 'METHOD_NOT_IMPLEMENTED: messages.search',
     )
     expect(logger.error).not.toHaveBeenCalled()
   })
@@ -506,8 +510,8 @@ describe('ServerSession msg_container isolation', () => {
       { _: 'help.getNearestDc' },
     )
     expect(logger.error).toHaveBeenCalledWith(
-      'error handling container message %s (constructor=%s, seq=%d): %s',
-      '64', '0xdeadbeef', 1, expect.stringContaining('Unknown object id'),
+      '[%s] error handling container message %s (constructor=%s, seq=%d): %s',
+      'test', '64', '0xdeadbeef', 1, expect.stringContaining('Unknown object id'),
     )
   })
 
@@ -573,7 +577,7 @@ describe('ServerSession decrypted RPC queue', () => {
     await Promise.resolve()
 
     const send = (session as unknown as { _sendEncryptedMessage: ReturnType<typeof vi.fn> })._sendEncryptedMessage
-    expect(send.mock.calls.some((call) => call[1] === false && call[2] === undefined)).toBe(true)
+    expect(send.mock.calls.some((call) => call[1] === false && call[2]?._ === 'mt_msgs_ack')).toBe(true)
     expect(dispatch).toHaveBeenCalledOnce()
 
     release()
@@ -602,11 +606,11 @@ describe('ServerSession decrypted RPC queue', () => {
     const messageId = Long.fromInt(120)
     const request = { _: 'help.getNearestDc' } as never
 
-    const original = (first.session as unknown as QueuedSession)._handleRpcCall(
+    const original = (first.session as unknown as QueuedSession)._enqueueRpcCall(
       messageId, request, Long.fromInt(1),
     )
     await started
-    const duplicate = (second.session as unknown as QueuedSession)._handleRpcCall(
+    const duplicate = (second.session as unknown as QueuedSession)._enqueueRpcCall(
       messageId, request, Long.fromInt(2),
     )
     await Promise.resolve()
@@ -621,7 +625,7 @@ describe('ServerSession decrypted RPC queue', () => {
     expect(secondSend).toHaveBeenCalledOnce()
     expect(firstSend.mock.calls[0]![0]).toEqual(secondSend.mock.calls[0]![0])
 
-    await (second.session as unknown as QueuedSession)._handleRpcCall(
+    await (second.session as unknown as QueuedSession)._enqueueRpcCall(
       messageId, request, Long.fromInt(3),
     )
     expect(dispatch).toHaveBeenCalledOnce()
@@ -638,7 +642,7 @@ describe('ServerSession decrypted RPC queue', () => {
     const { session, connection } = createSession(dispatch)
     const internal = session as unknown as QueuedSession & { _apiLayer: number }
     internal._apiLayer = 228
-    const calls = Array.from({ length: 81 }, (_, index) => internal._handleRpcCall(
+    const calls = Array.from({ length: 81 }, (_, index) => internal._enqueueRpcCall(
       Long.fromInt(1_000 + index),
       { _: 'help.getNearestDc' } as never,
       Long.fromInt(9),
@@ -673,7 +677,7 @@ describe('ServerSession decrypted RPC queue', () => {
     const waiting = new Promise<boolean>((resolve) => { release = () => resolve(true) })
     internal._waitForRpcDependencies = vi.fn(() => waiting)
 
-    const pending = internal._handleRpcCall(
+    const pending = internal._enqueueRpcCall(
       Long.fromInt(12),
       { _: 'invokeAfterMsg', msgId: Long.fromInt(8), query: { _: 'help.getConfig' } } as never,
       Long.fromInt(13),
@@ -705,7 +709,7 @@ describe('ServerSession decrypted RPC queue', () => {
       encryptedMessage: new Uint8Array([4]),
     }
 
-    await internal._handleRpcCall(messageId, {
+    await internal._enqueueRpcCall(messageId, {
       _: 'invokeWithLayer',
       layer: 227,
       query: {
@@ -714,7 +718,7 @@ describe('ServerSession decrypted RPC queue', () => {
       },
     } as never, sessionId)
 
-    expect(internal._handleBindTempAuthKey).toHaveBeenCalledWith(messageId, bindRequest, sessionId, 227)
+    expect(internal._handleBindTempAuthKey).toHaveBeenCalledWith(bindRequest, 227, expect.any(Object))
     expect(dispatch).not.toHaveBeenCalled()
   })
 
@@ -941,7 +945,7 @@ describe('ServerSession decrypted RPC queue', () => {
     await nextCompleted
     await next
     expect(logger.error).toHaveBeenCalledWith(
-      'error handling RPC message %s: %s', failedMessage.toString(16), expect.any(Error),
+      '[%s] error handling RPC message %s: %s', 'test', failedMessage.toString(16), expect.any(Error),
     )
   })
 })
@@ -957,12 +961,12 @@ describe('ServerSession auth.bindTempAuthKey', () => {
       recoverPendingRevocations: vi.fn(),
     }
     const { session, logger } = createSession(vi.fn(), keyStore)
-    const crypto = new NodeCryptoProvider()
+    const crypto = sharedCrypto
     const internal = session as unknown as {
       _permAuthKey: ServerAuthKey
       _tempAuthKey: ServerAuthKey | null
       _apiLayer: number | null
-      _handleRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
+      _enqueueRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     const currentKey = Uint8Array.from({ length: 256 }, (_, index) => index)
@@ -980,7 +984,7 @@ describe('ServerSession auth.bindTempAuthKey', () => {
     const messageId = Long.fromInt(10)
     const sessionId = Long.fromInt(11)
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       messageId,
       wrappedBindRequest(Long.fromBytesLE(Array.from(victimId)), new Uint8Array(40)),
       sessionId,
@@ -1013,12 +1017,12 @@ describe('ServerSession auth.bindTempAuthKey', () => {
       recoverPendingRevocations: vi.fn(),
     }
     const { session, logger } = createSession(vi.fn(), keyStore)
-    const crypto = new NodeCryptoProvider()
+    const crypto = sharedCrypto
     const internal = session as unknown as {
       _permAuthKey: ServerAuthKey
       _tempAuthKey: ServerAuthKey | null
       _apiLayer: number | null
-      _handleRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
+      _enqueueRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     const currentKey = Uint8Array.from({ length: 256 }, (_, index) => index)
@@ -1030,7 +1034,7 @@ describe('ServerSession auth.bindTempAuthKey', () => {
     const messageId = Long.fromInt(20)
     const sessionId = Long.fromInt(21)
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       messageId,
       wrappedBindRequest(Long.fromBytesLE(Array.from(crypto.sha1(requestedKey).subarray(-8))), new Uint8Array(40)),
       sessionId,
@@ -1051,7 +1055,7 @@ describe('ServerSession auth.bindTempAuthKey', () => {
   })
 
   it('returns INTERNAL without committing a candidate identity when temp-key persistence fails', async () => {
-    const crypto = new NodeCryptoProvider()
+    const crypto = sharedCrypto
     const currentKey = Uint8Array.from({ length: 256 }, (_, index) => index)
     const candidateKey = Uint8Array.from({ length: 256 }, (_, index) => (index + 1) & 0xff)
     const candidateId = new Uint8Array(crypto.sha1(candidateKey).subarray(-8))
@@ -1069,20 +1073,21 @@ describe('ServerSession auth.bindTempAuthKey', () => {
       _tempAuthKey: ServerAuthKey | null
       _apiLayer: number | null
       _verifyBindInner: ReturnType<typeof vi.fn>
-      _handleRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
+      _enqueueRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     const originalId = new Uint8Array(crypto.sha1(currentKey).subarray(-8))
+    const tempKey = Uint8Array.from({ length: 256 }, (_, index) => (index + 2) & 0xff)
     internal._permAuthKey.setup(currentKey)
     internal._tempAuthKey = new ServerAuthKey(crypto, logger as unknown as Logger, getServerReaderMap())
-    internal._tempAuthKey.setup(Uint8Array.from({ length: 256 }, (_, index) => (index + 2) & 0xff))
-    internal._verifyBindInner = vi.fn().mockReturnValue(true)
+    internal._tempAuthKey.setup(tempKey)
     const messageId = Long.fromInt(30)
     const sessionId = Long.fromInt(31)
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600
 
-    await internal._handleRpcCall(
+    await internal._enqueueRpcCall(
       messageId,
-      wrappedBindRequest(Long.fromBytesLE(Array.from(candidateId)), new Uint8Array(40)),
+      wrappedBindRequest(Long.fromBytesLE(Array.from(candidateId)), encodeBindInner(crypto, candidateKey, internal._tempAuthKey.id, Long.fromInt(12), expiresAt), expiresAt),
       sessionId,
     )
 
@@ -1101,7 +1106,7 @@ describe('ServerSession auth.bindTempAuthKey', () => {
   })
 
   it('does not adopt a stored permanent key revoked while the temp binding save is pending', async () => {
-    const crypto = new NodeCryptoProvider()
+    const crypto = sharedCrypto
     const currentKey = Uint8Array.from({ length: 256 }, (_, index) => index)
     const candidateKey = Uint8Array.from({ length: 256 }, (_, index) => (index + 1) & 0xff)
     const candidateId = new Uint8Array(crypto.sha1(candidateKey).subarray(-8))
@@ -1128,18 +1133,18 @@ describe('ServerSession auth.bindTempAuthKey', () => {
       _permAuthKey: ServerAuthKey
       _tempAuthKey: ServerAuthKey | null
       _verifyBindInner: ReturnType<typeof vi.fn>
-      _handleRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
+      _enqueueRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     const originalId = new Uint8Array(crypto.sha1(currentKey).subarray(-8))
     internal._permAuthKey.setup(currentKey)
     internal._tempAuthKey = new ServerAuthKey(crypto, logger as unknown as Logger, getServerReaderMap())
     internal._tempAuthKey.setup(Uint8Array.from({ length: 256 }, (_, index) => (index + 2) & 0xff))
-    internal._verifyBindInner = vi.fn().mockReturnValue(true)
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600
 
-    const binding = internal._handleRpcCall(
+    const binding = internal._enqueueRpcCall(
       Long.fromInt(35),
-      wrappedBindRequest(Long.fromBytesLE(Array.from(candidateId)), new Uint8Array(40)),
+      wrappedBindRequest(Long.fromBytesLE(Array.from(candidateId)), encodeBindInner(crypto, candidateKey, internal._tempAuthKey.id, Long.fromInt(12), expiresAt), expiresAt),
       Long.fromInt(36),
     )
     await saveStarted
@@ -1153,7 +1158,7 @@ describe('ServerSession auth.bindTempAuthKey', () => {
   })
 
   it('serializes competing binds before a following RPC observes the final identity', async () => {
-    const crypto = new NodeCryptoProvider()
+    const crypto = sharedCrypto
     const currentKey = Uint8Array.from({ length: 256 }, (_, index) => index)
     const firstKey = Uint8Array.from({ length: 256 }, (_, index) => (index + 1) & 0xff)
     const secondKey = Uint8Array.from({ length: 256 }, (_, index) => (index + 2) & 0xff)
@@ -1195,19 +1200,21 @@ describe('ServerSession auth.bindTempAuthKey', () => {
     internal._tempAuthKey = new ServerAuthKey(crypto, logger as unknown as Logger, getServerReaderMap())
     internal._tempAuthKey.setup(Uint8Array.from({ length: 256 }, (_, index) => (index + 3) & 0xff))
     internal._apiLayer = 220
-    internal._verifyBindInner = vi.fn().mockReturnValue(true)
     const sessionId = Long.fromInt(40)
-    const bind = (id: Uint8Array) => ({
-      _: 'auth.bindTempAuthKey',
-      permAuthKeyId: Long.fromBytesLE(Array.from(id)),
-      nonce: Long.fromInt(41),
-      expiresAt: Math.floor(Date.now() / 1000) + 3600,
-      encryptedMessage: new Uint8Array(40),
-    } as never)
+    const bind = (key: Uint8Array, id: Uint8Array) => {
+      const expiresAt = Math.floor(Date.now() / 1000) + 3600
+      return {
+        _: 'auth.bindTempAuthKey',
+        permAuthKeyId: Long.fromBytesLE(Array.from(id)),
+        nonce: Long.fromInt(41),
+        expiresAt,
+        encryptedMessage: encodeBindInner(crypto, key, internal._tempAuthKey!.id, Long.fromInt(41), expiresAt),
+      } as never
+    }
 
-    const firstBind = internal._enqueueRpcCall(Long.fromInt(42), bind(firstId), sessionId)
+    const firstBind = internal._enqueueRpcCall(Long.fromInt(42), bind(firstKey, firstId), sessionId)
     await firstSaveStarted
-    const secondBind = internal._enqueueRpcCall(Long.fromInt(43), bind(secondId), sessionId)
+    const secondBind = internal._enqueueRpcCall(Long.fromInt(43), bind(secondKey, secondId), sessionId)
     const followingRpc = internal._enqueueRpcCall(Long.fromInt(44), { _: 'help.getConfig' } as never, sessionId)
 
     await Promise.resolve()
@@ -1234,19 +1241,15 @@ describe('ServerSession QR login notifications', () => {
     const token = new Uint8Array(32).fill(7)
     const internal = session as unknown as {
       _authorized: boolean
-      _loginTokenPending: boolean
       _loginToken: Uint8Array | null
       _apiLayer: number | null
-      _sessionId: Long
-      _sessionIdSet: boolean
+      _sessionId: Long | null
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     internal._authorized = true
-    internal._loginTokenPending = true
     internal._loginToken = token
     internal._apiLayer = 228
     internal._sessionId = Long.fromInt(7)
-    internal._sessionIdSet = true
 
     session.sendUpdate({ _: 'updateShort', update: { _: 'updateConfig' }, date: 0 })
     expect(internal._sendEncryptedMessage).not.toHaveBeenCalled()
@@ -1267,22 +1270,17 @@ describe('ServerSession QR login notifications', () => {
     const { session } = createSession()
     const internal = session as unknown as {
       _authorized: boolean
-      _loginTokenPending: boolean
       _loginToken: Uint8Array | null
       _apiLayer: number | null
-      _sessionId: Long
-      _sessionIdSet: boolean
+      _sessionId: Long | null
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     internal._authorized = true
-    internal._loginTokenPending = true
     internal._loginToken = new Uint8Array(32).fill(7)
     internal._apiLayer = 228
     internal._sessionId = Long.fromInt(7)
-    internal._sessionIdSet = true
 
     session.supersedeLoginToken(new Uint8Array(32).fill(8))
-    expect(internal._loginTokenPending).toBe(false)
     expect(internal._loginToken).toBeNull()
     session.sendUpdate({ _: 'updateShort', update: { _: 'updateConfig' }, date: 0 })
     expect(internal._sendEncryptedMessage).toHaveBeenCalledOnce()
@@ -1296,21 +1294,17 @@ describe('ServerSession QR login notifications', () => {
       const token = new Uint8Array(32).fill(7)
       const internal = session as unknown as {
         _authorized: boolean
-        _loginTokenPending: boolean
         _loginToken: Uint8Array | null
         _loginTokenExpiresAt: number | null
         _apiLayer: number | null
-        _sessionId: Long
-        _sessionIdSet: boolean
+        _sessionId: Long | null
         _sendEncryptedMessage: ReturnType<typeof vi.fn>
       }
       internal._authorized = true
-      internal._loginTokenPending = true
       internal._loginToken = token
       internal._loginTokenExpiresAt = 1_060
       internal._apiLayer = 228
       internal._sessionId = Long.fromInt(7)
-      internal._sessionIdSet = true
 
       session.sendUpdate({ _: 'updateShort', update: { _: 'updateConfig' }, date: 0 })
       expect(internal._sendEncryptedMessage).not.toHaveBeenCalled()
@@ -1338,17 +1332,15 @@ describe('ServerSession QR login notifications', () => {
     const token = new Uint8Array(32).fill(7)
     const internal = session as unknown as {
       _authorized: boolean
-      _loginTokenPending: boolean
       _loginToken: Uint8Array | null
       _apiLayer: number | null
-      _sessionIdSet: boolean
+      _sessionId: Long | null
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     internal._authorized = true
-    internal._loginTokenPending = true
     internal._loginToken = null
     internal._apiLayer = 228
-    internal._sessionIdSet = true
+    internal._sessionId = Long.fromInt(7)
     expect(session.sendLoginTokenUpdate(token)).toBe(false)
 
     internal._loginToken = token
@@ -1356,10 +1348,10 @@ describe('ServerSession QR login notifications', () => {
     expect(session.sendLoginTokenUpdate(token)).toBe(false)
 
     internal._apiLayer = 228
-    internal._sessionIdSet = false
+    internal._sessionId = null
     expect(session.sendLoginTokenUpdate(token)).toBe(false)
 
-    internal._sessionIdSet = true
+    internal._sessionId = Long.fromInt(7)
     connection.closed = true
     expect(session.sendLoginTokenUpdate(token)).toBe(false)
     expect(internal._sendEncryptedMessage).not.toHaveBeenCalled()
@@ -1371,32 +1363,76 @@ describe('ServerSession QR login notifications', () => {
     const token = new Uint8Array(32).fill(7)
     const internal = session as unknown as {
       _authorized: boolean
-      _loginTokenPending: boolean
       _loginToken: Uint8Array | null
       _apiLayer: number | null
-      _sessionId: Long
-      _sessionIdSet: boolean
-      _handleRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
+      _sessionId: Long | null
+      _enqueueRpcCall: (msgId: Long, request: never, clientSessionId: Long) => Promise<void>
       _buildRpcReply: ReturnType<typeof vi.fn>
       _sendEncryptedMessage: ReturnType<typeof vi.fn>
     }
     internal._authorized = true
-    internal._loginTokenPending = true
     internal._loginToken = token
     internal._apiLayer = 228
     internal._sessionId = Long.fromInt(7)
-    internal._sessionIdSet = true
     internal._buildRpcReply = vi.fn(() => ({
       reqMsgId: Long.ONE, body: new Uint8Array(), resultKind: 'auth.loginTokenSuccess',
     }))
 
-    await internal._handleRpcCall(Long.ONE, { _: 'auth.exportLoginToken' } as never, Long.fromInt(7))
-    expect(internal._loginTokenPending).toBe(false)
+    await internal._enqueueRpcCall(Long.ONE, { _: 'auth.exportLoginToken' } as never, Long.fromInt(7))
     expect(internal._loginToken).toBeNull()
 
     internal._sendEncryptedMessage.mockClear()
     session.sendUpdate({ _: 'updateShort', update: { _: 'updateConfig' }, date: 0 })
     expect(internal._sendEncryptedMessage).toHaveBeenCalledOnce()
+  })
+  it('aborts a pending mid-handshake read cleanly when its context is disposed', async () => {
+    const root = new Context()
+    let session!: ServerSession
+    let logger!: { error: ReturnType<typeof vi.fn>, warn: ReturnType<typeof vi.fn>, info: ReturnType<typeof vi.fn>, debug: ReturnType<typeof vi.fn> }
+    const fiber = await root.plugin((ctx) => {
+      logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }
+      const connection = {
+        closed: false, close: vi.fn(), pauseReading: vi.fn(), resumeReading: vi.fn(),
+        send: vi.fn(), listen: vi.fn(() => vi.fn()),
+      }
+      const scope = { id: 'hs-dispose', connection, session: undefined as never }
+      session = new ServerSession({
+        context: ctx.extend({ mtprotoConnection: scope }),
+        connection: connection as never,
+        crypto: sharedCrypto,
+        readerMap: getServerReaderMap(),
+        writerMap: __tlWriterMap,
+        log: logger as unknown as Logger,
+        rsaPrivateKey: '',
+        rsaKeyFingerprint: Long.ZERO,
+        dispatchRpc: vi.fn(),
+      })
+      scope.session = session as never
+      session.start()
+    })
+    const reqPq = TlBinaryWriter.manual(40)
+    reqPq.long(Long.ZERO)
+    reqPq.long(Long.fromInt(4))
+    reqPq.uint(20)
+    reqPq.uint(0x60469778)
+    reqPq.raw(new Uint8Array(16).fill(5))
+    const handshake = (session as unknown as { _onRawData(data: Uint8Array): Promise<void> })._onRawData(reqPq.result())
+    await Promise.resolve()
+    await fiber.dispose()
+    await expect(handshake).resolves.toBeUndefined()
+    expect(logger.error).not.toHaveBeenCalled()
+  })
+
+  it('rejects setPlatformData before a permanent auth key is established', async () => {
+    const dispatch = vi.fn(async (rpc: { getPlatformData: () => unknown, setPlatformData: (v: unknown) => void }) => {
+      expect(rpc.getPlatformData()).toBeNull()
+      expect(() => rpc.setPlatformData({ x: 1 })).toThrow('without a permanent auth key')
+      return { _: 'boolTrue' }
+    })
+    const { session } = createSession(dispatch)
+    ;(session as unknown as { _apiLayer: number })._apiLayer = 228
+    await (session as unknown as QueuedSession)._enqueueRpcCall(Long.ONE, { _: 'help.getConfig' } as never, Long.ONE)
+    expect(dispatch).toHaveBeenCalledOnce()
   })
 })
 
@@ -1416,37 +1452,34 @@ function createSession(
   logger: { error: ReturnType<typeof vi.fn>, warn: ReturnType<typeof vi.fn> }
 } {
   const logger = {
-    error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn(), verbose: vi.fn(),
+    error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn(),
   }
   const connection = {
     closed: false,
     close: vi.fn(),
     pauseReading: vi.fn(),
     resumeReading: vi.fn(),
+    send: vi.fn(),
+    listen: vi.fn(() => vi.fn()),
   }
   connection.close.mockImplementation(() => { connection.closed = true })
   const connectionScope = {
     id: 'test', connection, session: undefined as never,
   }
   const context = new Context().extend({ mtprotoConnection: connectionScope })
-  const session = new ServerSession(
+  const session = new ServerSession({
     context,
-    connection as never,
-    new NodeCryptoProvider(),
-    getServerReaderMap(),
-    __tlWriterMap,
-    logger as unknown as Logger,
-    '',
-    Long.ZERO,
-    dispatch,
-    new AuthKeyDataStore(),
+    connection: connection as never,
+    crypto: sharedCrypto,
+    readerMap: getServerReaderMap(),
+    writerMap: __tlWriterMap,
+    log: logger as unknown as Logger,
+    rsaPrivateKey: '',
+    rsaKeyFingerprint: Long.ZERO,
+    dispatchRpc: dispatch,
     keyStore,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
     dependencyRegistry,
-  )
+  })
   connectionScope.session = session as never
   // RPC result serialization and logging are independent of transport
   // encryption. Stub the send boundary so this unit test can exercise the
@@ -1474,7 +1507,35 @@ function sendRpcError(session: ServerSession, errorCode: number, errorMessage: s
   }, method)
 }
 
-function wrappedBindRequest(permAuthKeyId: Long, encryptedMessage: Uint8Array): never {
+function encodeBindInner(
+  crypto: NodeCryptoProvider,
+  permKey: Uint8Array,
+  tempKeyId: Uint8Array,
+  nonce: Long,
+  expiresAt: number,
+): Uint8Array {
+  const permId = new Uint8Array(crypto.sha1(permKey).subarray(-8))
+  const inner = TlBinaryWriter.serializeObject(__tlWriterMap, {
+    _: 'mt_bind_auth_key_inner',
+    nonce,
+    tempAuthKeyId: Long.fromBytesLE(Array.from(tempKeyId)),
+    permAuthKeyId: Long.fromBytesLE(Array.from(permId)),
+    tempSessionId: Long.ONE,
+    expiresAt,
+  } as any)
+  const msgEnd = 32 + inner.length
+  const plain = new Uint8Array(msgEnd + ((16 - (msgEnd % 16)) % 16))
+  new DataView(plain.buffer).setUint32(28, inner.length, true)
+  plain.set(inner, 32)
+  const msgKey = crypto.sha1(plain.subarray(0, msgEnd)).subarray(4, 20)
+  return u8.concat3(permId, msgKey, createAesIgeForMessageOld(crypto, permKey, msgKey, true).encrypt(plain))
+}
+
+function wrappedBindRequest(
+  permAuthKeyId: Long,
+  encryptedMessage: Uint8Array,
+  expiresAt = Math.floor(Date.now() / 1000) + 3600,
+): never {
   return {
     _: 'invokeWithLayer',
     layer: 220,
@@ -1491,7 +1552,7 @@ function wrappedBindRequest(permAuthKeyId: Long, encryptedMessage: Uint8Array): 
         _: 'auth.bindTempAuthKey',
         permAuthKeyId,
         nonce: Long.fromInt(12),
-        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        expiresAt,
         encryptedMessage,
       },
     },

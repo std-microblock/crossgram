@@ -187,6 +187,22 @@ describe('StatisticsCollector', () => {
       missingRpcs: { count: 0, uniqueMethods: 0, methods: [] },
     })
   })
+
+  it('ignores requests at or below the current slowest floor once 20 entries are full', () => {
+    const collector = createCollector({ slowThresholdMs: 1_000 })
+    for (let index = 0; index < 20; index++) {
+      collector.recordRpc({
+        method: `slow.${index}`, durationMs: 5_000 + index, connectionId: 'c', error: false, at: index,
+      })
+    }
+    collector.recordRpc({
+      method: 'below-floor', durationMs: 2_500, connectionId: 'c', error: false, at: 21,
+    })
+    const slowest = collector.snapshot(runtime()).slowest
+    expect(slowest).toHaveLength(20)
+    expect(slowest.some(entry => entry.method === 'below-floor')).toBe(false)
+    expect(slowest.at(-1)?.durationMs).toBe(5_000)
+  })
 })
 
 function createCollector(overrides: Partial<ConstructorParameters<typeof StatisticsCollector>[0]> = {}) {

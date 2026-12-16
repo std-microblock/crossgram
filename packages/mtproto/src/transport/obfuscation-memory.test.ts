@@ -3,8 +3,9 @@ import { Bytes } from '@fuman/io'
 import { typed } from '@fuman/utils'
 import { IntermediatePacketCodec, PaddedIntermediatePacketCodec, type IPacketCodec } from '@mtcute/core'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { AbridgedPacketCodec, ServerObfuscatedCodec } from './server-obfuscation.js'
-import { MAX_RETAINED_RECEIVE_BYTES } from './receive-buffer.js'
+import {
+  AbridgedPacketCodec, MAX_RETAINED_RECEIVE_BYTES, ServerObfuscatedCodec, type ServerPacketCodec,
+} from './server-obfuscation.js'
 
 const crypto = new NodeCryptoProvider()
 beforeAll(() => crypto.initialize())
@@ -55,18 +56,17 @@ describe('obfuscated receive memory', () => {
     expect(bufferOf(codec).written).toBe(0)
   })
 
-  it.each([false, true])('owns borrowed frames before reclaiming (async=%s)', async (asyncDecode) => {
-    const inner: IPacketCodec = {
-      tag: () => new Uint8Array(), reset() {}, encode() {},
+  it('owns borrowed frames before reclaiming', () => {
+    const inner: ServerPacketCodec = {
+      reset() {}, encode() {},
       decode(reader) {
-        const frame = reader.available ? reader.readSync(reader.available) : null
-        return asyncDecode ? Promise.resolve(frame) : frame
+        return reader.available ? reader.readSync(reader.available) : null
       },
     }
     const codec = new ServerObfuscatedCodec(identity(), identity(), inner)
     const reader = Bytes.from(Uint8Array.of(1, 2, 3, 4))
-    const first = await codec.decode(reader, false)
-    expect(await codec.decode(Bytes.from(Uint8Array.of(9, 8, 7, 6)), false)).toEqual(Uint8Array.of(9, 8, 7, 6))
+    const first = codec.decode(reader, false)
+    expect(codec.decode(Bytes.from(Uint8Array.of(9, 8, 7, 6)), false)).toEqual(Uint8Array.of(9, 8, 7, 6))
     expect(first).toEqual(Uint8Array.of(1, 2, 3, 4))
     expect(bufferOf(codec).written).toBe(0)
   })

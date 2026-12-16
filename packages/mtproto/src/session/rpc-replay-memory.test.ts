@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Long from 'long'
-import { RpcDependencyRegistry } from './server-session.js'
+import { RpcDependencyRegistry } from './rpc-registry.js'
 
 const key = Uint8Array.of(1)
 const reply = () => Promise.resolve({ reqMsgId: Long.ONE, body: new Uint8Array(1024), resultKind: 'test' })

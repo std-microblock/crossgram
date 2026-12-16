@@ -1,13 +1,11 @@
-import { Context, Service } from 'cordis'
+import { Context } from 'cordis'
+import Timer from '@cordisjs/plugin-timer'
 import { connect, type Socket } from 'node:net'
 import { once } from 'node:events'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { LogManager } from '@mtcute/core/utils.js'
-import { NodePlatform } from '@mtcute/node'
 import { Mtproto } from './service.js'
 import { generateRsaKeyPair } from './crypto/rsa-keygen.js'
 
-const log = new LogManager('connection-limits-e2e', new NodePlatform()).create('test')
 const sockets: Socket[] = []
 
 afterAll(async () => {
@@ -29,22 +27,25 @@ async function open(port: number): Promise<Socket> {
 describe('MTProto reconnect-storm resource bounds', () => {
   it('keeps only the newest connections and remains available after a reconnect storm', async () => {
     const ctx = new Context()
-    const service = new Mtproto(ctx, {
+    const timer = ctx.plugin(Timer)
+    await timer
+    const fiber = ctx.plugin(Mtproto, {
       port: 0,
       host: '127.0.0.1',
       rsaKey: generateRsaKeyPair(),
-      log,
       maxConnections: 4,
       maxConnectionsPerIp: 4,
       connectionIdleTimeoutMs: 0,
     })
-    const generator = service[Service.init]()
-    const initialized = await generator.next()
+    await fiber
+    const service = ctx.mtproto
     try {
       for (let index = 0; index < 40; index++) await open(service.port)
 
-      await vi.waitFor(() => expect(service.activeConnectionCount).toBe(4))
-      expect(sockets.filter((socket) => !socket.destroyed)).toHaveLength(4)
+      await vi.waitFor(() => {
+        expect(service.activeConnectionCount).toBe(4)
+        expect(sockets.filter((socket) => !socket.destroyed)).toHaveLength(4)
+      })
 
       const newest = sockets.at(-1)!
       newest.write(Buffer.from([0xef]))
@@ -58,8 +59,8 @@ describe('MTProto reconnect-storm resource bounds', () => {
       await vi.waitFor(() => expect(service.activeConnectionCount).toBe(4))
       expect(replacement.destroyed).toBe(false)
     } finally {
-      if (typeof initialized.value === 'function') await initialized.value()
-      await generator.return(undefined)
+      await fiber.dispose()
+      await timer.dispose()
     }
   })
 })

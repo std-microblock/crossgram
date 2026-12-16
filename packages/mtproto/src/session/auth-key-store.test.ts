@@ -82,27 +82,25 @@ describe('MemoryAuthKeyStore', () => {
 })
 
 describe('FileAuthKeyStore', () => {
-  it('migrates legacy root maps and rewrites them as a versioned envelope', () => {
-    const path = join(mkdtempSync(join(tmpdir(), 'authkeys-')), 'auth-keys.json')
+  it('loads a versioned envelope snapshot and rejects legacy or corrupt files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'authkeys-'))
+    const path = join(dir, 'auth-keys.json')
     writeFileSync(path, JSON.stringify({
-      '0707070707070707': Buffer.from(key(0x42)).toString('hex'),
-      '0808080808080808': { key: Buffer.from(key(0x43)).toString('hex'), apiLayer: 227 },
-    }))
-
-    const store = new FileAuthKeyStore(path)
-    expect(store.get(id(7))).toMatchObject({ key: key(0x42) })
-    expect(store.get(id(8))).toMatchObject({ key: key(0x43), apiLayer: 227 })
-    store.save(id(9), { key: key(0x44) })
-
-    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({
       version: 1,
       revoked: [],
       keys: {
-        '0707070707070707': { key: Buffer.from(key(0x42)).toString('hex') },
         '0808080808080808': { key: Buffer.from(key(0x43)).toString('hex'), apiLayer: 227 },
-        '0909090909090909': { key: Buffer.from(key(0x44)).toString('hex') },
       },
-    })
+    }))
+    expect(new FileAuthKeyStore(path).get(id(8))).toMatchObject({ key: key(0x43), apiLayer: 227 })
+
+    const legacyPath = join(dir, 'legacy.json')
+    writeFileSync(legacyPath, JSON.stringify({ '0707070707070707': Buffer.from(key(0x42)).toString('hex') }))
+    expect(() => new FileAuthKeyStore(legacyPath)).toThrow('invalid auth key store snapshot')
+
+    const corruptPath = join(dir, 'corrupt.json')
+    writeFileSync(corruptPath, '{not-json')
+    expect(() => new FileAuthKeyStore(corruptPath)).toThrow()
   })
 
   it('persists keys to disk and reloads them in a new instance', () => {
@@ -124,15 +122,6 @@ describe('FileAuthKeyStore', () => {
       key: key(0x43), permanentKeyId: id(7), expiresAt: 4_000_000_000, apiLayer: undefined,
     })
     expect(store2.get(id(9))).toBeUndefined()
-  })
-
-  it('loads legacy bare-string entries as permanent keys', () => {
-    const path = join(mkdtempSync(join(tmpdir(), 'authkeys-')), 'auth-keys.json')
-    writeFileSync(path, JSON.stringify({ '0707070707070707': Buffer.from(key(0x42)).toString('hex') }))
-    const store = new FileAuthKeyStore(path)
-    expect(store.get(id(7))).toEqual({
-      key: key(0x42), permanentKeyId: undefined, expiresAt: undefined, apiLayer: undefined,
-    })
   })
 
   it('persists permanent and temporary key revocation', () => {

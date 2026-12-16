@@ -63,6 +63,6 @@ export class LatencyHistogram {
   }
 }
 
-function round(value: number): number {
+export function round(value: number): number {
   return Math.round(value * 100) / 100
 }

@@ -1,10 +1,12 @@
-import type { ICryptoProvider, Logger } from '@mtcute/core/utils.js'
+import type { ICryptoProvider } from '@mtcute/core/utils.js'
+import type { Logger } from 'cordis'
 import type { TlReaderMap } from '@mtcute/tl-runtime'
 import type Long from 'long'
 import type { tl } from '@mtcute/core'
-import { typed, u8 } from '@fuman/utils'
+import { hex, typed, u8 } from '@fuman/utils'
 import { TlBinaryReader } from '@mtcute/tl-runtime'
 import { createAesIgeForMessage } from '@mtcute/core/utils.js'
+import { isDebugEnabled } from '../rpc/context.js'
 
 /**
  * 服务端 MTProto v2 消息加解密封装。
@@ -38,7 +40,7 @@ export class ServerAuthKey {
     this.clientSalt = authKey.subarray(88, 120)
     this.serverSalt = authKey.subarray(96, 128)
     this.id = new Uint8Array(this._crypto.sha1(authKey).subarray(-8))
-    this._log.verbose('server auth key set up, id = %h', this.id)
+    if (isDebugEnabled(this._log)) this._log.debug('server auth key set up, id = %s', hex.encode(this.id))
   }
 
   reset(): void {
@@ -99,17 +101,18 @@ export class ServerAuthKey {
 
     const expectedMessageKey = this._crypto.sha256(u8.concat2(this.clientSalt, innerData)).subarray(8, 24)
     if (!typed.equal(messageKey, expectedMessageKey)) {
-      this._log.warn('received message with invalid messageKey = %h (expected %h)', messageKey, expectedMessageKey)
+      this._log.warn('received message with invalid messageKey = %s (expected %s)', hex.encode(messageKey), hex.encode(expectedMessageKey))
       return
     }
 
     const innerReader = new TlBinaryReader(this._readerMap, innerData)
     innerReader.seek(8) // 跳过 server_salt
     const sessionId_ = innerReader.long()
-    const rawBytes = innerData.subarray(0, 32)
-    this._log.verbose('decrypted innerData[0:32] = %h, sessionId = %h', rawBytes, sessionId_)
+    if (isDebugEnabled(this._log)) {
+      this._log.debug('decrypted innerData[0:32] = %s, sessionId = %s', hex.encode(innerData.subarray(0, 32)), sessionId_.toString(16))
+    }
     if (sessionId !== null && sessionId_.neq(sessionId)) {
-      this._log.warn('ignoring message with invalid sessionId = %h (expected %h)', sessionId_, sessionId)
+      this._log.warn('ignoring message with invalid sessionId = %s (expected %s)', sessionId_.toString(16), sessionId.toString(16))
       return
     }
 

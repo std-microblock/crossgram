@@ -11,6 +11,7 @@ import Long from 'long'
 import { get as httpGet } from 'node:http'
 import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import WebSocket, { type RawData } from 'ws'
 import { Mtproto } from '../service.js'
 import { AbridgedPacketCodec } from './server-obfuscation.js'
@@ -140,16 +141,16 @@ async function startServer(): Promise<{
   const rsaKey = generateRsaKeyPair()
   addPublicKey(crypto, rsaKey.publicKeyPem, false)
   const ctx = new Context()
-  const fiber = ctx.plugin(Mtproto, {
-    port: 0, wsPort: 0, host: '127.0.0.1', rsaKey, log,
+  const timer = await ctx.plugin(Timer)
+  const fiber = await ctx.plugin(Mtproto, {
+    port: 0, wsPort: 0, host: '127.0.0.1', rsaKey,
   })
-  await fiber
   const wsPort = ctx.mtproto.wsPort
   if (wsPort === null) throw new Error('WebSocket transport was not enabled')
   return {
     wsPort,
     fingerprint: Long.fromString(rsaKey.fingerprint, true, 16),
-    stop: () => fiber.dispose(),
+    stop: async () => { await fiber.dispose(); await timer.dispose() },
   }
 }
 
@@ -264,10 +265,10 @@ async function startSameOriginServer(path = '/apiws') {
   addPublicKey(crypto, rsaKey.publicKeyPem, false)
   const ctx = new Context()
   const fibers = [
-    ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
-    ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', rsaKey, log, wsPath: path }),
+    await ctx.plugin(Timer),
+    await ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
+    await ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', rsaKey, wsPath: path }),
   ]
-  await Promise.all(fibers)
   const port = Number(new URL(ctx.server.baseUrl).port)
   return {
     port,
@@ -311,10 +312,10 @@ describe('same-origin websocket', () => {
     addPublicKey(crypto, rsaKey.publicKeyPem, false)
     const ctx = new Context()
     const fibers = [
-      ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
-      ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', rsaKey, log }),
+      await ctx.plugin(Timer),
+      await ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
+      await ctx.plugin(Mtproto, { port: 0, host: '127.0.0.1', rsaKey }),
     ]
-    await Promise.all(fibers)
     try {
       const port = Number(new URL(ctx.server.baseUrl).port)
       await expect(WsTestClient.connect(port, '/apiws')).rejects.toBeTruthy()

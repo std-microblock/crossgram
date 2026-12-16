@@ -4,23 +4,21 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import WebUI from 'cordis-webui-react'
-import { addPublicKey, findKeyByFingerprints, LogManager } from '@mtcute/core/utils.js'
+import { addPublicKey, findKeyByFingerprints } from '@mtcute/core/utils.js'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { NodePlatform } from '@mtcute/node'
 import { Mtproto, generateRsaKeyPair } from '@mtproto-relay/mtproto'
 import * as bridge from '@mtproto-relay/bridge'
 import * as mergedForwardPlugin from '@mtproto-relay/merged-forward'
 import * as staticPlatformPlugin from '@mtproto-relay/platform-static'
 import * as telegramResourcesPlugin from '@mtproto-relay/telegram-resources'
 import * as telegramBotApi from '@mtproto-relay/telegram-bot-api'
-import DatabaseUpdateStore from '@mtproto-relay/update-store-database'
+import UpdateStore from '@mtproto-relay/update-store'
 
-/** Full bridge e2e harness: db + server + mtproto + bridge, real socket client. */
+/** Full bridge e2e harness: db + server + timer + mtproto + bridge, real socket client. */
 
 const crypto = new NodeCryptoProvider()
-const log = new LogManager('e2e', new NodePlatform())
-log.level = LogManager.OFF
 
 export async function startApp(options: {
   rsaKey?: ReturnType<typeof generateRsaKeyPair>
@@ -34,19 +32,24 @@ export async function startApp(options: {
 } = {}) {
   const rsaKey = options.rsaKey ?? generateRsaKeyPair()
   addPublicKey(crypto, rsaKey.publicKeyPem, false)
-  const ctx = new Context()
-  const fibers = [
+  const ctx = new Context().intercept('logger', { level: 0 })
+  const baseFibers = [
+    ctx.plugin(Timer),
     ctx.plugin(Database),
     ctx.plugin(SQLiteDriver, { path: options.databasePath ?? ':memory:' }),
     ctx.plugin(Server, { host: '127.0.0.1', port: 0 }),
     ctx.plugin(WebUI, { uiPath: '', apiPath: '/api' }),
+  ]
+  await Promise.all(baseFibers)
+  const fibers = [
+    ...baseFibers,
     ctx.plugin(Mtproto, {
-      port: 0, host: '127.0.0.1', rsaKey, log,
+      port: 0, host: '127.0.0.1', rsaKey,
       authKeyStorePath: options.authKeyStorePath,
       ...(options.wsPort !== undefined ? { wsPort: options.wsPort } : {}),
       ...(options.wsPath !== undefined ? { wsPath: options.wsPath } : {}),
     }),
-    ctx.plugin(DatabaseUpdateStore, { retention: 10_000 }),
+    ctx.plugin(UpdateStore, { retention: 10_000 }),
     ctx.plugin(bridge, options.bridgeConfig ?? {}),
     ctx.plugin(mergedForwardPlugin),
     ...(options.botApi

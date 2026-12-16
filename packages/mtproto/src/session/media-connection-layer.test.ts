@@ -8,20 +8,18 @@
  * 收 CONNECTION_NOT_INITED（Telegram Desktop 对 400 的 import 不做重发）。
  */
 import { describe, expect, it, vi } from 'vitest'
-import { Context } from 'cordis'
-import type { Logger } from '@mtcute/core/utils.js'
+import { Context, type Logger } from 'cordis'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
 import Long from 'long'
 import { TlBinaryReader } from '@mtcute/tl-runtime'
-import { AuthKeyDataStore } from './auth-key-data-store.js'
 import { ServerSession } from './server-session.js'
 import { getServerReaderMap } from '../rpc/server-reader-map.js'
 
 interface Harness {
   session: ServerSession
   internals: {
-    _handleRpcCall: (msgId: Long, request: unknown, clientSessionId: Long) => Promise<void>
+    _enqueueRpcCall: (msgId: Long, request: unknown, clientSessionId: Long) => Promise<void>
     _apiLayer: number | null
     _sendEncryptedMessage: ReturnType<typeof vi.fn>
   }
@@ -33,7 +31,7 @@ function createSession(
   getApiLayer?: (authKeyId: Uint8Array) => number | undefined,
 ): Harness {
   const logger = {
-    error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn(), verbose: vi.fn(),
+    error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn(),
   }
   const connection = {
     closed: false,
@@ -44,24 +42,18 @@ function createSession(
   const context = new Context().extend({
     mtprotoConnection: { id: 'probe', connection, session: undefined as never },
   })
-  const session = new ServerSession(
+  const session = new ServerSession({
     context,
-    connection as never,
-    new NodeCryptoProvider(),
-    getServerReaderMap(),
-    __tlWriterMap,
-    logger as unknown as Logger,
-    '',
-    Long.ZERO,
-    dispatch as never,
-    new AuthKeyDataStore(),
-    undefined, // keyStore
-    undefined, // debug
-    undefined, // onApiLayer
+    connection: connection as never,
+    crypto: new NodeCryptoProvider(),
+    readerMap: getServerReaderMap(),
+    writerMap: __tlWriterMap,
+    log: logger as unknown as Logger,
+    rsaPrivateKey: '',
+    rsaKeyFingerprint: Long.ZERO,
+    dispatchRpc: dispatch as never,
     getApiLayer,
-    undefined,
-    undefined,
-  )
+  })
   const replies: Harness['replies'] = []
   const internals = session as unknown as Harness['internals']
   internals._sendEncryptedMessage = vi.fn((body: Uint8Array) => {
@@ -110,7 +102,7 @@ describe('media connection API layer', () => {
     const dispatch = vi.fn(async () => ({ _: 'auth.authorization' as const }))
     const { internals, replies } = createSession(dispatch as never)
 
-    await internals._handleRpcCall(Long.fromInt(10), importRequest(), Long.fromInt(1))
+    await internals._enqueueRpcCall(Long.fromInt(10), importRequest(), Long.fromInt(1))
 
     expect(replies[0]?.result).toMatchObject({
       _: 'mt_rpc_error', errorCode: 400, errorMessage: 'CONNECTION_NOT_INITED',
@@ -122,7 +114,7 @@ describe('media connection API layer', () => {
     const dispatch = vi.fn(async () => ({ _: 'boolTrue' as const }))
     const { internals, replies } = createSession(dispatch as never)
 
-    await internals._handleRpcCall(Long.fromInt(11), wrapped(importRequest()), Long.fromInt(1))
+    await internals._enqueueRpcCall(Long.fromInt(11), wrapped(importRequest()), Long.fromInt(1))
 
     expect(internals._apiLayer).toBe(228)
     expect(dispatch).toHaveBeenCalledTimes(1)
@@ -141,7 +133,7 @@ describe('media connection API layer', () => {
       ready: true, id: new Uint8Array(8).fill(1),
     }
 
-    await internals._handleRpcCall(Long.fromInt(12), { _: 'help.getConfig' } as never, Long.fromInt(1))
+    await internals._enqueueRpcCall(Long.fromInt(12), { _: 'help.getConfig' } as never, Long.fromInt(1))
 
     expect(dispatch).toHaveBeenCalledTimes(1)
     expect(replies[0]?.result._).toBe('boolTrue')

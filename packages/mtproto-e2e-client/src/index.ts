@@ -6,7 +6,6 @@ export {
   profilePaths,
   readCredentialSession,
   resolveE2eProfile,
-  secureCredentialFiles,
   sshNetworkHost,
   validateProfileName,
   writeCredentialSession,

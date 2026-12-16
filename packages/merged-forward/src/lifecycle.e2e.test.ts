@@ -1,4 +1,5 @@
 import { Context } from 'cordis'
+import Timer from '@cordisjs/plugin-timer'
 import { describe, expect, it, vi } from 'vitest'
 import Long from 'long'
 import {
@@ -68,6 +69,7 @@ describe('merged-forward Cordis lifecycle e2e', () => {
         dialogs: {} as never, stickers: {} as never,
       } satisfies BridgeSessionState))
     })
+    await ctx.plugin(Timer)
     const mtproto = ctx.plugin(Mtproto, { host: '127.0.0.1', port: 0 })
     await Promise.all([services, mtproto])
     const fallbackRoute = vi.fn(async () => ({ _: 'boolTrue' as const }))

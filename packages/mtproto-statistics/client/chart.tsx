@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useId, useMemo, useSyncExternalStore } from 'react'
 import {
   Area,
   AreaChart,
@@ -69,10 +69,25 @@ function readColors(): ChartColors {
   }
 }
 
-export function useChartColors(): ChartColors {
-  const [colors, setColors] = useState(readColors)
-  useEffect(() => {
-    const update = () => setColors(readColors())
+let currentColors: ChartColors | undefined
+const colorListeners = new Set<() => void>()
+let stopColorObserver: (() => void) | undefined
+
+function getChartColors(): ChartColors {
+  return (currentColors ??= readColors())
+}
+
+function getServerChartColors(): ChartColors {
+  return fallback
+}
+
+function subscribeChartColors(listener: () => void): () => void {
+  colorListeners.add(listener)
+  if (colorListeners.size === 1 && typeof document !== 'undefined') {
+    const update = () => {
+      currentColors = readColors()
+      for (const notify of colorListeners) notify()
+    }
     const media = matchMedia('(prefers-color-scheme: dark)')
     media.addEventListener('change', update)
     const observer = new MutationObserver(update)
@@ -80,12 +95,27 @@ export function useChartColors(): ChartColors {
       attributes: true,
       attributeFilter: ['data-appearance'],
     })
-    return () => {
+    stopColorObserver = () => {
       media.removeEventListener('change', update)
       observer.disconnect()
     }
-  }, [])
-  return colors
+  }
+  return () => {
+    colorListeners.delete(listener)
+    if (!colorListeners.size) {
+      stopColorObserver?.()
+      stopColorObserver = undefined
+      currentColors = undefined
+    }
+  }
+}
+
+export function useChartColors(): ChartColors {
+  return useSyncExternalStore(
+    subscribeChartColors,
+    getChartColors,
+    getServerChartColors,
+  )
 }
 
 function SparkTooltip(props: {

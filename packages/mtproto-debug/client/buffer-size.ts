@@ -1,3 +1,10 @@
+import {
+  DEFAULT_MAX_EVENTS,
+  MAX_MAX_EVENTS,
+  MIN_MAX_EVENTS,
+  normalizeMaxEvents,
+} from '../src/limits.js'
+
 /**
  * The buffer size is a per-browser setting: the capture page remembers what the
  * operator picked and re-applies it to the server on the next load. The server
@@ -5,10 +12,9 @@
  * `maxEvents` is the fallback after a restart.
  */
 export const BUFFER_SIZE_STORAGE_KEY = 'crossgram.mtproto-debug.maxEvents'
-/** Same bounds as the `maxEvents` config field. */
-export const MIN_BUFFER_SIZE = 100
-export const MAX_BUFFER_SIZE = 20_000
-export const DEFAULT_BUFFER_SIZE = 2_000
+export const MIN_BUFFER_SIZE = MIN_MAX_EVENTS
+export const MAX_BUFFER_SIZE = MAX_MAX_EVENTS
+export const DEFAULT_BUFFER_SIZE = DEFAULT_MAX_EVENTS
 
 export interface BufferSizeStorage {
   getItem(key: string): string | null
@@ -49,13 +55,7 @@ export function storeBufferSize(
 
 /** Validate the input box value; the message is shown to the operator as is. */
 export function parseBufferSize(raw: string | number): number {
-  const trimmed = typeof raw === 'number' ? '' : raw.trim()
-  const value = typeof raw === 'number' ? raw : trimmed ? Number(trimmed) : Number.NaN
-  if (!Number.isSafeInteger(value))
-    throw new Error('Buffer size must be a whole number')
-  if (value < MIN_BUFFER_SIZE || value > MAX_BUFFER_SIZE)
-    throw new Error(
-      `Buffer size must be between ${MIN_BUFFER_SIZE} and ${MAX_BUFFER_SIZE}`,
-    )
-  return value
+  if (typeof raw === 'number') return normalizeMaxEvents(raw)
+  const trimmed = raw.trim()
+  return normalizeMaxEvents(trimmed ? Number(trimmed) : Number.NaN)
 }

@@ -19,7 +19,7 @@ export class ServerMessageIdGenerator {
     if (msgId.greaterThan(this._lastMsgId)) this._lastMsgId = msgId
   }
 
-  getMessageId(_isContentRelated = true): Long {
+  getMessageId(): Long {
     const now = Date.now() / 1000 + this._timeOffset
     const secs = Math.floor(now)
     const frac = Math.floor((now - secs) * 0x1_0000_0000)

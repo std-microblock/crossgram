@@ -1,9 +1,11 @@
 import { apply, DeltaState } from '@cordisjs/muon'
-import type {
-  EntryMeta,
-  EntryDelta,
-  Snapshot,
-  RpcResponse,
+import {
+  MAX_PENDING_RPC,
+  PROTOCOL_VERSION,
+  type EntryMeta,
+  type EntryDelta,
+  type Snapshot,
+  type RpcResponse,
 } from '../src/protocol.js'
 
 export type ConnectionState =
@@ -157,7 +159,7 @@ export class Connection extends Observable<ConnectionStoreState> {
       return
     }
     if (type === 'entry:init') {
-      if (body.version !== 'react-1') {
+      if (body.version !== PROTOCOL_VERSION) {
         this.patch({
           error: 'Incompatible WebUI protocol. Reload after updating.',
         })
@@ -277,7 +279,7 @@ export class Connection extends Observable<ConnectionStoreState> {
       )
     if (!this.state.entries[entryId]?.methods.includes(method))
       return Promise.reject(new Error('Method unavailable: ' + method))
-    if (this.pending.size >= 64)
+    if (this.pending.size >= MAX_PENDING_RPC)
       return Promise.reject(new Error('Too many pending requests'))
     const sn = ++this.serial
     return new Promise<T>((resolve, reject) => {

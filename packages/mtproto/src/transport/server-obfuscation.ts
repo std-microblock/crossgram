@@ -1,11 +1,29 @@
 import type { IPacketCodec } from '@mtcute/core'
-import type { IAesCtr, ICryptoProvider, Logger } from '@mtcute/core/utils.js'
+import type { IAesCtr, ICryptoProvider } from '@mtcute/core/utils.js'
+import type { Logger } from 'cordis'
 import { IntermediatePacketCodec, PaddedIntermediatePacketCodec } from '@mtcute/core'
 import { Bytes, read, write, type ISyncWritable } from '@fuman/io'
-import { reclaimReceiveBuffer } from './receive-buffer.js'
-import { u8 } from '@fuman/utils'
+import { hex, u8 } from '@fuman/utils'
 
-const EMPTY_TAG = new Uint8Array(0)
+/** Reuse ordinary packet buffers, but do not retain an unusually large burst forever. */
+export const MAX_RETAINED_RECEIVE_BYTES = 1024 * 1024
+
+export function reclaimReceiveBuffer(buffer: Bytes, initialCapacity: number): Bytes {
+  if (buffer.available === 0) {
+    // Bytes.reclaim() resets cursors but does not shrink an empty buffer.
+    if (buffer.capacity > MAX_RETAINED_RECEIVE_BYTES) return Bytes.alloc(initialCapacity)
+    buffer.reset()
+  } else {
+    buffer.reclaim()
+  }
+  return buffer
+}
+
+export interface ServerPacketCodec {
+  decode(reader: Bytes, eof: boolean): Uint8Array | null
+  encode(frame: Uint8Array, into: ISyncWritable): void
+  reset(): void
+}
 
 /**
  * Abridged 传输层编解码器（客户端首字节标识 `0xef`）。
@@ -13,18 +31,16 @@ const EMPTY_TAG = new Uint8Array(0)
  *   - 长度 < 0x7f：单字节 `length`
  *   - 长度 >= 0x7f：`0x7f` + 3 字节小端 `length`
  */
-export class AbridgedPacketCodec implements IPacketCodec {
+export class AbridgedPacketCodec implements IPacketCodec, ServerPacketCodec {
   tag(): Uint8Array {
     return new Uint8Array([0xef])
   }
 
   decode(reader: Bytes, eof: boolean): Uint8Array | null {
-    if (eof) return null
-    if (reader.available < 1) return null
+    if (eof || reader.available < 1) return null
 
-    const firstByte = reader.readSync(1)[0]
     // 客户端请求 quick ack 时会置位 abridged 长度字节的最高位（bit 7），计算帧长时需掩去。
-    const lengthMarker = firstByte & 0x7f
+    const lengthMarker = reader.readSync(1)[0] & 0x7f
     let length: number
     let headerSize: number
     if (lengthMarker < 0x7f) {
@@ -51,12 +67,7 @@ export class AbridgedPacketCodec implements IPacketCodec {
   encode(frame: Uint8Array, into: ISyncWritable): void {
     const words = frame.length >> 2
     if (words >= 0x7f) {
-      const header = new Uint8Array(4)
-      header[0] = 0x7f
-      header[1] = words & 0xff
-      header[2] = (words >> 8) & 0xff
-      header[3] = (words >> 16) & 0xff
-      write.bytes(into, header)
+      write.bytes(into, new Uint8Array([0x7f, words & 0xff, (words >> 8) & 0xff, (words >> 16) & 0xff]))
     } else {
       write.bytes(into, new Uint8Array([words]))
     }
@@ -67,32 +78,23 @@ export class AbridgedPacketCodec implements IPacketCodec {
 }
 
 /** 服务端混淆传输层编解码器：在外层做 AES-CTR 流加解密，内层委托给具体的协议分帧器 */
-export class ServerObfuscatedCodec implements IPacketCodec {
+export class ServerObfuscatedCodec implements ServerPacketCodec {
   private _decodeBuf = Bytes.alloc()
 
   constructor(
     private readonly _encryptor: IAesCtr,
     private readonly _decryptor: IAesCtr,
-    private readonly _inner: IPacketCodec,
+    private readonly _inner: ServerPacketCodec,
   ) {}
 
-  tag(): Uint8Array {
-    return EMPTY_TAG
-  }
-
-  decode(reader: Bytes, eof: boolean): Uint8Array | Promise<Uint8Array | null> | null {
+  decode(reader: Bytes, eof: boolean): Uint8Array | null {
     if (eof) return null
     if (reader.available > 0) {
       this._decodeBuf = reclaimReceiveBuffer(this._decodeBuf, 16 * 1024)
       const decrypted = this._decryptor.process(reader.readSync(reader.available))
-      const into = this._decodeBuf.writeSync(decrypted.length)
-      into.set(decrypted)
+      this._decodeBuf.writeSync(decrypted.length).set(decrypted)
     }
-    const frame = this._inner.decode(this._decodeBuf, eof)
-    return frame instanceof Promise ? frame.then(value => this._finishDecode(value)) : this._finishDecode(frame)
-  }
-
-  private _finishDecode(frame: Uint8Array | null): Uint8Array | null {
+    let frame = this._inner.decode(this._decodeBuf, eof)
     // 若内层解码器返回了共享底层 buffer 的视图，需在压缩缓冲区前拷贝一份
     if (frame && frame.buffer === this._decodeBuf.result().buffer) frame = new Uint8Array(frame)
     // 仅在等待更多数据或缓冲区已排空时回收，避免批量解帧时反复搬移尾部数据
@@ -104,10 +106,7 @@ export class ServerObfuscatedCodec implements IPacketCodec {
 
   encode(frame: Uint8Array, into: ISyncWritable): void {
     const temp = Bytes.alloc(frame.length + 64)
-    const result = this._inner.encode(frame, temp)
-    if (result instanceof Promise) {
-      throw new TypeError('inner codec must encode synchronously under obfuscation')
-    }
+    this._inner.encode(frame, temp)
     write.bytes(into, this._encryptor.process(temp.result()))
   }
 
@@ -119,21 +118,16 @@ export class ServerObfuscatedCodec implements IPacketCodec {
   }
 }
 
-function allEqual(bytes: Uint8Array, value: number): boolean {
+export function isTag4(bytes: Uint8Array, value: number): boolean {
   return bytes[0] === value && bytes[1] === value && bytes[2] === value && bytes[3] === value
 }
 
-function selectInnerCodec(tag: Uint8Array, crypto: ICryptoProvider, log: Logger): IPacketCodec {
-  if (allEqual(tag, 0xdd)) {
+export function createPlainCodec(tag: 0xef | 0xee | 0xdd, crypto: ICryptoProvider): ServerPacketCodec {
+  if (tag === 0xef) return new AbridgedPacketCodec()
+  if (tag === 0xdd) {
     const codec = new PaddedIntermediatePacketCodec()
     codec.setup?.(crypto)
     return codec
-  }
-  if (allEqual(tag, 0xef)) {
-    return new AbridgedPacketCodec()
-  }
-  if (!allEqual(tag, 0xee)) {
-    log.warn('obfuscated: unknown inner protocol tag %h, defaulting to intermediate', tag)
   }
   return new IntermediatePacketCodec()
 }
@@ -152,18 +146,19 @@ export function createServerObfuscation(
     throw new RangeError(`obfuscation header must be 64 bytes, got ${header.length}`)
   }
 
-  const encryptKey = header.subarray(8, 40)
-  const encryptIv = header.subarray(40, 56)
   const reversed = u8.toReversed(header.subarray(8, 56))
-  const decryptKey = reversed.subarray(0, 32)
-  const decryptIv = reversed.subarray(32, 48)
+  const decryptor = crypto.createAesCtr(header.subarray(8, 40), header.subarray(40, 56), false)
+  const encryptor = crypto.createAesCtr(reversed.subarray(0, 32), reversed.subarray(32, 48), true)
+  const innerTag = decryptor.process(header).subarray(56, 60)
 
-  const decryptor = crypto.createAesCtr(encryptKey, encryptIv, false)
-  const encryptor = crypto.createAesCtr(decryptKey, decryptIv, true)
-
-  const decryptedHeader = decryptor.process(header)
-  const innerTag = decryptedHeader.subarray(56, 60)
-
-  const inner = selectInnerCodec(innerTag, crypto, log)
+  let inner: ServerPacketCodec
+  if (isTag4(innerTag, 0xdd)) inner = createPlainCodec(0xdd, crypto)
+  else if (isTag4(innerTag, 0xef)) inner = createPlainCodec(0xef, crypto)
+  else {
+    if (!isTag4(innerTag, 0xee)) {
+      log.warn('obfuscated: unknown inner protocol tag %s, defaulting to intermediate', hex.encode(innerTag))
+    }
+    inner = createPlainCodec(0xee, crypto)
+  }
   return { codec: new ServerObfuscatedCodec(encryptor, decryptor, inner), innerTag }
 }

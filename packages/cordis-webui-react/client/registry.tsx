@@ -10,7 +10,6 @@ import {
 } from 'react'
 import type { EntryMeta } from '../src/protocol.js'
 import {
-  useConnection,
   useConnectionState,
   type ClientModule,
   type PageProps,
@@ -178,6 +177,14 @@ export function reconcileExtensions(entries: Record<string, EntryMeta>) {
       extensions.delete(key)
     }
 }
+function clearExtension(entry: EntryMeta | undefined, route: string) {
+  if (!entry) return
+  const key = entry.files.join(',') + ':' + route
+  const cached = extensions.get(key)
+  if (!cached) return
+  for (const link of cached.links) link.remove()
+  extensions.delete(key)
+}
 function extensionPage(
   entry: EntryMeta | undefined,
   route: string,
@@ -258,7 +265,6 @@ class PageErrorBoundary extends Component<
 }
 
 export function PageOutlet({ path }: { path: string }) {
-  const connection = useConnection()
   const { entries } = useConnectionState()
   const [attempt, setAttempt] = useState(0)
   const selected = useMemo(
@@ -276,13 +282,16 @@ export function PageOutlet({ path }: { path: string }) {
       builtins[selected.module] ??
       extensionPage(entries[selected.entryId], selected.path, selected.entryId)
     )
-  }, [selected?.entryId, selected?.path, entries])
+  }, [selected?.entryId, selected?.module, selected?.path, entries, attempt])
   useEffect(() => reconcileExtensions(entries), [entries])
   const resetKey = (selected?.entryId ?? '') + ':' + (selected?.path ?? '')
   return (
     <PageErrorBoundary
       resetKey={resetKey}
-      onReset={() => setAttempt(attempt + 1)}
+      onReset={() => {
+        if (selected) clearExtension(entries[selected.entryId], selected.path)
+        setAttempt((value) => value + 1)
+      }}
     >
       <Suspense
         fallback={
@@ -292,7 +301,11 @@ export function PageOutlet({ path }: { path: string }) {
         }
       >
         {Page && selected ? (
-          <Page key={resetKey} entryId={selected.entryId} path={path} />
+          <Page
+            key={resetKey + ':' + attempt}
+            entryId={selected.entryId}
+            path={path}
+          />
         ) : (
           <section className="panel empty-state">
             <h1>Page not available</h1>

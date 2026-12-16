@@ -1,7 +1,7 @@
 import type { Database } from '@cordisjs/plugin-database'
 import { $, type Query } from '@cordisjs/plugin-database'
-import type { UpdateJson, UpdateStoreBackend } from '@mtproto-relay/update-store'
-import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
+import type { UpdateJson, UpdateStore } from '@mtproto-relay/update-store'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import type {
   IMConversationRow, IMMediaRow, IMMessageAliasRow, IMMessageReactionRow, IMMessageRow, IMRequestRow, IMUserRow,
   TlMessagePartRow,
@@ -297,7 +297,7 @@ export class MessageStore {
   constructor(
     private readonly _database: Database,
     updateDeliveryRetention = UPDATE_DELIVERY_RETENTION,
-    private readonly _updateStore: UpdateStoreBackend = new MemoryUpdateStoreBackend({
+    private readonly _updateStore: UpdateStore | MemoryUpdateStore = new MemoryUpdateStore({
       retention: updateDeliveryRetention,
     }),
     private readonly _onTrace?: (format: string, ...args: unknown[]) => void,

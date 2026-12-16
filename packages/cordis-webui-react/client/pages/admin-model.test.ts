@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import { displayValue, pageSlice, readResponse } from '../utils.js'
 import {
-  displayValue,
-  pageSlice,
   parseCell,
   parseHeaders,
   primaryKey,
-  readResponse,
   safeHttpURL,
   stripAnsi,
 } from './admin-model.js'

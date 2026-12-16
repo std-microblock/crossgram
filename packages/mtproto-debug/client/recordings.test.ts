@@ -30,6 +30,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 describe('saved log transport', () => {
   it('lists saved logs with the storage directory', async () => {
@@ -118,6 +119,11 @@ describe('saved log transport', () => {
   })
   it('aborts a stalled request after the timeout budget', async () => {
     vi.useFakeTimers()
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms)
+      return controller.signal
+    })
     transport.mockImplementation(
       (_url: string, init: RequestInit) =>
         new Promise<Response>((_resolve, reject) => {
@@ -130,5 +136,6 @@ describe('saved log transport', () => {
     const assertion = expect(pending).rejects.toThrow('request timed out')
     await vi.advanceTimersByTimeAsync(10_000)
     await assertion
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000)
   })
 })

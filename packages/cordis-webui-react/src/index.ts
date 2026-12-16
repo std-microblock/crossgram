@@ -179,7 +179,15 @@ export default class ReactWebUI extends Service {
       // Browser WebSockets carry cookies, so reject cross-origin handshakes by default.
       // Authentication/ACL remains in the existing Cordis server route middleware.
       const origin = req.headers.get('origin')
-      if (origin && new URL(origin).host !== req.headers.get('host')) return
+      if (origin) {
+        let originHost: string
+        try {
+          originHost = new URL(origin).host
+        } catch {
+          return
+        }
+        if (originHost !== req.headers.get('host')) return
+      }
       this.accept(await accept())
     })
     this.ctx.server.get('{/*path}', async (req, res, next) => {
@@ -208,11 +216,13 @@ export default class ReactWebUI extends Service {
         }
       }
       if (content) {
-        res.headers.set(
-          'content-type',
-          (MIME[extname(name)] ?? 'application/octet-stream') +
-            '; charset=utf-8',
-        )
+        const mime = MIME[extname(name)] ?? 'application/octet-stream'
+        const isText =
+          mime.startsWith('text/') ||
+          mime === 'application/javascript' ||
+          mime === 'application/json' ||
+          mime === 'image/svg+xml'
+        res.headers.set('content-type', isText ? `${mime}; charset=utf-8` : mime)
         res.headers.set(
           'cache-control',
           name.startsWith('assets/')

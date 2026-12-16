@@ -15,8 +15,7 @@ import { Config as flashTransferConfig } from '../../qq-flash-transfer-bot/src/i
 import { Config as botApiConfig } from '../../telegram-bot-api/src/index.js'
 import { Config as resourcesConfig } from '../../telegram-resources/src/index.js'
 import { Config as stickerImporterConfig } from '../../telegram-sticker-importer/src/index.js'
-import { Config as databaseUpdateStoreConfig } from '../../update-store-database/src/index.js'
-import { Config as memoryUpdateStoreConfig } from '../../update-store-memory/src/index.js'
+import { Config as updateStoreConfig } from '../../update-store/src/index.js'
 
 const cases = [
   ['bridge', bridgeConfig, [
@@ -57,8 +56,7 @@ const cases = [
   ['telegram-sticker-importer', stickerImporterConfig, [
     'botToken', 'apiBase', 'maxImportsPerSession', 'importCooldownMs',
   ]],
-  ['update-store-database', databaseUpdateStoreConfig, ['retention', 'retentionSeconds']],
-  ['update-store-memory', memoryUpdateStoreConfig, ['retention']],
+  ['update-store', updateStoreConfig, ['retention', 'retentionSeconds']],
 ] as const
 
 describe('plugin config schemas', () => {
@@ -154,8 +152,7 @@ describe('plugin config schemas', () => {
       topMethods: 40,
       topIps: 100,
     })
-    expect(databaseUpdateStoreConfig({})).toEqual({ retention: 10_000, retentionSeconds: 259_200 })
-    expect(memoryUpdateStoreConfig({})).toEqual({ retention: 1_000 })
+    expect(updateStoreConfig({})).toEqual({ retention: 10_000, retentionSeconds: 259_200 })
   })
 
   it('validates and normalizes alternate bridge endpoints', () => {
@@ -197,11 +194,11 @@ describe('plugin config schemas', () => {
     expect(() => debugConfig({ maxRecordings: 0 })).toThrow(/maxRecordings/)
     expect(() => flashTransferConfig({ maxFiles: 101 })).toThrow(/maxFiles/)
     expect(() => stickerImporterConfig({ botToken: 'token', importCooldownMs: 60_001 })).toThrow(/importCooldownMs/)
-    expect(() => databaseUpdateStoreConfig({ retention: 1_000_001 })).toThrow(/retention/)
-    expect(() => databaseUpdateStoreConfig({ retentionSeconds: 90 * 24 * 3600 + 1 }))
+    expect(() => updateStoreConfig({ retention: 1_000_001 })).toThrow(/retention/)
+    expect(() => updateStoreConfig({ retentionSeconds: 90 * 24 * 3600 + 1 }))
       .toThrow(/retentionSeconds/)
     // `0` disables the age cap instead of being rejected.
-    expect(databaseUpdateStoreConfig({ retentionSeconds: 0 }).retentionSeconds).toBe(0)
+    expect(updateStoreConfig({ retentionSeconds: 0 }).retentionSeconds).toBe(0)
   })
 
   it('requires Matrix connection credentials and hides its access token', () => {

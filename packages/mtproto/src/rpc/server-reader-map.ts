@@ -3,7 +3,7 @@ import { parseFullTlSchema, parseTlToEntries, generateReaderCodeForTlEntries, ty
 import { __tlReaderMap } from '@mtcute/core/utils.js'
 import apiSchemaRaw from '@mtcute/core/tl/api-schema.json' with { type: 'json' }
 import mtpSchemaRaw from '@mtcute/core/tl/mtp-schema.json' with { type: 'json' }
-import { getHistoricalApiLayerReaderMap } from './api-layer.js'
+import generatedHistoricalReaderMap from './generated-historical-reader-map.js'
 
 let _serverReaderMap: TlReaderMap | null = null
 
@@ -74,7 +74,7 @@ export function getServerReaderMap(): TlReaderMap {
   _serverReaderMap = Object.assign(
     Object.create(null),
     __tlReaderMap,
-    getHistoricalApiLayerReaderMap(),
+    generatedHistoricalReaderMap,
     generated,
   ) as TlReaderMap
 

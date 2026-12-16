@@ -1,21 +1,19 @@
-import { Context, Service } from 'cordis'
+import { Context, type Fiber } from 'cordis'
+import Timer from '@cordisjs/plugin-timer'
 import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { LogManager } from '@mtcute/core/utils.js'
-import { NodePlatform } from '@mtcute/node'
-import { connect as connectTcp } from 'node:net'
+import { connect as connectTcp, Server } from 'node:net'
 import { once } from 'node:events'
 import Long from 'long'
-import { Mtproto, type MtprotoConfig } from './service.js'
+import { AUTH_KEY_DATA_IDLE_TTL_MS, Mtproto, authKeyIdHex, type MtprotoConfig } from './service.js'
 import type { ServerRpcContext } from './rpc/context.js'
 import { generateRsaKeyPair } from './crypto/rsa-keygen.js'
-import { RpcDependencyRegistry, type ServerSession } from './session/server-session.js'
-import { AUTH_KEY_DATA_IDLE_TTL_MS, AuthKeyDataStore, authKeyIdHex } from './session/auth-key-data-store.js'
+import { RpcDependencyRegistry } from './session/rpc-registry.js'
+import type { ServerSession } from './session/server-session.js'
 import { AuthKeyStorePublishedError, MemoryAuthKeyStore } from './session/auth-key-store.js'
 import type { ServerConnection } from './transport/server-connection.js'
 
 const crypto = new NodeCryptoProvider()
-const log = new LogManager('test', new NodePlatform()).create('test')
 
 beforeAll(async () => {
   await crypto.initialize?.()
@@ -73,17 +71,16 @@ async function makeService(
   config: Partial<MtprotoConfig> = {},
 ): Promise<{ ctx: Context, service: Mtproto, stop: () => Promise<void> }> {
   const ctx = new Context()
-  const service = new Mtproto(ctx, {
-    port: 0, host: '127.0.0.1', rsaKey: generateRsaKeyPair(), log, ...config,
+  const timer = await ctx.plugin(Timer)
+  const fiber = await ctx.plugin(Mtproto, {
+    port: 0, host: '127.0.0.1', rsaKey: generateRsaKeyPair(), ...config,
   })
-  const generator = service[Service.init]()
-  const initialized = await generator.next()
   return {
     ctx,
-    service,
+    service: ctx.mtproto,
     stop: async () => {
-      if (typeof initialized.value === 'function') await initialized.value()
-      await generator.return(undefined)
+      await fiber.dispose()
+      await timer.dispose()
     },
   }
 }
@@ -122,12 +119,31 @@ function makeRpcContext(ctx: Context, request: { _: string }): ServerRpcContext 
     getPlatformData: <T>() => undefined as T,
     setPlatformData: () => {},
   })
-  Object.defineProperty(rpc, 'cordis', { value: rpc })
   return rpc as unknown as ServerRpcContext
 }
 
-function sessionsOf(service: Mtproto): Set<FakeSession> {
-  return (service as unknown as { _sessions: Set<FakeSession> })._sessions
+interface FakeConnectionEntry {
+  connectionId: string
+  remoteAddress: string
+  connectedAt: number
+  fiber?: Fiber
+  session?: FakeSession
+}
+
+function connectionsOf(service: Mtproto): Map<unknown, FakeConnectionEntry> {
+  return (service as unknown as { _connections: Map<unknown, FakeConnectionEntry> })._connections
+}
+
+function sessionsOf(service: Mtproto) {
+  const map = connectionsOf(service)
+  return {
+    add(session: FakeSession) {
+      map.set({ destroy() {} }, { connectionId: `fake-${map.size}`, remoteAddress: '127.0.0.1', connectedAt: 0, session })
+    },
+    clear() {
+      map.clear()
+    },
+  }
 }
 
 describe('Mtproto durable revocation recovery', () => {
@@ -142,21 +158,21 @@ describe('Mtproto durable revocation recovery', () => {
       await recoveryGate
     })
     const ctx = new Context()
-    const service = new Mtproto(ctx, {
-      port: 0, host: '127.0.0.1', rsaKey: generateRsaKeyPair(), log, authKeyStore: store,
+    const timer = await ctx.plugin(Timer)
+    const fiber = ctx.plugin(Mtproto, {
+      port: 0, host: '127.0.0.1', rsaKey: generateRsaKeyPair(), authKeyStore: store,
     })
-    const generator = service[Service.init]()
-    const initializing = generator.next()
 
     await recoveryStarted
-    expect((service as unknown as { _server: unknown })._server).toBeNull()
+    const loading = ctx.reflect.get('mtproto', false) as unknown as { _server: unknown }
+    expect(loading._server).toBeNull()
     releaseRecovery()
-    const initialized = await initializing
+    await fiber
     try {
-      expect(service.port).toBeGreaterThan(0)
+      expect(ctx.mtproto.port).toBeGreaterThan(0)
     } finally {
-      if (typeof initialized.value === 'function') await initialized.value()
-      await generator.return(undefined)
+      await fiber.dispose()
+      await timer.dispose()
     }
   })
 
@@ -168,25 +184,46 @@ describe('Mtproto durable revocation recovery', () => {
       throw new Error('recovery failed')
     })
     const logger = {
-      warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn(), verbose: vi.fn(),
+      warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn(),
     }
     const ctx = new Context()
-    const service = new Mtproto(ctx, {
+    const timer = await ctx.plugin(Timer)
+    const fiber = await ctx.plugin(Mtproto, {
       port: 0, host: '127.0.0.1', rsaKey: generateRsaKeyPair(), authKeyStore: store,
       log: logger as never,
     })
-    const generator = service[Service.init]()
-    const initialized = await generator.next()
     try {
-      expect(service.port).toBeGreaterThan(0)
+      expect(ctx.mtproto.port).toBeGreaterThan(0)
       expect(logger.warn).toHaveBeenCalledWith(
         'failed to recover pending auth key revocations: %s',
         'recovery failed',
       )
-      await expect(service.hasAuthKey(authKeyA)).resolves.toBe(false)
+      await expect(ctx.mtproto.hasAuthKey(authKeyA)).resolves.toBe(false)
     } finally {
-      if (typeof initialized.value === 'function') await initialized.value()
-      await generator.return(undefined)
+      await fiber.dispose()
+      await timer.dispose()
+    }
+  })
+
+  it('closes the TCP server if the WebSocket port fails to bind', async () => {
+    const occupied = new Server()
+    await new Promise<void>((resolve) => occupied.listen(0, '127.0.0.1', resolve))
+    const occupiedPort = (occupied.address() as { port: number }).port
+    const closeSpy = vi.spyOn(Server.prototype, 'close')
+    const ctx = new Context()
+    const timer = await ctx.plugin(Timer)
+    const fiber = ctx.plugin(Mtproto, {
+      port: 0, wsPort: occupiedPort, host: '127.0.0.1', rsaKey: generateRsaKeyPair(),
+    })
+    try {
+      await expect(fiber).rejects.toThrow()
+      expect(closeSpy).toHaveBeenCalled()
+      await vi.waitFor(() => expect(ctx.reflect.get('mtproto', false)).toBeUndefined())
+    } finally {
+      closeSpy.mockRestore()
+      await fiber.dispose()
+      await timer.dispose()
+      await new Promise<void>((resolve) => occupied.close(() => resolve()))
     }
   })
 
@@ -538,26 +575,23 @@ describe('Mtproto stalled-connection handling', () => {
   })
 })
 
-describe('Mtproto Cordis-native RPC pipeline', () => {
-  it('dispatches upload.getFile method listeners with Cordis serial semantics', async () => {
+describe('Mtproto O(1) RPC router pipeline', () => {
+  it('dispatches upload.getFile handlers in LIFO order until one returns a result', async () => {
     const { ctx, service, stop } = await makeService()
     const order: string[] = []
-    const disposeFallback = ctx.on('mtproto/rpc/method', async (method) => {
-      if (method !== 'upload.getFile') return
-      order.push('fallback')
-      return { _: 'boolTrue' } as never
+    const disposeSkipped = service.register('upload.getFile', async () => {
+      order.push('skipped')
+      return { _: 'boolFalse' }
     })
-    const disposeProbe = ctx.on('mtproto/rpc/method', async (method) => {
-      if (method !== 'upload.getFile') return
+    const disposeFallback = service.register('upload.getFile', async () => {
+      order.push('fallback')
+      return { _: 'boolTrue' }
+    })
+    const disposeProbe = service.register('upload.getFile', async () => {
       order.push('probe:before')
       await Promise.resolve()
       order.push('probe:after')
       return undefined
-    }, { prepend: true })
-    const disposeSkipped = ctx.on('mtproto/rpc/method', async (method) => {
-      if (method !== 'upload.getFile') return
-      order.push('skipped')
-      return { _: 'boolFalse' } as never
     })
     const request = { _: 'upload.getFile' } as never
 
@@ -572,7 +606,7 @@ describe('Mtproto Cordis-native RPC pipeline', () => {
     }
   })
 
-  it('runs middleware and a method route in a short-lived derived-context fiber', async () => {
+  it('runs middleware and a method route in a derived context without allocating a per-RPC fiber', async () => {
     const { ctx, service, stop } = await makeService()
     const order: string[] = []
     let handlerContext: ServerRpcContext | undefined
@@ -584,7 +618,7 @@ describe('Mtproto Cordis-native RPC pipeline', () => {
       order.push('middleware:after')
       return result
     })
-    const routeFiber = ctx.plugin((routeCtx) => {
+    const routeFiber = ctx.inject(['mtproto'], (routeCtx) => {
       routeCtx.mtproto.register('test.echo', async (rpc, request) => {
         handlerContext = rpc
         order.push('handler')
@@ -601,7 +635,7 @@ describe('Mtproto Cordis-native RPC pipeline', () => {
       expect(result).toEqual({ _: 'test.echoResult', value: 'hello' })
       expect(order).toEqual(['middleware:before', 'handler', 'middleware:after'])
       expect(Context.is(handlerContext)).toBe(true)
-      expect((handlerContext as unknown as Context).fiber).not.toBe(parentFiber)
+      expect((handlerContext as unknown as Context).fiber).toBe(parentFiber)
       expect(handlerContext?.mtprotoConnection?.id).toBe('conn-test')
       expect(handlerContext?.mtprotoRpc?.request).toBe(request)
     } finally {
@@ -613,7 +647,7 @@ describe('Mtproto Cordis-native RPC pipeline', () => {
 
   it('removes method routes automatically when their owner fiber unloads', async () => {
     const { ctx, service, stop } = await makeService()
-    const routeFiber = ctx.plugin((routeCtx) => {
+    const routeFiber = ctx.inject(['mtproto'], (routeCtx) => {
       routeCtx.mtproto.register('test.lifecycle', async () => ({ _: 'boolTrue' }))
     })
     await routeFiber
@@ -646,17 +680,16 @@ describe('Mtproto connection fibers', () => {
     const socket = connectTcp({ host: '127.0.0.1', port: service.port })
     try {
       await once(socket, 'connect')
-      const connectionFibers = (service as unknown as { _connectionFibers: Map<string, import('cordis').Fiber> })
-        ._connectionFibers
-      await vi.waitFor(() => expect(connectionFibers.size).toBe(1))
-      const connectionFiber = [...connectionFibers.values()][0]
+      const connections = connectionsOf(service)
+      await vi.waitFor(() => expect(connections.size).toBe(1))
+      const connectionFiber = [...connections.values()][0]!.fiber!
       await connectionFiber.await()
       expect(openedScope?.connection.label).toContain('127.0.0.1')
       socket.destroy()
       await once(socket, 'close')
       await connectionFiber.dispose()
       await vi.waitFor(() => {
-        expect(connectionFibers.size).toBe(0)
+        expect(connections.size).toBe(0)
       })
       await vi.waitFor(() => expect(states).toEqual(['open', 'close']))
     } finally {
@@ -746,7 +779,8 @@ describe('service idle memory maintenance', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
     const { service, stop } = await makeService()
     const internals = service as unknown as {
-      _authKeyData: AuthKeyDataStore
+      _getAuthKeyData<T>(id: Uint8Array): T | null
+      _setAuthKeyData(id: Uint8Array, data: unknown): void
       _authApiLayers: Map<string, number>
       _rpcDependencies: RpcDependencyRegistry
     }
@@ -755,28 +789,35 @@ describe('service idle memory maintenance', () => {
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     try {
-      internals._authKeyData.set(key, { active: true })
-      internals._authKeyData.set(idleKey, { idle: true })
+      const shared = { active: true }
+      internals._setAuthKeyData(key, shared)
+      expect(internals._getAuthKeyData(key.slice())).toBe(shared)
+      expect(authKeyIdHex(Uint8Array.of(0, 1, 2, 3, 0xfc, 0xfd, 0xfe, 0xff))).toBe('00010203fcfdfeff')
+      internals._setAuthKeyData(idleKey, { idle: true })
       internals._authApiLayers.set(authKeyIdHex(idleKey), 228)
       const pending = internals._rpcDependencies.execute(key, Long.ONE, 'test', async () => {
         await gate
         return { reqMsgId: Long.ONE, body: new Uint8Array(1024), resultKind: 'test' }
       })
       await vi.advanceTimersByTimeAsync(AUTH_KEY_DATA_IDLE_TTL_MS + 5000)
-      expect(internals._authKeyData.get(idleKey)).toBeNull()
+      expect(internals._getAuthKeyData(idleKey)).toBeNull()
       expect(internals._authApiLayers.has(authKeyIdHex(idleKey))).toBe(false)
-      expect(internals._authKeyData.get(key)).toEqual({ active: true })
+      expect(internals._getAuthKeyData(key)).toEqual({ active: true })
       release()
       await pending
+      await vi.advanceTimersByTimeAsync(AUTH_KEY_DATA_IDLE_TTL_MS - 5000)
+      expect(internals._getAuthKeyData(key.slice())).toEqual({ active: true }) // read refreshes TTL
+      await vi.advanceTimersByTimeAsync(AUTH_KEY_DATA_IDLE_TTL_MS - 5000)
+      expect(internals._getAuthKeyData(key)).toEqual({ active: true })
       await vi.advanceTimersByTimeAsync(AUTH_KEY_DATA_IDLE_TTL_MS + 5000)
-      expect(internals._authKeyData.get(key)).toBeNull()
-      internals._authKeyData.set(key, { shutdown: true })
+      expect(internals._getAuthKeyData(key)).toBeNull()
+      internals._setAuthKeyData(key, { shutdown: true })
       internals._authApiLayers.set(authKeyIdHex(key), 228)
     } finally {
       release()
       await stop()
     }
-    expect(internals._authKeyData.get(key)).toBeNull()
+    expect(internals._getAuthKeyData(key)).toBeNull()
     expect(internals._authApiLayers.size).toBe(0)
     expect(vi.getTimerCount()).toBe(0)
   })

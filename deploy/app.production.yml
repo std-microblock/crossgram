@@ -7,14 +7,14 @@
   config:
     port: __CROSSGRAM_PORT__
     host: 0.0.0.0
-    rsaKeyPath: /var/lib/crossgram/data/rsa-key.json
-    authKeyStorePath: /var/lib/crossgram/data/auth-keys.json
+    rsaKeyPath: __CROSSGRAM_STATE_DIR__/data/rsa-key.json
+    authKeyStorePath: __CROSSGRAM_STATE_DIR__/data/auth-keys.json
 - id: bridge
   name: '@mtproto-relay/bridge'
   config:
     serverHost: __CROSSGRAM_PUBLIC_HOST__
     serverPort: __CROSSGRAM_PORT__
-    uploadPath: /var/lib/crossgram/data/bridge-uploads
+    uploadPath: __CROSSGRAM_STATE_DIR__/data/bridge-uploads
 - id: merged-forward
   name: '@mtproto-relay/merged-forward'
 - id: platform-admin-bot
@@ -36,17 +36,16 @@
 - id: qqnt
   name: '@mtproto-relay/platform-qqnt'
   config:
-    endpoint: http://127.0.0.1:18767/v1
-    webSocketEndpoint: ws://127.0.0.1:18767/v1/events/ws
-    mediaCachePath: /var/lib/crossgram/data/qqnt-media-cache
+    endpoint: __CROSSGRAM_QQNT_ENDPOINT__
+    webSocketEndpoint: __CROSSGRAM_QQNT_WS_ENDPOINT__
     generatePreviews: true
     grayTipFilters:
       - 回应了你的
 - id: server
   name: '@cordisjs/plugin-server'
   config:
-    host: 127.0.0.1
-    port: 3140
+    host: __CROSSGRAM_WEBUI_HOST__
+    port: __CROSSGRAM_WEBUI_PORT__
 - id: database
   name: '@cordisjs/plugin-group'
   config:
@@ -55,22 +54,22 @@
     - id: database-postgres
       name: '@cordisjs/plugin-database-postgres'
       config:
-        host: 127.0.0.1
-        port: 5432
-        user: crossgram
+        host: __CROSSGRAM_POSTGRES_HOST__
+        port: __CROSSGRAM_POSTGRES_PORT__
+        user: __CROSSGRAM_POSTGRES_USER__
         password:
           __jsExpr: process.env.CROSSGRAM_POSTGRES_PASSWORD
-        database: crossgram
+        database: __CROSSGRAM_POSTGRES_DATABASE__
         max: 10
 - id: update-store
-  name: '@mtproto-relay/update-store-database'
+  name: '@mtproto-relay/update-store'
   config:
     retention: 10000
 - id: debug-scripts
   name: '@mtproto-relay/debug-scripts'
   config:
-    root: /var/lib/crossgram/debug-scripts
-    results: /var/lib/crossgram/debug-results
+    root: __CROSSGRAM_STATE_DIR__/debug-scripts
+    results: __CROSSGRAM_STATE_DIR__/debug-results
     ttl: 1800000
 - id: webui
   name: '@cordisjs/plugin-group'
@@ -78,6 +77,8 @@
   config:
     - id: webui-core
       name: 'cordis-webui-react'
+    - id: webui-server-monitor
+      name: 'cordis-webui-react/server'
     - id: database-webui
       name: '@cordisjs/plugin-database-webui'
     - id: http-webui
