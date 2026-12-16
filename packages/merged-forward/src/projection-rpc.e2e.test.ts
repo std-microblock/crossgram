@@ -136,7 +136,7 @@ describe('merged-forward projection and RPC e2e', () => {
     const mtproto = ctx.plugin(Mtproto, { host: '127.0.0.1', port: 0 })
     await mtproto
     const pipeline = new MessageProjectionPipeline(ctx)
-    const store = new MessageStore(ctx.database, undefined, undefined, undefined, pipeline)
+    const store = new MessageStore(ctx.database)
     const dialogs = makeDialogs(store, pipeline)
     const bridge = ctx.plugin((scope) => {
       new MtprotoBridgeService(scope, async () => ({
@@ -410,7 +410,7 @@ describe('merged-forward projection and RPC e2e', () => {
     const mtproto = ctx.plugin(Mtproto, { host: '127.0.0.1', port: 0 })
     await mtproto
     const pipeline = new MessageProjectionPipeline(ctx)
-    const store = new MessageStore(ctx.database, undefined, undefined, undefined, pipeline)
+    const store = new MessageStore(ctx.database)
     let dialogs = makeDialogs(store, pipeline)
     const bridge = ctx.plugin((scope) => {
       new MtprotoBridgeService(scope, async () => ({

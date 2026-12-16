@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import type {

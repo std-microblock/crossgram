@@ -1,7 +1,9 @@
+import type { Context } from 'cordis'
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
+import { exactArrayBuffer } from './util/bytes.js'
 
 export interface StoredDraft {
   conversationId: string
@@ -9,94 +11,56 @@ export interface StoredDraft {
   draft: tl.RawDraftMessage
 }
 
-export class DraftStore {
-  constructor(private readonly _database: Database) {}
+export function defineDraftModels(ctx: Context): void {
+  ctx.model.extend('mtproto_draft', {
+    id: 'unsigned', platformSessionId: 'string', platformConversationId: 'text',
+    topMsgId: 'unsigned', payload: 'binary', date: 'unsigned',
+  }, {
+    primary: 'id', autoInc: true,
+    unique: [['platformSessionId', 'platformConversationId', 'topMsgId']],
+    indexes: ['platformSessionId'],
+  })
+}
 
-  async get(
-    platformSessionId: string,
-    conversationId: string,
-    topMsgId = 0,
-  ): Promise<StoredDraft | undefined> {
-    const [row] = await this._database.get('mtproto_draft', {
-      platformSessionId,
-      platformConversationId: conversationId,
-      topMsgId,
-    })
+export class DraftStore {
+  constructor(private readonly _db: Database) {}
+
+  async get(platformSessionId: string, platformConversationId: string, topMsgId = 0): Promise<StoredDraft | undefined> {
+    const [row] = await this._db.get('mtproto_draft', { platformSessionId, platformConversationId, topMsgId })
     return row ? decodeRow(row) : undefined
   }
 
   async list(platformSessionId: string): Promise<StoredDraft[]> {
-    const rows = await this._database.select('mtproto_draft', { platformSessionId })
-      .orderBy('date', 'desc').execute()
-    return rows.map(decodeRow)
+    return (await this._db.select('mtproto_draft', { platformSessionId }).orderBy('date', 'desc').execute()).map(decodeRow)
   }
 
-  /** 返回各会话草稿中仍在引用的富文本媒体 ID，供上传清理任务豁免。 */
   async pinnedUploadIds(): Promise<Map<string, Set<string>>> {
-    const rows = await this._database.select('mtproto_draft').execute()
     const pinned = new Map<string, Set<string>>()
-    for (const row of rows) {
-      const draft = decodeRow(row).draft
-      const rich = draft._ === 'draftMessage' ? draft.richMessage : undefined
-      if (!rich) continue
-      const ids = [
-        ...rich.photos.map((photo) => photo.id.toString()),
-        ...rich.documents.map((document) => document.id.toString()),
-      ]
-      if (!ids.length) continue
-      const existing = pinned.get(row.platformSessionId) ?? new Set<string>()
-      for (const id of ids) existing.add(id)
-      pinned.set(row.platformSessionId, existing)
+    for (const row of await this._db.select('mtproto_draft').execute()) {
+      const rich = decodeRow(row).draft.richMessage
+      if (!rich || (!rich.photos.length && !rich.documents.length)) continue
+      let ids = pinned.get(row.platformSessionId)
+      if (!ids) pinned.set(row.platformSessionId, ids = new Set())
+      for (const item of [...rich.photos, ...rich.documents]) ids.add(item.id.toString())
     }
     return pinned
   }
 
-  async save(
-    platformSessionId: string,
-    conversationId: string,
-    topMsgId: number,
-    draft: tl.RawDraftMessage,
-  ): Promise<void> {
-    await this._database.withTransaction(async (database) => {
-      const query = {
-        platformSessionId,
-        platformConversationId: conversationId,
-        topMsgId,
-      }
-      await database.remove('mtproto_draft', query)
-      await database.create('mtproto_draft', {
-        ...query,
-        payload: encodeDraft(draft),
-        date: draft.date,
-      })
-    })
+  async save(platformSessionId: string, platformConversationId: string, topMsgId: number, draft: tl.RawDraftMessage): Promise<void> {
+    await this._db.upsert('mtproto_draft', [{
+      platformSessionId, platformConversationId, topMsgId,
+      payload: exactArrayBuffer(TlBinaryWriter.serializeObject(__tlWriterMap, draft)),
+      date: draft.date,
+    }], ['platformSessionId', 'platformConversationId', 'topMsgId'])
   }
 
-  async remove(platformSessionId: string, conversationId: string, topMsgId = 0): Promise<void> {
-    await this._database.remove('mtproto_draft', {
-      platformSessionId,
-      platformConversationId: conversationId,
-      topMsgId,
-    })
+  async remove(platformSessionId: string, platformConversationId: string, topMsgId = 0): Promise<void> {
+    await this._db.remove('mtproto_draft', { platformSessionId, platformConversationId, topMsgId })
   }
 }
 
-function encodeDraft(draft: tl.RawDraftMessage): ArrayBuffer {
-  const bytes = TlBinaryWriter.serializeObject(__tlWriterMap, draft)
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-}
-
-function decodeRow(row: {
-  platformConversationId: string
-  topMsgId: number
-  payload: ArrayBuffer
-}): StoredDraft {
-  const bytes = new Uint8Array(row.payload)
-  const draft = new TlBinaryReader(__tlReaderMap, bytes).object() as tl.TlObject
+function decodeRow(row: { platformConversationId: string, topMsgId: number, payload: ArrayBuffer }): StoredDraft {
+  const draft = new TlBinaryReader(__tlReaderMap, new Uint8Array(row.payload)).object() as tl.TlObject
   if (draft._ !== 'draftMessage') throw new Error(`invalid persisted draft constructor: ${draft._}`)
-  return {
-    conversationId: row.platformConversationId,
-    topMsgId: row.topMsgId,
-    draft,
-  }
+  return { conversationId: row.platformConversationId, topMsgId: row.topMsgId, draft }
 }

@@ -71,9 +71,12 @@ async function fixture(options: Partial<importer.Config> = {}) {
   const platforms = new IMPlatformService(ctx)
   platforms.activateSession('static', { platformKind: 'static' } as never, session)
   const stickers = new IMStickerService(ctx)
-  const peers = new SystemPeerService(ctx)
   const events: IMEvent[] = []
-  peers.attach(async (_session, event) => { events.push(event); return {} as never })
+  let onEmit: ((session: PlatformSession, event: IMEvent) => Promise<any>) | undefined
+  const peers = new SystemPeerService(ctx, (s, event) => {
+    events.push(event)
+    return onEmit ? onEmit(s, event) : Promise.resolve({} as never)
+  })
   const config = { botToken: 'test-token', apiBase: base, importCooldownMs: 0, ...options }
   let plugin = ctx.plugin(importer, config)
   await plugin
@@ -88,7 +91,7 @@ async function fixture(options: Partial<importer.Config> = {}) {
     await database.dispose()
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
   })
-  return { ctx, stickers, peers, events, disposePlugin, reloadPlugin }
+  return { ctx, stickers, peers, events, setOnEmit: (fn: typeof onEmit) => { onEmit = fn }, disposePlugin, reloadPlugin }
 }
 
 function outgoing(text: string) {
@@ -110,15 +113,14 @@ async function settle(): Promise<void> {
 
 describe('Telegram sticker importer E2E', () => {
   it('does not emit a welcome message after disposal while bootstrap is pending', async () => {
-    const { peers, events, disposePlugin } = await fixture()
+    const { peers, events, setOnEmit, disposePlugin } = await fixture()
     await settle()
     events.length = 0
     let begin!: () => void
     let release!: () => void
     const started = new Promise<void>((resolve) => { begin = resolve })
     const blocked = new Promise<void>((resolve) => { release = resolve })
-    peers.attach(async (_session, event) => {
-      events.push(event)
+    setOnEmit(async (_session, event) => {
       if (event.type === 'conversation') {
         begin()
         await blocked
@@ -149,7 +151,7 @@ describe('Telegram sticker importer E2E', () => {
     events.length = 0
     const peer = await peers.resolve(session, importer.TELEGRAM_STICKER_IMPORTER_CONVERSATION_ID)
     if (!peer) throw new Error('missing reloaded sticker importer peer')
-    await peers.receive(session, peer, outgoing('/help'))
+    await peer.provider.receive?.(session, peer.peer, outgoing('/help'), peers)
     expect(events.filter((event) => event.type === 'message')).toHaveLength(1)
   })
 
@@ -158,12 +160,12 @@ describe('Telegram sticker importer E2E', () => {
     await peers.bootstrap(session)
     expect(events.some((event) => event.type === 'message' && event.conversation.id === importer.TELEGRAM_STICKER_IMPORTER_CONVERSATION_ID)).toBe(true)
 
-    const rpc = new StickerRpc(ctx.database, stickers.registry, { platformKind: 'static' } as never, session)
+    const rpc = new StickerRpc(ctx.database, stickers, { platformKind: 'static', capabilities: {} } as never, session)
     await expect(rpc.getAllStickers({ _: 'messages.getAllStickers', hash: Long.ZERO })).resolves.toMatchObject({ sets: [] })
 
     const peer = await peers.resolve(session, importer.TELEGRAM_STICKER_IMPORTER_CONVERSATION_ID)
     if (!peer) throw new Error('missing sticker importer peer')
-    await peers.receive(session, peer, outgoing('https://t.me/addstickers/mixed_legacy-pack'))
+    await peer.provider.receive?.(session, peer.peer, outgoing('https://t.me/addstickers/mixed_legacy-pack'), peers)
 
     await expect(ctx.database.get('telegram_sticker_import', { shortName: 'mixed_legacy-pack' }))
       .resolves.toMatchObject([{ title: 'Imported mixed pack', count: 2 }])
@@ -186,8 +188,8 @@ describe('Telegram sticker importer E2E', () => {
     if (!peer) throw new Error('missing sticker importer peer')
 
     await Promise.all([
-      peers.receive(session, peer, outgoing('https://t.me/addstickers/first-pack')),
-      peers.receive(session, peer, outgoing('https://t.me/addstickers/second-pack')),
+      peer.provider.receive?.(session, peer.peer, outgoing('https://t.me/addstickers/first-pack'), peers),
+      peer.provider.receive?.(session, peer.peer, outgoing('https://t.me/addstickers/second-pack'), peers),
     ])
 
     await expect(ctx.database.get('telegram_sticker_import', { platformSessionId: session.platformSessionId }))
@@ -201,7 +203,7 @@ describe('Telegram sticker importer E2E', () => {
   it('does not expose one session imports or invalidate another session catalog cache', async () => {
     const { ctx, stickers, peers } = await fixture()
     const otherSession = { ...session, platformSessionId: 'other-session', userId: 'other' }
-    const otherRpc = new StickerRpc(ctx.database, stickers.registry, { platformKind: 'static' } as never, otherSession)
+    const otherRpc = new StickerRpc(ctx.database, stickers, { platformKind: 'static', capabilities: {} } as never, otherSession)
     const provider = stickers.require(importer.TELEGRAM_STICKER_IMPORTER_PROVIDER_ID)
     const listPacks = vi.spyOn(provider, 'listPacks')
     const before = await otherRpc.getAllStickers({ _: 'messages.getAllStickers', hash: Long.ZERO })
@@ -209,7 +211,7 @@ describe('Telegram sticker importer E2E', () => {
 
     const peer = await peers.resolve(session, importer.TELEGRAM_STICKER_IMPORTER_CONVERSATION_ID)
     if (!peer) throw new Error('missing sticker importer peer')
-    await peers.receive(session, peer, outgoing('https://t.me/addstickers/mixed_legacy-pack'))
+    await peer.provider.receive?.(session, peer.peer, outgoing('https://t.me/addstickers/mixed_legacy-pack'), peers)
 
     await expect(provider.listPacks({ session: otherSession, platformKind: 'static' })).resolves.toMatchObject({ packs: [] })
     await expect(otherRpc.getAllStickers({ _: 'messages.getAllStickers', hash: before.hash }))

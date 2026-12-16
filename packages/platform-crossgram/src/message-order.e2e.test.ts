@@ -14,10 +14,9 @@ import sharp from 'sharp'
 import Long from 'long'
 import type { tl } from '@mtcute/core'
 import {
-  expandTelegramStrippedThumbnail, MessageStore, PlatformRegistry, StickerRpc, UpdateManager,
+  DialogRpc, expandTelegramStrippedThumbnail, IMPlatformService, makeTlMessageMedia, MessageStore, stableId, StickerRpc, UpdateManager,
   type IMConversation, type IMMessage, type IngestResult, type PlatformSession, type Unsubscribe,
 } from '@mtproto-relay/bridge'
-import { DialogRpc, makeTlMessageMedia, stableId } from '../../bridge/src/dialogs.js'
 import { defineModels } from '../../bridge/src/models.js'
 import { ReactionRpc } from '../../bridge/src/reaction-rpc.js'
 import { UploadManager } from '../../bridge/src/upload-manager.js'
@@ -216,13 +215,15 @@ describe('QQNT same-second message ordering E2E', () => {
     }))
     const store = new MessageStore(ctx.database)
     const sent: tl.TypeUpdates[] = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[replySession.platformId, platform]]), store,
-      (_authKeyId, update) => {
+    const platforms = new IMPlatformService(ctx)
+    platforms.register(platform, replySession.platformId)
+    const manager = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore: store.updateStore,
+      sendUpdate: (_authKeyId, update) => {
         sent.push(update)
         return 1
       },
-    )
+    })
     const complete = Promise.withResolvers<void>()
     let delivered = 0
     const unsubscribe = await platform.subscribe(replySession, async (event) => {
@@ -348,13 +349,15 @@ describe('QQNT same-second message ordering E2E', () => {
     })
     const store = new MessageStore(ctx.database)
     const sent: tl.TypeUpdates[] = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[replySession.platformId, platform]]), store,
-      (_authKeyId, update) => {
+    const platforms = new IMPlatformService(ctx)
+    platforms.register(platform, replySession.platformId)
+    const manager = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore: store.updateStore,
+      sendUpdate: (_authKeyId, update) => {
         sent.push(update)
         return 1
       },
-    )
+    })
     const complete = Promise.withResolvers<void>()
     let delivered = 0
     const unsubscribe = await platform.subscribe(replySession, async (event) => {
@@ -1831,7 +1834,7 @@ describe('QQNT remote media routing E2E', () => {
     const definition = catalog.available[0]!
     if (definition.presentation.type !== 'custom') throw new Error('expected custom reaction')
     const resource = definition.presentation.resource
-    const reactionRpc = new ReactionRpc(platform, session)
+    const reactionRpc = new ReactionRpc(platform, session, undefined as never)
     const reaction = reactionRpc.toTlReaction('2:group', definition)
     if (reaction._ !== 'reactionCustomEmoji') throw new Error('expected custom reaction document')
     const [document] = reactionRpc.getCustomEmojiDocuments([reaction.documentId])
@@ -2648,13 +2651,15 @@ describe('QQNT join notice E2E', () => {
     }))
     const store = new MessageStore(ctx.database)
     const sent: tl.TypeUpdates[] = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[joinSession.platformId, platform]]), store,
-      (_authKeyId, update) => {
+    const platforms = new IMPlatformService(ctx)
+    platforms.register(platform, joinSession.platformId)
+    const manager = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore: store.updateStore,
+      sendUpdate: (_authKeyId, update) => {
         sent.push(update)
         return 1
       },
-    )
+    })
     const complete = Promise.withResolvers<void>()
     const unsubscribe = await platform.subscribe(joinSession, async (event) => {
       if (event.type !== 'message') return

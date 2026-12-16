@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Timer from '@cordisjs/plugin-timer'
 import { defineModels } from './models.js'
 import {
   ConversationMemberStore, ConversationMemberSyncWorker, displayGroupConversationId,
@@ -21,7 +22,7 @@ afterEach(async () => {
 
 async function createTestDb(): Promise<Context> {
   const ctx = new Context()
-  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+  const fibers = [ctx.plugin(Timer), ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
   await Promise.all(fibers)
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
@@ -215,6 +216,7 @@ describe('ConversationMemberSyncWorker', () => {
 
     let lastActivity: number | undefined = now
     const worker = new ConversationMemberSyncWorker(
+      ctx,
       () => [{ platform, session }],
       { listConversations: async () => conversations },
       members,
@@ -288,6 +290,7 @@ describe('ConversationMemberSyncWorker', () => {
     }
 
     const worker = new ConversationMemberSyncWorker(
+      ctx,
       () => [{ platform, session }],
       { listConversations: async () => [{ id: 'group-1', kind: 'group', title: 'Group 1' }] },
       members,
@@ -300,5 +303,22 @@ describe('ConversationMemberSyncWorker', () => {
     expect(await members.listUserConversations('sess-1', 'alice')).toEqual(['group-1'])
     expect(await members.listUserConversations('sess-1', 'bob')).toEqual(['group-1'])
     expect(await members.listUserConversations('sess-1', 'carol')).toEqual(['group-1'])
+  })
+
+  it('schedules ticks via ctx.timeout and cleans up on stop', async () => {
+    const ctx = await createTestDb()
+    const worker = new ConversationMemberSyncWorker(
+      ctx,
+      () => [],
+      { listConversations: async () => [] },
+      new ConversationMemberStore(ctx.database),
+      undefined,
+      { idleIntervalMs: 60_000 },
+    )
+    worker.start(60_000)
+    expect(ctx.fiber.getEffects().some((effect) => effect.label === 'ctx.timeout()')).toBe(true)
+    worker.stop()
+    expect(ctx.fiber.getEffects().some((effect) => effect.label === 'ctx.timeout()')).toBe(false)
+    expect(await worker.tick()).toEqual({ status: 'disabled' })
   })
 })

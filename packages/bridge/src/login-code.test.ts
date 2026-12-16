@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   generateLoginCode, getLoginCodeState, LOGIN_CODE_PERIOD_SECONDS, verifyLoginCode,
-} from './login-code.js'
+} from './auth.js'
 
 const rfcSecret = Buffer.from('12345678901234567890').toString('hex')
 

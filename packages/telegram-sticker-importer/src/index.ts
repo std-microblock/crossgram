@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from 'cordis'
 import type { IMConversation, IMMessage, PlatformSession, SystemPeer, SystemPeerProvider, SystemPeerService } from '@mtproto-relay/bridge'
-import { setStickerPackAssignment } from '@mtproto-relay/bridge'
 import z from 'schemastery'
 import { HostedTelegramBotApi, importShortName } from './api.js'
 import { defineTelegramStickerImportModels } from './models.js'
@@ -142,15 +141,14 @@ class StickerImporterPeerProvider implements SystemPeerProvider {
         if (!this._active || generation !== this._generation) return
         await this._provider.upsert(session.platformSessionId, set, database)
         if (!this._active || generation !== this._generation) throw new ImportCancelledError()
-        await setStickerPackAssignment(
-          database,
-          session.platformSessionId,
-          TELEGRAM_STICKER_IMPORTER_PROVIDER_ID,
-          set.shortName,
-          true,
-        )
-        if (!this._active || generation !== this._generation) throw new ImportCancelledError()
       })
+      if (!this._active || generation !== this._generation) return
+      await this._ctx.imSticker.setPackAssigned(
+        session.platformSessionId,
+        TELEGRAM_STICKER_IMPORTER_PROVIDER_ID,
+        set.shortName,
+        true,
+      )
       if (!this._active || generation !== this._generation) return
       this._ctx.imSticker.touch(TELEGRAM_STICKER_IMPORTER_PROVIDER_ID, session.platformSessionId)
       if (this._active) await reply(session, conversation, `Imported ${set.title} (${set.count} stickers).`, peers)

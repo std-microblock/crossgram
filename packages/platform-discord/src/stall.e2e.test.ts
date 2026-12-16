@@ -7,7 +7,7 @@ import { Collection, type Client } from 'discord.js-selfbot-v13'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
 import { MessageStore, type PlatformSession } from '@mtproto-relay/bridge'
-import { DialogRpc } from '../../bridge/src/dialogs.js'
+import { DialogRpc } from '../../bridge/src/rpc/index.js'
 import { defineModels } from '../../bridge/src/models.js'
 import { DiscordPlatform } from './index.js'
 

@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import {
-  collectStickerDashboard, providerBelongsToAccount, setStickerPackAssignment,
-} from './sticker-dashboard.js'
-import type { IMStickerProvider, StickerProviderRegistry } from './sticker-provider.js'
+import { collectStickerDashboard } from './dashboard.js'
+import { providerBelongsToAccount, type IMStickerProvider } from './sticker-provider.js'
 import type { PlatformSession } from './platform.js'
 
 const qqSession = {
@@ -54,7 +52,7 @@ describe('Bridge sticker pack dashboard', () => {
     )
   })
 
-  it('loads every provider page and rejects repeated cursors', async () => {
+  it('loads every provider page and stops cleanly on repeated cursors', async () => {
     const paged = provider('qq/primary', [])
     vi.mocked(paged.listPacks)
       .mockResolvedValueOnce({
@@ -65,37 +63,15 @@ describe('Bridge sticker pack dashboard', () => {
     const accounts = [source(qqSession, 'qq', 'QQ Alice')]
 
     await expect(collectStickerDashboard(
-      database as never, stickerRegistry([['qq:stickers', paged]]), accounts,
+      database as never, { entries: [['qq:stickers', paged]] }, accounts,
     )).resolves.toMatchObject({ packs: [{ packId: 'one' }, { packId: 'two' }] })
 
     const broken = provider('qq/primary', [])
     vi.mocked(broken.listPacks).mockResolvedValue({ packs: [], nextCursor: 'same' })
     await expect(collectStickerDashboard(
-      database as never, stickerRegistry([['broken', broken]]), accounts,
-    )).rejects.toThrow('sticker pack pagination repeated cursor: same')
-  })
-
-  it('upserts bridge-local account assignments without invoking a provider', async () => {
-    const rows: Array<Record<string, any>> = []
-    const database = {
-      get: vi.fn(async (_table: string, query: Record<string, unknown>) => rows.filter(row =>
-        Object.entries(query).every(([key, value]) => row[key] === value))),
-      upsert: vi.fn(async (_table: string, values: Array<Record<string, any>>) => {
-        const value = values[0]!
-        const existing = rows.find(row => row.platformSessionId === value.platformSessionId
-          && row.providerId === value.providerId && row.providerPackId === value.providerPackId)
-        if (existing) Object.assign(existing, value)
-        else rows.push({ id: rows.length + 1, ...value })
-      }),
-    }
-
-    await setStickerPackAssignment(database as never, 'target', 'provider', 'pack', true)
-    expect(rows).toMatchObject([{
-      platformSessionId: 'target', providerId: 'provider', providerPackId: 'pack',
-      sortOrder: 0, archived: false, uninstalled: false,
-    }])
-    await setStickerPackAssignment(database as never, 'target', 'provider', 'pack', false)
-    expect(rows[0]).toMatchObject({ uninstalled: true })
+      database as never, { entries: [['broken', broken]] }, accounts,
+    )).resolves.toMatchObject({ packs: [] })
+    expect(broken.listPacks).toHaveBeenCalledTimes(2)
   })
 
   it('distinguishes an owned provider from a foreign provider with the same platform kind', () => {
@@ -119,8 +95,8 @@ function provider(
   }
 }
 
-function stickerRegistry(entries: Array<[string, IMStickerProvider]>): StickerProviderRegistry {
-  return { entries } as unknown as StickerProviderRegistry
+function stickerRegistry(entries: Array<[string, IMStickerProvider]>) {
+  return { entries }
 }
 
 function source(session: PlatformSession, platformKind: string, displayName: string) {

@@ -4,10 +4,12 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { DialogRpc } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry, PlatformSubscriptionManager } from './platform-manager.js'
+import type { PlatformLookup } from './platform-service.js'
+import { PlatformSubscriptionManager } from './platform-subscriptions.js'
 import type {
   IMEvent, IMMessage, IMMessageInput, IMPlatform, PlatformCapabilities, PlatformSession, Unsubscribe,
 } from './platform.js'
@@ -77,18 +79,24 @@ describe('undated request inbox delivery e2e', () => {
     })
 
     const platform = new RequestPlatform()
-    const registry = new PlatformRegistry([[session.platformId, platform]])
-    const store = new MessageStore(ctx.database)
-    const updates = new UpdateManager(ctx.database, registry, store, () => 1)
+    const platforms: PlatformLookup = {
+      get: (id) => id === session.platformId ? platform : undefined,
+      require: (id) => {
+        if (id !== session.platformId) throw new Error(`missing platform ${id}`)
+        return platform
+      },
+    }
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(ctx.database, undefined, updateStore)
+    const updates = new UpdateManager({ database: ctx.database, platforms, store, updateStore, sendUpdate: () => 1 })
     const pushed: tl.RawUpdates[] = []
-    const subscriptions = new PlatformSubscriptionManager(
-      ctx.database, registry, store, undefined,
-      async (activeSession, event, options) => {
+    const subscriptions = new PlatformSubscriptionManager(ctx.database, platforms, store, {
+      onCommit: async (activeSession, event, options) => {
         const payload = await updates.publish(activeSession, event, options)
         if (payload && payload._ === 'updates') pushed.push(payload)
         return payload
       },
-    )
+    })
     await subscriptions.ensure(session)
 
     const before = Math.floor(Date.now() / 1_000) - 5

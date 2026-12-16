@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { type RpcResult, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore } from './rpc/test-helper.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness } from './rpc-test-harness.js'
 
@@ -65,6 +66,9 @@ async function roundTripSearch(dialogs: DialogRpc, request: tl.contacts.RawSearc
   }
 }
 
+const disposals: Array<() => Promise<void>> = []
+afterEach(async () => { await Promise.all(disposals.splice(0).map((d) => d())) })
+
 describe('Telegram Android contacts.search e2e', () => {
   it('returns a QQ buddy that is absent from recent dialogs through the layer-228 wire format', async () => {
     const platform: IMPlatform = {
@@ -88,7 +92,9 @@ describe('Telegram Android contacts.search e2e', () => {
       async getHistory() { return { messages: [] } },
       async sendMessage() { throw new Error('send is disabled') },
     }
-    const dialogs = new DialogRpc(platform, session)
+    const { store, dispose } = await createTestDialogStore()
+    disposals.push(dispose)
+    const dialogs = new DialogRpc(platform, session, store)
 
     const result = await roundTripSearch(dialogs, {
       _: 'contacts.search', q: '123456789', limit: 20,

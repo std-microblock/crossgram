@@ -24,11 +24,11 @@ export function apply(ctx: Context, config: Config): void {
     for (const binding of scope.imPlatform.sessions) {
       exporter.start(binding.platform, binding.session)
     }
-    scope.imPlatform.onSessionChange((event, binding) => {
+    scope.on('im-platform/session', (event, binding) => {
       if (event === 'activate') exporter.start(binding.platform, binding.session)
       else exporter.stop(binding.registrationId)
     })
-    scope.imPlatform.onCommittedEvent((session, committed) => {
+    scope.on('im-platform/event-committed', (session, committed) => {
       if (committed.event.type === 'message') {
         const message = committed as Extract<CommittedPlatformEvent, { event: { type: 'message' } }>
         exporter.handleMessage(session, message.event.conversation, message.event.message, message.result)

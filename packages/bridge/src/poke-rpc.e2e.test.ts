@@ -1,11 +1,13 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { getApiLayerWriterMap } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc } from './dialogs.js'
+import type { MessageStore } from './message-store.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore } from './rpc/test-helper.js'
 import type { IMDialogPage, IMMessage, IMPlatform, IMUser, PlatformSession } from './platform.js'
 
 /** Constructor ids the patched clients hardcode for the poke feature. */
@@ -94,10 +96,15 @@ function roundTripResponse(result: tl.TlObject, layer: number): unknown {
   return new TlBinaryReader(__tlReaderMap, bytes).object()
 }
 
+let store: MessageStore
+let disposeStore: (() => Promise<void>) | undefined
+beforeEach(async () => { const s = await createTestDialogStore(); store = s.store; disposeStore = s.dispose })
+afterEach(async () => { await disposeStore?.(); disposeStore = undefined })
+
 describe('poke RPC wire contract', () => {
   it('answers a peer-scoped feature query with a client-readable dataJSON payload', async () => {
     const platform = new PokePlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await rpc.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
@@ -128,7 +135,7 @@ describe('poke RPC wire contract', () => {
 
   it('answers a poke with a bare bool and forwards the burst to the platform', async () => {
     const platform = new PokePlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await rpc.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,

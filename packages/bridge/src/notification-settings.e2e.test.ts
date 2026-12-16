@@ -10,7 +10,9 @@ import {
   isBareVector, type RpcResult, type ServerRpcContext,
 } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import { MUTE_FOREVER, NotificationSettingsStore } from './notification-settings.js'
@@ -76,12 +78,11 @@ function makeContext(): ServerRpcContext {
   }
 }
 
-function createDialog(settings: NotificationSettingsStore, targetPlatform: IMPlatform = platform): DialogRpc {
-  return new DialogRpc(targetPlatform, session, undefined, {
-        dcId: 1,
-        notificationSettings: settings,
-    }
-  )
+function createDialog(settings: NotificationSettingsStore, store: MessageStore, targetPlatform: IMPlatform = platform): DialogRpc {
+  return new DialogRpc(targetPlatform, session, store, {
+    dcId: 1,
+    notificationSettings: settings,
+  })
 }
 
 function rpcHarnessFor(
@@ -197,7 +198,7 @@ describe('notification settings RPC e2e', () => {
       },
     }
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings, targetPlatform)
+    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
     await expect(roundTripRpc(rpcHarnessFor(dialogs), {
       _: 'account.getNotifySettings', peer: { _: 'inputNotifyChats' },
     })).resolves.toMatchObject({ _: 'peerNotifySettings', muteUntil: MUTE_FOREVER })
@@ -246,11 +247,12 @@ describe('notification settings RPC e2e', () => {
     ]
     const targetPlatform: IMPlatform = {
       ...platform,
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() { return { dialogs: groups.map(conversation => ({ conversation, unreadCount: 0 })) } },
       async getHistory() { return { messages: [] } },
     }
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings, targetPlatform)
+    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
     const rpcHarness = rpcHarnessFor(dialogs)
     await dialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
@@ -340,7 +342,7 @@ describe('notification settings RPC e2e', () => {
     })
 
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings)
+    const dialogs = createDialog(settings, new MessageStore(ctx.database))
     await dialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
@@ -361,7 +363,7 @@ describe('notification settings RPC e2e', () => {
     })).resolves.toEqual({ _: 'boolTrue' })
 
     const resumedSettings = new NotificationSettingsStore(ctx.database, true)
-    const resumedDialogs = createDialog(resumedSettings)
+    const resumedDialogs = createDialog(resumedSettings, new MessageStore(ctx.database))
     const resumedPage = await resumedDialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
@@ -433,6 +435,7 @@ describe('notification settings RPC e2e', () => {
     let maskFailure: Error | undefined
     const targetPlatform: IMPlatform = {
       ...platform,
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() {
         return { dialogs: [
           { conversation: qqGroup, unreadCount: 0 },
@@ -446,7 +449,7 @@ describe('notification settings RPC e2e', () => {
       },
     }
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings, targetPlatform)
+    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
     const rpcHarness = rpcHarnessFor(dialogs)
     await dialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,

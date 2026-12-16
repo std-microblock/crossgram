@@ -5,7 +5,7 @@ import { Context } from 'cordis'
 import Long from 'long'
 import { describe, expect, it, vi } from 'vitest'
 import type { MessageStore } from '../message-store.js'
-import type { PlatformRegistry } from '../platform-manager.js'
+import type { PlatformLookup } from '../platform-service.js'
 import type { IMPlatform, PlatformSession } from '../platform.js'
 import type { UpdateManager } from '../update-manager.js'
 import type { VoiceWorkerClient } from './call-registry.js'
@@ -45,7 +45,7 @@ async function setup(options: { worker?: VoiceWorkerClient, voiceCalls?: IMPlatf
     sendMessage: vi.fn(),
   } satisfies IMPlatform
   map.set('custom', platform)
-  const platforms = { get: (id: string) => map.get(id) } as PlatformRegistry
+  const platforms = { get: (id: string) => map.get(id) } as PlatformLookup
   const store = {
     getUser: vi.fn(async (_pid: string, uid: string) => ({ id: uid === 'self' ? 1 : 2 })),
   } as unknown as MessageStore
@@ -115,7 +115,7 @@ describe('registerVoice', () => {
     ctx.mtproto = { register: (method: string, handler: Parameters<RpcRouter['register']>[2]) => router.register(ctx, method, handler) } as never
     registerVoice(ctx, {
       config: { voiceWorkerSocketPath: '/unused/voice-worker.sock' },
-      platforms: { get: () => undefined } as unknown as PlatformRegistry,
+      platforms: { get: () => undefined } as unknown as PlatformLookup,
       store: {} as MessageStore,
       updates: {} as UpdateManager,
       requireSession: async () => { throw new Error('unused') },

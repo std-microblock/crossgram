@@ -7,7 +7,8 @@ import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import type { ServerConnection } from '@mtproto-relay/mtproto'
-import { CANCELLED_MESSAGE_ID, DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { CANCELLED_MESSAGE_ID, DialogRpc } from './rpc/index.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import { ReactionRpc } from './reaction-rpc.js'
@@ -171,16 +172,16 @@ async function createRpc(
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
   const reactions = selectedPlatform.capabilities.reactions
-    ? new ReactionRpc(selectedPlatform, session, 1, ctx.database)
+    ? new ReactionRpc(selectedPlatform, session, ctx.database, 1)
     : undefined
   const store = new MessageStore(ctx.database)
   const localEvents: IMEvent[] = []
-  const localDeliveryOptions: Array<import('./platform-manager.js').PlatformEventDeliveryOptions | undefined> = []
+  const localDeliveryOptions: Array<import('./platform-subscriptions.js').PlatformEventDeliveryOptions | undefined> = []
   const onLocalEvent = options.publishLocalEvents
     ? async (
         localSession: PlatformSession,
         event: IMEvent,
-        delivery?: import('./platform-manager.js').PlatformEventDeliveryOptions,
+        delivery?: import('./platform-subscriptions.js').PlatformEventDeliveryOptions,
       ) => {
         localEvents.push(event)
         localDeliveryOptions.push(delivery)

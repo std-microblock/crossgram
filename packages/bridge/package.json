@@ -13,12 +13,27 @@
       "dist"
     ],
     "service": {
+      "implements": [
+        "imPlatform",
+        "imSticker",
+        "telegramResource",
+        "systemPeer",
+        "mtprotoBridge",
+        "bridgeManagement",
+        "historySync",
+        "messageProjection",
+        "cardThumbnail"
+      ],
       "required": [
         "mtproto",
         "database",
         "model",
         "updateStore",
         "timer"
+      ],
+      "optional": [
+        "server",
+        "webui"
       ]
     },
     "webui": {
@@ -53,12 +68,20 @@
     "cordis": "^4.0.0-rc.5",
     "cordis-webui-react": "workspace:*"
   },
+  "peerDependenciesMeta": {
+    "@cordisjs/plugin-server": {
+      "optional": true
+    },
+    "cordis-webui-react": {
+      "optional": true
+    }
+  },
   "dependencies": {
+    "@fuman/utils": "^0.0.21",
     "@mtcute/core": "^0.32.1",
     "@mtcute/tl-runtime": "^0.32.0",
     "@mtproto-relay/mtproto": "workspace:*",
     "@mtproto-relay/update-store": "workspace:*",
-    "cron": "^4.4.0",
     "jsqr": "^1.4.0",
     "linkify-it": "^6.1.0",
     "long": "^5.3.2",
@@ -67,7 +90,6 @@
   },
   "devDependencies": {
     "@fuman/io": "^0.0.21",
-    "@fuman/utils": "^0.0.21",
     "@mtcute/node": "^0.32.1",
     "@testing-library/react": "^16.3.0",
     "@types/react": "^19.2.0",

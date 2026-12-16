@@ -4,9 +4,10 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import type { ServerConnection } from '@mtproto-relay/mtproto'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
+import type { PlatformLookup } from './platform-service.js'
 import type { IMConversation, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 import { UpdateManager } from './update-manager.js'
 
@@ -50,20 +51,31 @@ async function createHarness() {
   // Connections currently reachable per device; a device drops out by being removed.
   const online = new Set([DESKTOP_KEY, MOBILE_KEY])
   const sent: Array<{ authKeyId: string, update: tl.TypeUpdates }> = []
-  const store = new MessageStore(ctx.database)
-  const manager = new UpdateManager(
-    ctx.database, new PlatformRegistry([[session.platformId, platform]]), store,
-    (authKeyId, update) => {
+  const updateStore = new MemoryUpdateStore()
+  const store = new MessageStore(ctx.database, undefined, updateStore)
+  const platforms: PlatformLookup = {
+    get: (id) => id === session.platformId ? platform : undefined,
+    require: (id) => {
+      if (id !== session.platformId) throw new Error(`missing platform: ${id}`)
+      return platform
+    },
+  }
+  const manager = new UpdateManager({
+    database: ctx.database,
+    platforms,
+    store,
+    updateStore,
+    sendUpdate: (authKeyId, update) => {
       const hex = Buffer.from(authKeyId).toString('hex')
       if (!online.has(hex)) return 0
       sent.push({ authKeyId: hex, update })
       return 1
     },
-  )
+  })
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return { ctx, store, manager, sent, online }
+  return { ctx, store, updateStore, manager, sent, online }
 }
 
 async function publishIncoming(store: MessageStore, manager: UpdateManager, text: string) {
@@ -78,11 +90,11 @@ async function publishIncoming(store: MessageStore, manager: UpdateManager, text
 
 describe('multi-device update fan-out', () => {
   it('recovers an offline device independently even after another device received the live push', async () => {
-    const { store, manager, sent, online } = await createHarness()
+    const { store, updateStore, manager, sent, online } = await createHarness()
     online.delete(MOBILE_KEY)
     await publishIncoming(store, manager, 'to desktop only')
     expect(sent.map(({ authKeyId }) => authKeyId)).toEqual([DESKTOP_KEY])
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toHaveLength(0)
+    expect(await updateStore.getPending(session.platformSessionId)).toHaveLength(0)
     const request = { _: 'updates.getDifference' as const, pts: 1, date: 0, qts: 0 }
     const mobile = await manager.getDifference(session.platformSessionId, request)
     expect(mobile).toMatchObject({ _: 'updates.difference', newMessages: [{ message: 'to desktop only' }] })
@@ -92,18 +104,18 @@ describe('multi-device update fan-out', () => {
   })
 
   it('still delivers a new live event once to every online device', async () => {
-    const { store, manager, sent } = await createHarness()
+    const { store, updateStore, manager, sent } = await createHarness()
     await publishIncoming(store, manager, 'to both devices')
     expect(sent.map(({ authKeyId }) => authKeyId).sort()).toEqual([DESKTOP_KEY, MOBILE_KEY].sort())
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toHaveLength(0)
+    expect(await updateStore.getPending(session.platformSessionId)).toHaveLength(0)
   })
 
   it('reconnects in constant work without loading or broadcasting the pending journal', async () => {
-    const { store, manager, sent, online } = await createHarness()
+    const { store, updateStore, manager, sent, online } = await createHarness()
     online.clear()
     for (let i = 0; i < 8; i++) await publishIncoming(store, manager, 'offline-' + i)
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toHaveLength(8)
-    const loadPending = vi.spyOn(store, 'getPendingUpdateDeliveries').mockRejectedValue(new Error('must not replay globally'))
+    expect(await updateStore.getPending(session.platformSessionId)).toHaveLength(8)
+    const loadPending = vi.spyOn(updateStore, 'getPending').mockRejectedValue(new Error('must not replay globally'))
     online.add(DESKTOP_KEY)
     online.add(MOBILE_KEY)
     const send = vi.fn()

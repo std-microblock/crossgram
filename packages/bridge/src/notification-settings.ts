@@ -1,46 +1,36 @@
+import type { Context } from 'cordis'
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
-import Long from 'long'
-import type { JsonObject } from './platform.js'
+import type { JsonObject, JsonValue } from './platform.js'
+import { updateFromJson, updateToJson } from './util/json.js'
 
 export const MUTE_FOREVER = 0x7fffffff
 
 export type NotificationTarget =
-  | { type: 'users' }
-  | { type: 'chats' }
-  | { type: 'broadcasts' }
+  | { type: 'users' | 'chats' | 'broadcasts' }
   | { type: 'peer', peerId: string }
   | { type: 'topic', peerId: string, topMsgId: number }
 
-interface StoredNotificationSound extends JsonObject {
-  type: 'default' | 'none' | 'local' | 'ringtone'
-  title?: string
-  data?: string
-  id?: string
+type StoredSettings = JsonObject & { sound?: JsonValue, storiesSound?: JsonValue }
+type OverrideTarget = Extract<NotificationTarget, { type: 'peer' | 'topic' }>
+
+const SCALAR_KEYS = ['showPreviews', 'silent', 'muteUntil', 'storiesMuted', 'storiesHideSender'] as const
+const DEFAULT_SOUND: JsonValue = { _: 'notificationSoundDefault' }
+
+export function defineNotificationSettingsModels(ctx: Context): void {
+  ctx.model.extend('mtproto_notification_settings', {
+    id: 'string', platformSessionId: 'string', scope: 'text', settings: 'json', updatedAt: 'timestamp',
+  }, { primary: 'id', unique: [['platformSessionId', 'scope']], indexes: ['platformSessionId'] })
 }
 
-interface StoredNotificationSettings extends JsonObject {
-  showPreviews?: boolean
-  silent?: boolean
-  muteUntil?: number
-  sound?: StoredNotificationSound
-  storiesMuted?: boolean
-  storiesHideSender?: boolean
-  storiesSound?: StoredNotificationSound
-}
-
-/** Durable Telegram notification preferences shared by every auth key for one bridged account. */
 export class NotificationSettingsStore {
-  private readonly _cache = new Map<string, Promise<Map<string, StoredNotificationSettings>>>()
+  private readonly _cache = new Map<string, Promise<Map<string, StoredSettings>>>()
 
-  constructor(
-    private readonly _database: Database,
-    private readonly _autoMuteGroupChats = true,
-  ) {}
+  constructor(private readonly _db: Database, private readonly _autoMuteGroupChats = true) {}
 
   async get(platformSessionId: string, target: NotificationTarget): Promise<tl.RawPeerNotifySettings> {
     const stored = (await this._settings(platformSessionId)).get(settingScope(target))
-    return makePeerNotifySettings(stored ?? this._defaultSettings(target))
+    return makePeerNotifySettings(stored ?? this._defaults(target))
   }
 
   async update(
@@ -49,142 +39,81 @@ export class NotificationSettingsStore {
     settings: tl.TypeInputPeerNotifySettings,
   ): Promise<tl.RawPeerNotifySettings> {
     const stored = storeInputSettings(settings)
-    const id = settingId(platformSessionId, target)
+    const scope = settingScope(target)
+    const id = JSON.stringify([platformSessionId, scope])
     const cache = await this._settings(platformSessionId)
-    if (!Object.keys(stored).length) {
-      await this._database.remove('mtproto_notification_settings', { id })
-      cache.delete(settingScope(target))
+    const hasValues = Object.keys(stored).length > 0
+    if (hasValues) {
+      await this._db.upsert('mtproto_notification_settings', [{ id, platformSessionId, scope, settings: stored, updatedAt: new Date() }])
+      cache.set(scope, stored)
     } else {
-      await this._database.upsert('mtproto_notification_settings', [{
-        id,
-        platformSessionId,
-        scope: settingScope(target),
-        settings: stored,
-        updatedAt: new Date(),
-      }])
-      cache.set(settingScope(target), stored)
+      await this._db.remove('mtproto_notification_settings', { id })
+      cache.delete(scope)
     }
-    return makePeerNotifySettings(Object.keys(stored).length ? stored : this._defaultSettings(target))
+    return makePeerNotifySettings(hasValues ? stored : this._defaults(target))
   }
 
   async reset(platformSessionId: string): Promise<void> {
-    await this._database.remove('mtproto_notification_settings', { platformSessionId })
+    await this._db.remove('mtproto_notification_settings', { platformSessionId })
     this._cache.set(platformSessionId, Promise.resolve(new Map()))
   }
 
-  async listOverrides(platformSessionId: string): Promise<Array<{
-    target: Extract<NotificationTarget, { type: 'peer' | 'topic' }>
-    settings: tl.RawPeerNotifySettings
-  }>> {
-    const settings = await this._settings(platformSessionId)
-    return [...settings].flatMap(([scope, stored]) => {
+  async listOverrides(platformSessionId: string): Promise<Array<{ target: OverrideTarget, settings: tl.RawPeerNotifySettings }>> {
+    return [...await this._settings(platformSessionId)].flatMap(([scope, stored]) => {
       const target = parseOverrideScope(scope)
-      return target ? [{
-        target,
-        settings: makePeerNotifySettings(stored),
-      }] : []
+      return target ? [{ target, settings: makePeerNotifySettings(stored) }] : []
     })
   }
 
-  private _settings(platformSessionId: string): Promise<Map<string, StoredNotificationSettings>> {
+  private _settings(platformSessionId: string): Promise<Map<string, StoredSettings>> {
     let pending = this._cache.get(platformSessionId)
     if (!pending) {
-      pending = this._database.get('mtproto_notification_settings', { platformSessionId })
-        .then(rows => new Map(rows.map(row => [
-          row.scope,
-          row.settings as StoredNotificationSettings,
-        ])))
+      pending = this._db.get('mtproto_notification_settings', { platformSessionId })
+        .then((rows) => new Map(rows.map((row) => [row.scope, row.settings as StoredSettings])))
       this._cache.set(platformSessionId, pending)
-      pending.catch(() => {
-        if (this._cache.get(platformSessionId) === pending) this._cache.delete(platformSessionId)
-      })
+      pending.catch(() => { if (this._cache.get(platformSessionId) === pending) this._cache.delete(platformSessionId) })
     }
     return pending
   }
 
-  private _defaultSettings(target: NotificationTarget): StoredNotificationSettings {
+  private _defaults(target: NotificationTarget): StoredSettings {
     if (target.type === 'peer' || target.type === 'topic') return {}
     return {
-      showPreviews: true,
-      silent: false,
+      showPreviews: true, silent: false,
       muteUntil: target.type === 'chats' && this._autoMuteGroupChats ? MUTE_FOREVER : 0,
-      sound: { type: 'default' },
-      storiesMuted: false,
-      storiesHideSender: false,
-      storiesSound: { type: 'default' },
+      sound: DEFAULT_SOUND, storiesMuted: false, storiesHideSender: false, storiesSound: DEFAULT_SOUND,
     }
   }
 }
 
-function settingId(platformSessionId: string, target: NotificationTarget): string {
-  return JSON.stringify([platformSessionId, settingScope(target)])
-}
+const settingScope = (target: NotificationTarget): string =>
+  target.type === 'peer' ? `peer:${target.peerId}` : target.type === 'topic' ? `topic:${target.peerId}:${target.topMsgId}` : target.type
 
-function settingScope(target: NotificationTarget): string {
-  if (target.type === 'peer') return `peer:${target.peerId}`
-  if (target.type === 'topic') return `topic:${target.peerId}:${target.topMsgId}`
-  return target.type
-}
-
-function parseOverrideScope(
-  scope: string,
-): Extract<NotificationTarget, { type: 'peer' | 'topic' }> | undefined {
-  if (scope.startsWith('peer:')) return { type: 'peer', peerId: scope.slice('peer:'.length) }
+function parseOverrideScope(scope: string): OverrideTarget | undefined {
+  if (scope.startsWith('peer:')) return { type: 'peer', peerId: scope.slice(5) }
   if (!scope.startsWith('topic:')) return
-  const separator = scope.lastIndexOf(':')
-  const topMsgId = Number(scope.slice(separator + 1))
-  if (separator <= 'topic:'.length || !Number.isSafeInteger(topMsgId)) return
-  return { type: 'topic', peerId: scope.slice('topic:'.length, separator), topMsgId }
+  const sep = scope.lastIndexOf(':')
+  const topMsgId = Number(scope.slice(sep + 1))
+  return sep > 6 && Number.isSafeInteger(topMsgId) ? { type: 'topic', peerId: scope.slice(6, sep), topMsgId } : undefined
 }
 
-function storeInputSettings(settings: tl.TypeInputPeerNotifySettings): StoredNotificationSettings {
-  return {
-    ...(settings.showPreviews !== undefined ? { showPreviews: settings.showPreviews } : {}),
-    ...(settings.silent !== undefined ? { silent: settings.silent } : {}),
-    ...(settings.muteUntil !== undefined ? { muteUntil: settings.muteUntil } : {}),
-    ...(settings.sound !== undefined ? { sound: storeSound(settings.sound) } : {}),
-    ...(settings.storiesMuted !== undefined ? { storiesMuted: settings.storiesMuted } : {}),
-    ...(settings.storiesHideSender !== undefined ? { storiesHideSender: settings.storiesHideSender } : {}),
-    ...(settings.storiesSound !== undefined ? { storiesSound: storeSound(settings.storiesSound) } : {}),
-  }
+const encodeSound = (sound: tl.TypeNotificationSound): JsonValue =>
+  updateToJson(sound as unknown as tl.RawUpdates) as unknown as JsonValue
+const decodeSound = (sound: JsonValue): tl.TypeNotificationSound =>
+  updateFromJson(sound as unknown as Parameters<typeof updateFromJson>[0]) as unknown as tl.TypeNotificationSound
+
+function storeInputSettings(settings: tl.TypeInputPeerNotifySettings): StoredSettings {
+  const out: StoredSettings = {}
+  for (const key of SCALAR_KEYS) if (settings[key] !== undefined) out[key] = settings[key]
+  if (settings.sound !== undefined) out.sound = encodeSound(settings.sound)
+  if (settings.storiesSound !== undefined) out.storiesSound = encodeSound(settings.storiesSound)
+  return out
 }
 
-function storeSound(sound: tl.TypeNotificationSound): StoredNotificationSound {
-  if (sound._ === 'notificationSoundLocal') {
-    return { type: 'local', title: sound.title, data: sound.data }
-  }
-  if (sound._ === 'notificationSoundRingtone') {
-    return { type: 'ringtone', id: sound.id.toString() }
-  }
-  return { type: sound._ === 'notificationSoundNone' ? 'none' : 'default' }
-}
-
-function loadSound(sound: StoredNotificationSound): tl.TypeNotificationSound {
-  if (sound.type === 'none') return { _: 'notificationSoundNone' }
-  if (sound.type === 'local') {
-    return { _: 'notificationSoundLocal', title: sound.title ?? '', data: sound.data ?? '' }
-  }
-  if (sound.type === 'ringtone') {
-    return { _: 'notificationSoundRingtone', id: Long.fromString(sound.id ?? '0') }
-  }
-  return { _: 'notificationSoundDefault' }
-}
-
-function makePeerNotifySettings(settings: StoredNotificationSettings): tl.RawPeerNotifySettings {
-  const sound = settings.sound ? loadSound(settings.sound) : undefined
-  const storiesSound = settings.storiesSound ? loadSound(settings.storiesSound) : undefined
-  return {
-    _: 'peerNotifySettings',
-    ...(settings.showPreviews !== undefined ? { showPreviews: settings.showPreviews } : {}),
-    ...(settings.silent !== undefined ? { silent: settings.silent } : {}),
-    ...(settings.muteUntil !== undefined ? { muteUntil: settings.muteUntil } : {}),
-    ...(sound ? { iosSound: sound, androidSound: sound, otherSound: sound } : {}),
-    ...(settings.storiesMuted !== undefined ? { storiesMuted: settings.storiesMuted } : {}),
-    ...(settings.storiesHideSender !== undefined ? { storiesHideSender: settings.storiesHideSender } : {}),
-    ...(storiesSound ? {
-      storiesIosSound: storiesSound,
-      storiesAndroidSound: storiesSound,
-      storiesOtherSound: storiesSound,
-    } : {}),
-  }
+function makePeerNotifySettings(settings: StoredSettings): tl.RawPeerNotifySettings {
+  const out: Record<string, unknown> = { _: 'peerNotifySettings' }
+  for (const key of SCALAR_KEYS) if (settings[key] !== undefined) out[key] = settings[key]
+  if (settings.sound) out.iosSound = out.androidSound = out.otherSound = decodeSound(settings.sound)
+  if (settings.storiesSound) out.storiesIosSound = out.storiesAndroidSound = out.storiesOtherSound = decodeSound(settings.storiesSound)
+  return out as unknown as tl.RawPeerNotifySettings
 }

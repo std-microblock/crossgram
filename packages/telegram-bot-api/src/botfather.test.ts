@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
 import {
-  defineModels, IMPlatformService, MessageStore, PlatformRegistry, SystemPeerService, UpdateManager,
+  ACCOUNT_UPDATE_SCOPE, defineModels, IMPlatformService, MessageStore, SystemPeerService, UpdateManager,
   type IMEvent, type PlatformSession,
 } from '@mtproto-relay/bridge'
 import * as telegramBotApi from './index.js'
@@ -29,12 +29,9 @@ async function createFixture() {
     credentials: {}, metadata: {}, active: true, createdAt: new Date(),
   })
   const imPlatform = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
-  imPlatform.activateSession('static', platform, owner)
   const events: IMEvent[] = []
-  peers.attach(
-    async (_session, event) => { events.push(event) },
-  )
+  const peers = new SystemPeerService(ctx, async (_session, event) => { events.push(event) })
+  imPlatform.activateSession('static', platform, owner)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'stable-test-secret' })
   await api
   await peers.bootstrap(owner)
@@ -62,12 +59,12 @@ async function startBootstrapUpdate(active: boolean, virtualPhone?: string) {
     })
   }
   const imPlatform = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
   const store = new MessageStore(ctx.database)
-  const updates = new UpdateManager(
-    ctx.database, new PlatformRegistry([[owner.platformId, platform]]), store, () => 0,
-  )
-  peers.attach(async (eventSession, event) => {
+  imPlatform.register(platform, owner.platformId)
+  const updates = new UpdateManager({
+    database: ctx.database, platforms: imPlatform, store, updateStore: store.updateStore, sendUpdate: () => 0,
+  })
+  new SystemPeerService(ctx, async (eventSession, event) => {
     if (event.type === 'conversation') {
       await store.upsertConversation(eventSession, event.conversation)
       return
@@ -90,9 +87,9 @@ async function bootstrapPayload(active: boolean, virtualPhone?: string) {
   const fixture = await startBootstrapUpdate(active, virtualPhone)
   try {
     await vi.waitFor(async () => {
-      expect(await fixture.store.getUpdateDeliveriesAfter(owner.platformSessionId, 0)).toHaveLength(1)
+      expect(await fixture.store.updateStore.getAfter(owner.platformSessionId, ACCOUNT_UPDATE_SCOPE, 0, 100)).toHaveLength(1)
     })
-    return (await fixture.store.getUpdateDeliveriesAfter(owner.platformSessionId, 0))[0]?.payload
+    return (await fixture.store.updateStore.getAfter(owner.platformSessionId, ACCOUNT_UPDATE_SCOPE, 0, 100))[0]?.payload
   } finally {
     await fixture.stop()
   }
@@ -142,18 +139,19 @@ describe('BotRegistry and BotFather system peer', () => {
     const father = await peers.resolve(owner, telegramBotApi.BOT_FATHER_CONVERSATION_ID)
     if (!father) throw new Error('missing BotFather peer')
     expect(father.peer.conversation.metadata).toMatchObject({ bridgeOwned: true, localOnly: true, bot: true })
-    await peers.receive(owner, father, userMessage('/newbot'))
-    await peers.receive(owner, father, userMessage('My test bot'))
-    await peers.receive(owner, father, userMessage('my_test_bot'))
+    const send = (text: string) => father.provider.receive?.(owner, father.peer, userMessage(text), peers)
+    await send('/newbot')
+    await send('My test bot')
+    await send('my_test_bot')
     expect(await ctx.botRegistry.list(owner)).toMatchObject([{ username: 'my_test_bot' }])
     expect(await ctx.botRegistry.list(other)).toEqual([])
-    await peers.receive(owner, father, userMessage('/mybots'))
-    await peers.receive(owner, father, userMessage('/token my_test_bot'))
-    await peers.receive(owner, father, userMessage('/revoke my_test_bot'))
-    await peers.receive(owner, father, userMessage('/cancel'))
-    await peers.receive(owner, father, userMessage('/newbot'))
-    await peers.receive(owner, father, userMessage('Duplicate'))
-    await peers.receive(owner, father, userMessage('my_test_bot'))
+    await send('/mybots')
+    await send('/token my_test_bot')
+    await send('/revoke my_test_bot')
+    await send('/cancel')
+    await send('/newbot')
+    await send('Duplicate')
+    await send('my_test_bot')
     expect(await ctx.botRegistry.list(owner)).toHaveLength(1)
     const persistedText = events.filter((event): event is Extract<IMEvent, { type: 'message' }> => event.type === 'message')
       .map((event) => (event.message.content.parts[0] as { text?: string }).text ?? '').join('\n')

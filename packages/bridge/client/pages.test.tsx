@@ -94,7 +94,6 @@ function accountsData(): PlatformAccountDashboardData {
       },
     ],
     serverConfig,
-    loginTokenApprovalUrl: '/api/login-approval',
     updatedAt: 0,
   } as PlatformAccountDashboardData
 }
@@ -168,6 +167,32 @@ describe('platform accounts page', () => {
     fireEvent.click(getByText('Refresh accounts'))
     await waitFor(() =>
       expect(connection.rpc).toHaveBeenCalledWith('page', 'refresh', []),
+    )
+  })
+
+  it('approves a QR login link through the approveLoginToken entry RPC', async () => {
+    const token = btoa('y'.repeat(32))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+    const connection = fakeConnection('page', accountsData(), [
+      'approveLoginToken',
+    ])
+    const { container, getByText } = mount(
+      connection,
+      <AccountsPage entryId="page" path="/platform-accounts" />,
+    )
+    fireEvent.click(getByText('Approve QR login'))
+    const textarea = container.querySelector('textarea') ?? document.querySelector('textarea')!
+    fireEvent.change(textarea, {
+      target: { value: `tg://login?token=${token}&extra=1` },
+    })
+    fireEvent.click(getByText('Approve login'))
+    await waitFor(() =>
+      expect(connection.rpc).toHaveBeenCalledWith('page', 'approveLoginToken', [
+        'qq-main',
+        `tg://login?token=${token}`,
+      ]),
     )
   })
 })

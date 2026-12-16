@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import type { Context } from 'cordis'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
-import { startupRpcHandlers } from './startup.js'
+import type { RpcHandler, ServerRpcContext } from '@mtproto-relay/mtproto'
+import { registerRpcStubs, startupRpcHandlers } from './rpc-stubs.js'
 
 function roundTrip(object: tl.TlObject): tl.TlObject {
   const bytes = TlBinaryWriter.serializeObject(__tlWriterMap, object)
@@ -48,6 +50,30 @@ describe('post-login startup responses', () => {
       expect(bare.items).toEqual([])
       return
     }
-    expect(roundTrip(response)._).toBe(response._)
+    expect(roundTrip(response as tl.TlObject)._).toBe(response._)
+  })
+
+  it('registers help.getCountriesList once with the +888 CrossGram entry', async () => {
+    const handlers = new Map<string, RpcHandler[]>()
+    const ctx = {
+      mtproto: {
+        register: vi.fn((method: string, handler: RpcHandler) => {
+          const list = handlers.get(method) ?? []
+          list.push(handler)
+          handlers.set(method, list)
+          return () => {}
+        }),
+      },
+    } as unknown as Context
+    registerRpcStubs(ctx, vi.fn(), { dcId: 1 })
+    const list = handlers.get('help.getCountriesList') ?? []
+    expect(list).toHaveLength(1)
+    const response = await list[0]!({} as ServerRpcContext, {
+      _: 'help.getCountriesList', langCode: 'en', hash: 0,
+    })
+    expect(response).toMatchObject({
+      _: 'help.countriesList',
+      countries: [{ iso2: 'XD', countryCodes: [{ countryCode: '888' }] }],
+    })
   })
 })

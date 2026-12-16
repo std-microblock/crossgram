@@ -4,17 +4,34 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Long from 'long'
 import type { tl } from '@mtcute/core'
-import { DialogRpc } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry, PlatformSubscriptionManager } from './platform-manager.js'
+import type { PlatformLookup } from './platform-service.js'
+import { PlatformSubscriptionManager } from './platform-subscriptions.js'
 import { UpdateManager } from './update-manager.js'
 import type { IMEvent, IMPlatform, IMRequest, IMRequestAction, PlatformSession } from './platform.js'
 import {
-  createRequestResolver, REQUEST_ACCEPT_CALLBACK_DATA, REQUEST_INBOX_CONVERSATION_ID, REQUEST_REJECT_CALLBACK_DATA,
-  RequestInboxSystemPeerProvider, requestInboxConversation, requestInboxMessage, requestTimestamp,
+  isLocalOnlyConversation, REQUEST_ACCEPT_CALLBACK_DATA, REQUEST_INBOX_CONVERSATION_ID,
+  REQUEST_REJECT_CALLBACK_DATA, REQUEST_RESOLVE_ERROR_MESSAGES,
+  RequestInboxSystemPeerProvider, requestInboxMessage, requestTimestamp,
 } from './request-inbox.js'
 import { SystemPeerCallbackError, SystemPeerService } from './system-peer.js'
+
+const resolverFor = (platform: IMPlatform) =>
+  async (activeSession: PlatformSession, requestId: string, action: IMRequestAction): Promise<IMRequest> => {
+    if (!platform.resolveRequest) throw new SystemPeerCallbackError('REQUEST_RESOLVE_UNAVAILABLE')
+    return platform.resolveRequest(activeSession, requestId, action)
+  }
+
+const lookupFor = (platformId: string, platform: IMPlatform): PlatformLookup => ({
+  get: (id) => id === platformId ? platform : undefined,
+  require: (id) => {
+    if (id !== platformId) throw new Error(`missing platform ${id}`)
+    return platform
+  },
+})
 
 const session: PlatformSession = {
   platformSessionId: 'request-rpc-session', platformId: 'request-rpc', userId: 'self', credentials: {}, metadata: {},
@@ -65,9 +82,10 @@ async function createRequestRpc(
     async markRead(...args: any[]) { return mutations.markRead(...args) },
     resolveRequest, getMessage, getHistory, getUser, getConversation, clickInlineButton,
   }
-  const store = new MessageStore(ctx.database)
+  const updateStore = new MemoryUpdateStore()
+  const store = new MessageStore(ctx.database, undefined, updateStore)
   let failLocalDelivery = options.failLocalDeliveryOnce ?? false
-  const peers = new SystemPeerService(ctx)
+  const localEvents: IMEvent[] = []
   const deliver = async (_session: PlatformSession, event: IMEvent) => {
     if (failLocalDelivery) {
       failLocalDelivery = false
@@ -76,12 +94,10 @@ async function createRequestRpc(
     localEvents.push(event)
     if (event.type === 'request') await store.ingestRequest(session, event.request)
   }
-  const localEvents: IMEvent[] = []
-  peers.attach(deliver)
-  const registry = new PlatformRegistry([[session.platformId, platform]])
+  const peers = new SystemPeerService(ctx, deliver)
   peers.register(new RequestInboxSystemPeerProvider(
     store,
-    createRequestResolver(registry),
+    resolverFor(platform),
     async (requestSession, request) => { await peers.emit(requestSession, { type: 'request', request, delivery: 'recovery' }) },
     options.onError,
   ))
@@ -97,7 +113,7 @@ async function createRequestRpc(
     const localEvents: IMEvent[] = []
     return { rpc: createRpc(localEvents), localEvents }
   }
-  return { rpc, createSiblingRpc, peers, platform, database: ctx.database, store, resolveRequest, localEvents, getMessage, getHistory, getUser, getConversation, clickInlineButton, mutations }
+  return { rpc, createSiblingRpc, peers, platform, database: ctx.database, store, updateStore, resolveRequest, localEvents, getMessage, getHistory, getUser, getConversation, clickInlineButton, mutations }
 }
 
 async function seedPendingRequest(store: MessageStore): Promise<IMRequest> {
@@ -175,43 +191,37 @@ describe('request inbox timestamps', () => {
     }).timestamp).toBe(1_710_000_000)
   })
 
-  it('labels QQ-filtered friend requests with QQ’s original reason', () => {
-    const message = requestInboxMessage({
+  it('renders generic request details and requester displayId without platform-specific metadata', () => {
+    const friend = requestInboxMessage({
       id: 'filtered-request', kind: 'friend', state: 'pending',
       requester: { id: 'alice', firstName: 'Alice' },
-      metadata: { qqRequestSource: 'doubt', qqRequestReason: '疑似营销账号' },
+      details: ['已过滤', '风险提示：疑似营销账号'],
     })
-    expect(message.content.parts).toEqual([{
+    expect(friend.content.parts).toEqual([{
       type: 'text',
-      text: '好友申请\n申请人：Alice\nQQ 已过滤\n风险提示：疑似营销账号\n验证信息：无\n状态：待处理',
+      text: '好友申请\n申请人：Alice\n已过滤\n风险提示：疑似营销账号\n验证信息：无\n状态：待处理',
       entities: [{ type: 'mention', offset: 9, length: 5, userId: 'alice' }],
     }])
-  })
 
-  it('shows the requester QQ level with crown/sun/moon/star icons on group-join requests', () => {
-    const message = requestInboxMessage({
+    const groupJoin = requestInboxMessage({
       id: 'leveled-request', kind: 'group-join', state: 'pending',
-      requester: { id: 'bob', firstName: 'Bob', metadata: { qq: '1234567' } },
+      requester: { id: 'bob', firstName: 'Bob', displayId: '1234567' },
       group: { id: '123456', kind: 'group', title: 'Group' },
-      metadata: { qqRequesterLevel: 58 },
+      details: ['等级：58'],
     })
-    expect(message.content.parts).toEqual([{
+    expect(groupJoin.content.parts).toEqual([{
       type: 'text',
-      text: '入群申请\n申请人：Bob (1234567)\n目标群：Group (123456)\nQQ 等级：58（☀️☀️☀️🌙🌙⭐⭐）\n验证信息：无\n状态：待处理',
+      text: '入群申请\n申请人：Bob (1234567)\n目标群：Group (123456)\n等级：58\n验证信息：无\n状态：待处理',
       entities: [{ type: 'mention', offset: 9, length: 3, userId: 'bob' }],
     }])
   })
 
-  it.each(['', '   '])('keeps the filtered label but omits blank QQ reasons', (qqRequestReason) => {
-    const message = requestInboxMessage({
-      id: 'filtered-blank-reason', kind: 'friend', state: 'pending',
-      requester: { id: 'alice', firstName: 'Alice' },
-      metadata: { qqRequestSource: 'doubt', qqRequestReason },
-    })
-    expect(message.content.parts).toEqual([{
-      type: 'text', text: '好友申请\n申请人：Alice\nQQ 已过滤\n验证信息：无\n状态：待处理',
-      entities: [{ type: 'mention', offset: 9, length: 5, userId: 'alice' }],
-    }])
+  it('requires metadata.localOnly for isLocalOnlyConversation and exports all 4 resolve error messages', () => {
+    expect(isLocalOnlyConversation({ id: 'x', kind: 'direct', title: 'X', metadata: { localOnly: true } })).toBe(true)
+    expect(isLocalOnlyConversation({ id: 'x', kind: 'direct', title: 'X', metadata: { bridgeOwned: true, requestInbox: true } })).toBe(false)
+    expect(Object.keys(REQUEST_RESOLVE_ERROR_MESSAGES).sort()).toEqual([
+      'REQUEST_ID_INVALID', 'REQUEST_RESOLVE_FAILED', 'REQUEST_RESOLVE_UNAVAILABLE', 'REQUEST_STATE_CONFLICT',
+    ])
   })
 })
 
@@ -506,39 +516,6 @@ describe('request inbox callbacks', () => {
     expect(error).toBe(originalError)
   })
 
-  it('invokes the platform resolver with its original receiver', async () => {
-    const accepted: IMRequest = {
-      id: 'opaque/request id', kind: 'friend', state: 'accepted', createdAt: 100,
-      requester: { id: 'alice', firstName: 'Alice' },
-    }
-    // A class-style implementation reads state through `this`, so a detached
-    // method would crash before returning the resolved request.
-    let receivedThis: unknown = 'unset'
-    const platform = {
-      capabilities: undefined,
-      async resolveRequest(this: unknown, _requestSession: PlatformSession, _requestId: string, action: IMRequestAction) {
-        receivedThis = this
-        expect(action).toBe('accept')
-        return accepted
-      },
-    } as unknown as IMPlatform
-    const registry = new PlatformRegistry([[session.platformId, platform]])
-    const provider = new RequestInboxSystemPeerProvider(
-      {
-        getRequest: vi.fn(async () => ({ ...accepted, state: 'pending' })),
-        ingestRequest: vi.fn(async () => ({ request: accepted })),
-      } as any,
-      createRequestResolver(registry),
-      async () => {},
-    )
-    const answer = await provider.callback(session, { id: REQUEST_INBOX_CONVERSATION_ID, conversation: requestInboxConversation() }, {
-      message: requestInboxMessage({ ...accepted, state: 'pending' }),
-      data: REQUEST_ACCEPT_CALLBACK_DATA,
-    })
-    expect(answer).toMatchObject({ message: '请求已处理' })
-    expect(receivedThis).toBe(platform)
-  })
-
   it('retries terminal recovery after local delivery fails without resolving again', async () => {
     const accepted: IMRequest = {
       id: 'opaque/request id', kind: 'friend', state: 'accepted', createdAt: 100,
@@ -570,33 +547,35 @@ describe('request inbox callbacks', () => {
       requester: { id: 'alice', firstName: 'Alice' },
     }
     const resolveRequest = vi.fn<NonNullable<IMPlatform['resolveRequest']>>(async () => accepted)
-    const { platform, database, store } = await createRequestRpc(resolveRequest)
+    const { platform, database, store, updateStore } = await createRequestRpc(resolveRequest)
     await database.create('mtproto_auth_binding', {
       authKeyId: '0011223344556677', platformId: session.platformId, platformSessionId: session.platformSessionId,
     })
-    const registry = new PlatformRegistry([[session.platformId, platform]])
+    const platforms = lookupFor(session.platformId, platform)
     const updates: unknown[] = []
     let failFirstSend = true
-    const updateManager = new UpdateManager(database, registry, store, (_authKeyId, update) => {
-      if (failFirstSend) {
-        failFirstSend = false
-        throw new Error('simulated socket failure')
-      }
-      updates.push(update)
-      return 1
+    const updateManager = new UpdateManager({
+      database, platforms, store, updateStore,
+      sendUpdate: (_authKeyId, update) => {
+        if (failFirstSend) {
+          failFirstSend = false
+          throw new Error('simulated socket failure')
+        }
+        updates.push(update)
+        return 1
+      },
     })
-    const subscriptions = new PlatformSubscriptionManager(
-      database, registry, store, undefined,
-      (eventSession, committed, options) => updateManager.publish(eventSession, committed, options),
-    )
+    const subscriptions = new PlatformSubscriptionManager(database, platforms, store, {
+      onCommit: (eventSession, committed, options) => updateManager.publish(eventSession, committed, options),
+    })
     await subscriptions.ensure(session)
-    const peers = new SystemPeerService(new Context())
-    peers.attach(
+    const peers = new SystemPeerService(
+      new Context(),
       (eventSession, event, options) => subscriptions.ingestLocalEvent(eventSession, event, options),
     )
     peers.register(new RequestInboxSystemPeerProvider(
       store,
-      createRequestResolver(registry),
+      resolverFor(platform),
       async (requestSession, request) => { await peers.emit(requestSession, { type: 'request', request, delivery: 'recovery' }) },
     ))
     const rpc = new DialogRpc(platform, session, store, {
@@ -659,44 +638,6 @@ describe('request inbox callbacks', () => {
     expect(resolveRequest).not.toHaveBeenCalled()
     expect(getMessage).not.toHaveBeenCalled()
     expect(clickInlineButton).not.toHaveBeenCalled()
-  })
-
-  it('rejects a resolver response with the opposite terminal state', async () => {
-    const resolveRequest = vi.fn<NonNullable<IMPlatform['resolveRequest']>>(async () => ({
-      id: 'opaque/request id', kind: 'friend', state: 'rejected', createdAt: 100,
-      requester: { id: 'alice', firstName: 'Alice' },
-    }))
-    const { rpc, store } = await createRequestRpc(resolveRequest)
-    await seedPendingRequest(store)
-    const target = await inboxCallbackTarget(rpc, store)
-
-    await expect(rpc.getBotCallbackAnswer({
-      _: 'messages.getBotCallbackAnswer', ...target, data: Buffer.from(REQUEST_ACCEPT_CALLBACK_DATA), game: false,
-    })).resolves.toEqual({ _: 'messages.botCallbackAnswer', alert: true, message: '请求处理或状态同步失败，请稍后重试或在 QQ 中确认。', cacheTime: 0 })
-  })
-
-  it.each<[string, IMRequest]>([
-    ['a different request ID', {
-      id: 'other/request', kind: 'friend', state: 'accepted', createdAt: 100,
-      requester: { id: 'alice', firstName: 'Alice' },
-    }],
-    ['a different request kind', {
-      id: 'opaque/request id', kind: 'group-join', state: 'accepted', createdAt: 100,
-      requester: { id: 'alice', firstName: 'Alice' },
-    }],
-  ])('rejects a resolver response with %s without persisting it', async (_label, response) => {
-    const resolveRequest = vi.fn<NonNullable<IMPlatform['resolveRequest']>>(async () => response)
-    const { rpc, store, localEvents } = await createRequestRpc(resolveRequest)
-    await seedPendingRequest(store)
-    const target = await inboxCallbackTarget(rpc, store)
-
-    await expect(rpc.getBotCallbackAnswer({
-      _: 'messages.getBotCallbackAnswer', ...target, data: Buffer.from(REQUEST_ACCEPT_CALLBACK_DATA), game: false,
-    })).resolves.toEqual({ _: 'messages.botCallbackAnswer', alert: true, message: '请求处理或状态同步失败，请稍后重试或在 QQ 中确认。', cacheTime: 0 })
-
-    await expect(store.getRequest(session.platformSessionId, 'opaque/request id'))
-      .resolves.toMatchObject({ id: 'opaque/request id', kind: 'friend', state: 'pending' })
-    expect(localEvents).toEqual([])
   })
 
   it('rejects a resolver response that leaves a request pending', async () => {

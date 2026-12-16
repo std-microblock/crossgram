@@ -8,7 +8,6 @@ import {
   parseTelegramLoginUrl,
   remainingSeconds,
   safeImageURL,
-  sameOriginPath,
   serializeServerConfig,
 } from './bridge-model.js'
 afterEach(() => vi.restoreAllMocks())
@@ -34,14 +33,12 @@ describe('bridge dashboard input boundaries', () => {
     ])
       expect(parseTelegramLoginUrl(url)).toBeUndefined()
   })
-  it('never turns unsafe bot/image values into executable URLs or sends credentials across origins', () => {
+  it('never turns unsafe bot/image values into executable URLs', () => {
     expect(botLink('crossgram_bot')).toBe('https://t.me/crossgram_bot')
     for (const username of ['evil/path', 'me?x=1', 'javascript:alert(1)', ''])
       expect(botLink(username)).toBeUndefined()
     expect(safeImageURL('javascript:alert(1)')).toBeUndefined()
     expect(safeImageURL('/avatar.png')).toContain('/avatar.png')
-    expect(() => sameOriginPath('https://other.invalid/api')).toThrow('unsafe')
-    expect(sameOriginPath('/api/approve')).toContain('/api/approve')
   })
   it('formats virtual phones and never treats expired codes as valid', () => {
     expect(formatPhone('+888123456789')).toBe('+888 123 456 789')

@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Timer from '@cordisjs/plugin-timer'
 import Long from 'long'
 import type { tl } from '@mtcute/core'
 import { defineModels } from './models.js'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import type { IMMessageInput, IMPlatform } from './platform.js'
 import {
@@ -19,9 +20,9 @@ afterEach(async () => {
   await Promise.all(disposals.splice(0).map((dispose) => dispose()))
 })
 
-async function createDatabase() {
+async function createEnv() {
   const ctx = new Context()
-  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+  const fibers = [ctx.plugin(Timer), ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
   await Promise.all(fibers)
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
@@ -29,7 +30,7 @@ async function createDatabase() {
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return ctx.database
+  return { ctx, database: ctx.database }
 }
 
 function nowSeconds(): number {
@@ -69,7 +70,7 @@ function recordingScheduler(): { armed: ArmedTimer[], schedule: (dueMs: number, 
 
 describe('scheduled message store', () => {
   it('creates a message and its scheduling state in one row pair', async () => {
-    const database = await createDatabase()
+    const { database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const created = await createDue(store, { dueAt: 1_800_000_000 })
     expect(created).toMatchObject({
@@ -85,23 +86,49 @@ describe('scheduled message store', () => {
   })
 
   it('cancels a pending message and hides it from the list', async () => {
-    const database = await createDatabase()
+    const { database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const created = await createDue(store)
     expect(await store.cancel('session', 'peer', created.tlMessageId)).toBe(true)
     expect(await store.list('session', 'peer')).toHaveLength(0)
     expect(await store.cancel('session', 'peer', created.tlMessageId)).toBe(false)
   })
+
+  it('uses now in nextPending to include expired leases and ignore active ones', async () => {
+    const { database } = await createEnv()
+    const store = new ScheduledMessageStore(database)
+    const active = await createDue(store, { dueAt: 100, tlMessageId: 1, randomId: 'r1' })
+    const expired = await createDue(store, { dueAt: 100, tlMessageId: 2, randomId: 'r2' })
+    await database.set('mtproto_scheduled_state', { messageId: active.id }, { status: 'sending', leaseOwner: 'a', leaseUntil: 500 })
+    await database.set('mtproto_scheduled_state', { messageId: expired.id }, { status: 'sending', leaseOwner: 'b', leaseUntil: 200 })
+
+    expect(await store.nextPending(150)).toBeUndefined()
+    expect((await store.nextPending(250))?.id).toBe(expired.id)
+    expect((await store.nextPending(600))?.id).toBe(expired.id)
+  })
+
+  it('scopes list and byTlIds to the requested session and conversation', async () => {
+    const { database } = await createEnv()
+    const store = new ScheduledMessageStore(database)
+    await createDue(store, { tlMessageId: 1, randomId: 's1' })
+    await store.create({
+      platformSessionId: 'other-session', platformConversationId: 'peer', conversationKind: 'direct',
+      tlMessageId: 1, text: 'other', dueAt: nowSeconds() + 60, randomId: 's2',
+    })
+    expect((await store.list('session', 'peer')).map((r) => r.text)).toEqual(['later'])
+    expect((await store.byTlIds('session', 'peer', [1, 99])).map((r) => r.text)).toEqual(['later'])
+    expect(await store.byTlIds('session', 'peer', [])).toEqual([])
+  })
 })
 
 describe('scheduled message dispatcher', () => {
   it('sends a due message and marks it sent', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const message = await createDue(store, { dueAt: nowSeconds() - 5 })
     const sent: number[] = []
     const timer = recordingScheduler()
-    const dispatcher = new ScheduledMessageDispatcher(store, async (row) => {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async (row) => {
       sent.push(row.tlMessageId)
       return 900
     }, { schedule: timer.schedule })
@@ -115,14 +142,14 @@ describe('scheduled message dispatcher', () => {
   })
 
   it('recovers a message whose sender crashed with an expired lease', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const message = await createDue(store, { dueAt: nowSeconds() - 60 })
     await database.set('mtproto_scheduled_state', { messageId: message.id }, {
       status: 'sending', leaseOwner: 'crashed', leaseUntil: nowSeconds() - 30,
     })
     const sent: number[] = []
-    const dispatcher = new ScheduledMessageDispatcher(store, async (row) => {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async (row) => {
       sent.push(row.tlMessageId)
       return 1
     }, { schedule: recordingScheduler().schedule })
@@ -133,7 +160,7 @@ describe('scheduled message dispatcher', () => {
   })
 
   it('sends once when two dispatchers race for the same row', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     await createDue(store, { dueAt: nowSeconds() - 5 })
     let sends = 0
@@ -142,10 +169,10 @@ describe('scheduled message dispatcher', () => {
       await new Promise((resolve) => setTimeout(resolve, 10))
       return 7
     }
-    const first = new ScheduledMessageDispatcher(store, send, {
+    const first = new ScheduledMessageDispatcher(ctx, store, send, {
       owner: 'first', schedule: recordingScheduler().schedule,
     })
-    const second = new ScheduledMessageDispatcher(store, send, {
+    const second = new ScheduledMessageDispatcher(ctx, store, send, {
       owner: 'second', schedule: recordingScheduler().schedule,
     })
     await Promise.all([first.sweep(), second.sweep()])
@@ -155,12 +182,12 @@ describe('scheduled message dispatcher', () => {
   })
 
   it('does not send a cancelled message', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const message = await createDue(store, { dueAt: nowSeconds() - 5 })
     await store.cancel('session', 'peer', message.tlMessageId)
     let sends = 0
-    const dispatcher = new ScheduledMessageDispatcher(store, async () => {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async () => {
       sends++
       return 1
     }, { schedule: recordingScheduler().schedule })
@@ -171,10 +198,10 @@ describe('scheduled message dispatcher', () => {
   })
 
   it('keeps the current timer when a later message is added', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const timer = recordingScheduler()
-    const dispatcher = new ScheduledMessageDispatcher(store, async () => 1, {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async () => 1, {
       schedule: timer.schedule,
     })
     await createDue(store, { dueAt: nowSeconds() + 120, tlMessageId: 10, randomId: '10' })
@@ -192,10 +219,10 @@ describe('scheduled message dispatcher', () => {
   })
 
   it('parks a message after repeated send failures', async () => {
-    const database = await createDatabase()
+    const { ctx, database } = await createEnv()
     const store = new ScheduledMessageStore(database)
     const message = await createDue(store, { dueAt: nowSeconds() - 5 })
-    const dispatcher = new ScheduledMessageDispatcher(store, async () => {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async () => {
       throw new Error('platform offline')
     }, { schedule: recordingScheduler().schedule })
     await dispatcher.start()
@@ -210,6 +237,19 @@ describe('scheduled message dispatcher', () => {
     expect(state.lastError).toBe('platform offline')
     dispatcher.stop()
   })
+
+  it('does not arm a timer if stop is called while start is awaiting the database', async () => {
+    const { ctx, database } = await createEnv()
+    const store = new ScheduledMessageStore(database)
+    const gate = Promise.withResolvers<number>()
+    store.requeueExpired = () => gate.promise
+    const dispatcher = new ScheduledMessageDispatcher(ctx, store, async () => 1, { fallbackMs: 10_000 })
+    const starting = dispatcher.start()
+    dispatcher.stop()
+    gate.resolve(0)
+    await starting
+    expect(ctx.fiber.getEffects().some((effect) => effect.label === 'ctx.timeout()')).toBe(false)
+  })
 })
 
 describe('scheduled timer cap', () => {
@@ -223,7 +263,7 @@ describe('scheduled timer cap', () => {
 })
 
 async function createRpcFixture(platformSessionId: string) {
-  const database = await createDatabase()
+  const { ctx, database } = await createEnv()
   const store = new MessageStore(database)
   const scheduled = new ScheduledMessageStore(database)
   const session = {
@@ -278,7 +318,7 @@ async function createRpcFixture(platformSessionId: string) {
     })
     return ('messages' in listed ? listed.messages : []) as tl.RawMessage[]
   }
-  return { database, scheduled, session, sent, control, rpc, peer, listScheduled }
+  return { ctx, database, scheduled, session, sent, control, rpc, peer, listScheduled }
 }
 
 describe('scheduled message RPCs', () => {
@@ -373,7 +413,7 @@ describe('scheduled message RPCs', () => {
   })
 
   it('leaves nothing for the dispatcher after sending now', async () => {
-    const { scheduled, session, sent, rpc, peer, listScheduled } = await createRpcFixture('rpc-session-sent')
+    const { ctx, scheduled, session, sent, rpc, peer, listScheduled } = await createRpcFixture('rpc-session-sent')
     await rpc.sendMessage({
       _: 'messages.sendMessage', peer, message: 'only once',
       randomId: Long.fromNumber(102), scheduleDate: nowSeconds() + 1,
@@ -390,7 +430,7 @@ describe('scheduled message RPCs', () => {
     expect(await scheduled.get(row.id)).toMatchObject({ status: 'sent' })
 
     const dispatched: ScheduledMessage[] = []
-    const dispatcher = new ScheduledMessageDispatcher(scheduled, async (message) => {
+    const dispatcher = new ScheduledMessageDispatcher(ctx, scheduled, async (message) => {
       dispatched.push(message)
       return 1
     }, { now: () => (nowSeconds() + 10) * 1_000, schedule: recordingScheduler().schedule })

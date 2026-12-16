@@ -109,27 +109,26 @@ describe('QQ Flash Transfer bot E2E', () => {
 
     const ctx = new Context()
     const platforms = new IMPlatformService(ctx)
-    const peers = new SystemPeerService(ctx)
-    peers.attach(async () => ({} as never))
+    const peers = new SystemPeerService(ctx, async () => ({} as never))
     const platform = new QQNTPlatform({ endpoint: `http://127.0.0.1:${address.port}` })
     platforms.activateSession('qqnt', platform, session)
     const plugin = ctx.plugin(bot)
     await plugin
     const resolution = await peers.resolve(session, bot.QQ_FLASH_TRANSFER_CONVERSATION_ID)
     if (!resolution) throw new Error('missing QQ Flash Transfer bot')
-    const preparation = await peers.prepareMediaUpload(session, resolution, {
+    const preparation = await resolution.provider.prepareMediaUpload?.(session, resolution.peer, {
       kind: 'file', name: 'telegram.bin', size: bytes.length, hashes,
-    })
+    }, peers)
     if (!preparation?.sink) throw new Error('missing direct upload sink')
 
     await preparation.sink.write(bytes.subarray(0, 8))
     expect(Buffer.concat(highwayBodies)).toEqual(bytes.subarray(0, 8))
     await preparation.sink.write(bytes.subarray(8))
     await preparation.sink.complete()
-    await peers.receive(session, resolution, {
+    await resolution.provider.receive?.(session, resolution.peer, {
       id: 'out', conversationId: resolution.peer.id, senderId: 'self', timestamp: 1, outgoing: true,
       content: { parts: [] },
-    }, { parts: [{ type: 'media', media: preparation.media }] })
+    }, peers, { parts: [{ type: 'media', media: preparation.media }] })
 
     expect(Buffer.concat(highwayBodies)).toEqual(bytes)
     expect(flashManifest).toEqual({
@@ -161,9 +160,8 @@ describe('QQ Flash Transfer bot E2E', () => {
 
     const ctx = new Context()
     const platforms = new IMPlatformService(ctx)
-    const peers = new SystemPeerService(ctx)
     const events: IMEvent[] = []
-    peers.attach(async (_session, event) => { events.push(event); return {} as never })
+    const peers = new SystemPeerService(ctx, async (_session, event) => { events.push(event); return {} as never })
     const platform = new QQNTPlatform({ endpoint: `http://127.0.0.1:${address.port}` })
     platforms.activateSession('qqnt', platform, session)
     const plugin = ctx.plugin(bot)
@@ -181,7 +179,7 @@ describe('QQ Flash Transfer bot E2E', () => {
       content: { parts: [] },
     }
 
-    await peers.receive(session, resolution, outgoing, input)
+    await resolution.provider.receive?.(session, resolution.peer, outgoing, peers, input)
 
     expect(manifest).toEqual({
       name: 'telegram.bin', framing: 'length-prefixed-v1',

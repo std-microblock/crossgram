@@ -7,9 +7,9 @@ import { defineModels } from './models.js'
 import type {
   IMPlatform, IMReactionContext, IMReactionDefinition, IMReactionResource, PlatformSession,
 } from './platform.js'
-import {
-  customReactionDocumentId, legacyInlineCustomEmojiDocumentId, ReactionRpc,
-} from './reaction-rpc.js'
+import { customReactionDocumentId, ReactionRpc } from './reaction-rpc.js'
+
+const unusedDatabase = {} as Database
 
 const session: PlatformSession = {
   platformSessionId: 'reaction-session', platformId: 'test', userId: 'self', credentials: {}, metadata: {},
@@ -58,14 +58,14 @@ function fixture(format: 'static' | 'video') {
       yield bytes.subarray(start, start + (options.limit ?? bytes.length))
     },
   } as unknown as IMPlatform
-  const rpc = new ReactionRpc(platform, session)
+  const rpc = new ReactionRpc(platform, session, unusedDatabase)
   const reaction = rpc.toTlReaction('group', context.available[0]!)
   if (reaction._ !== 'reactionCustomEmoji') throw new Error('expected custom reaction')
   return { rpc, documentId: reaction.documentId, resource, bytes }
 }
 
 describe('ReactionRpc', () => {
-  it('resolves an inline custom emoji document under its legacy per-conversation id', async () => {
+  it('resolves an inline custom emoji document under its canonical document id', async () => {
     const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47])
     const resource: IMReactionResource = {
       version: 7, format: 'static', mimeType: 'image/png', width: 128, height: 128,
@@ -86,22 +86,43 @@ describe('ReactionRpc', () => {
         yield bytes.subarray(start, start + (options.limit ?? bytes.length))
       },
     } as unknown as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
 
     const documentId = rpc.registerInlineCustomEmoji('group', definition)
     expect(documentId).toBe(customReactionDocumentId(session.platformSessionId, definition))
-    const legacyId = legacyInlineCustomEmojiDocumentId(session.platformSessionId, 'group', definition)
-    expect(legacyId).not.toBe(documentId)
 
-    const [document] = rpc.getCustomEmojiDocuments([Long.fromNumber(legacyId)])
+    const [document] = rpc.getCustomEmojiDocuments([Long.fromNumber(documentId!)])
     expect(document).toMatchObject({
-      id: Long.fromNumber(legacyId), size: bytes.length, mimeType: 'image/png',
+      id: Long.fromNumber(documentId!), size: bytes.length, mimeType: 'image/png',
     })
-    const file = await rpc.getFile(legacyId, 0, bytes.length)
+    const file = await rpc.getFile(documentId!, 0, bytes.length)
     expect(file?.bytes).toEqual(bytes)
-    expect(rpc.resolveCustomEmoji(legacyId)).toMatchObject({ key: '1:14' })
-    // The retired id is an alias of the face, not a second emoji in the set.
+    expect(rpc.resolveCustomEmoji(documentId!)).toMatchObject({ key: '1:14' })
     expect(rpc.getEmojiStickers().sets[0]).toMatchObject({ count: 1 })
+  })
+
+  it('rejects getStickerSet with STICKERSET_INVALID when the reaction set is empty', () => {
+    const platform = { capabilities: {} } as IMPlatform
+    const seeded = new ReactionRpc(platform, session, unusedDatabase)
+    seeded.registerInlineCustomEmoji('group', {
+      key: '1:14',
+      presentation: {
+        type: 'custom', alt: '🙂',
+        resource: { version: 1, format: 'static', mimeType: 'image/png', width: 64, height: 64 },
+      },
+    })
+    const setId = seeded.getEmojiStickers().sets[0]!.id
+    const empty = new ReactionRpc(platform, session, unusedDatabase)
+    expect(() => empty.getStickerSet({
+      _: 'messages.getStickerSet',
+      stickerset: { _: 'inputStickerSetID', id: setId, accessHash: setId },
+      hash: 0,
+    })).toThrowError(/STICKERSET_INVALID/)
+    expect(empty.getStickerSet({
+      _: 'messages.getStickerSet',
+      stickerset: { _: 'inputStickerSetID', id: Long.fromNumber(999_999), accessHash: Long.ZERO },
+      hash: 0,
+    })).toBeUndefined()
   })
 
   it('orders top and recent reactions by the latest successful selection and persists the order', async () => {
@@ -113,7 +134,7 @@ describe('ReactionRpc', () => {
     const laugh = {
       key: 'laugh', presentation: { type: 'emoji' as const, emoticon: '😂' },
     }
-    const rpc = new ReactionRpc(platform, session, 1, database)
+    const rpc = new ReactionRpc(platform, session, database)
 
     await rpc.markUsed('group', [fire])
     await rpc.markUsed('group', [laugh])
@@ -134,7 +155,7 @@ describe('ReactionRpc', () => {
       ],
     })
 
-    const resumed = new ReactionRpc(platform, session, 1, database)
+    const resumed = new ReactionRpc(platform, session, database)
     await expect(resumed.recentReactions(1)).resolves.toMatchObject({
       reactions: [{ _: 'reactionEmoji', emoticon: '😂' }],
     })
@@ -152,7 +173,7 @@ describe('ReactionRpc', () => {
     const platform = { capabilities: {} } as IMPlatform
     const fire = { key: 'fire', presentation: { type: 'emoji' as const, emoticon: '🔥' } }
     const laugh = { key: 'laugh', presentation: { type: 'emoji' as const, emoticon: '😂' } }
-    const rpc = new ReactionRpc(platform, session, 1, database)
+    const rpc = new ReactionRpc(platform, session, database)
 
     // 双击快速回应不带 add_to_recent：不新增条目。
     await expect(rpc.markUsed('group', [laugh], { append: false })).resolves.toBe(false)
@@ -184,10 +205,10 @@ describe('ReactionRpc', () => {
     const fire = {
       key: 'fire', presentation: { type: 'emoji' as const, emoticon: '🔥' },
     }
-    const first = new ReactionRpc(platform, session, 1, database)
+    const first = new ReactionRpc(platform, session, database)
     const second = new ReactionRpc(platform, {
       ...session, platformSessionId: 'other-reaction-session',
-    }, 1, database)
+    }, database)
 
     await first.markUsed('group', [fire])
     await expect(second.recentReactions(100)).resolves.toMatchObject({ reactions: [] })
@@ -201,7 +222,7 @@ describe('ReactionRpc', () => {
 
   it('preserves the selected reaction order used by Android bubble sorting', () => {
     const platform = { capabilities: { reactions: { actorList: false } } } as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
     const context: IMReactionContext = {
       available: [
         { key: 'old', presentation: { type: 'emoji', emoticon: '👍' } },
@@ -224,7 +245,7 @@ describe('ReactionRpc', () => {
 
   it('bounds message reaction previews to Telegram Androids three visible actors', () => {
     const platform = { capabilities: { reactions: { actorList: true } } } as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
     const context: IMReactionContext = {
       available: [{ key: 'like', presentation: { type: 'emoji', emoticon: '👍' } }],
       reactions: [{
@@ -262,7 +283,7 @@ describe('ReactionRpc', () => {
 
   it('deduplicates the same platform reaction registered through many conversations', () => {
     const platform = { capabilities: {} } as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
     const definition: IMReactionContext['available'][number] = {
       key: 'platform:shared',
       presentation: {
@@ -302,7 +323,7 @@ describe('ReactionRpc', () => {
 
   it('resolves a retired document id to the current definition of the same key', () => {
     const platform = { capabilities: {} } as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
     const definition = (version: number): IMReactionDefinition => ({
       key: '1:416',
       presentation: {
@@ -332,7 +353,7 @@ describe('ReactionRpc', () => {
         resource: { version, format: 'static', mimeType: 'image/png', width: 56, height: 56, size: 4 },
       },
     })
-    const writer = new ReactionRpc(platform, session, 1, database)
+    const writer = new ReactionRpc(platform, session, database)
     const oldSmile = face('1:14', 1)
     const oldRemoved = face('1:999', 1)
     const fire = { key: 'fire', presentation: { type: 'emoji' as const, emoticon: '🔥' } }
@@ -341,7 +362,7 @@ describe('ReactionRpc', () => {
     await writer.markUsed('group', [oldSmile])
 
     // 还没见过任何会话目录时无从判断哪些 id 已经过期，原样返回记录里的 id。
-    const cold = new ReactionRpc(platform, session, 1, database)
+    const cold = new ReactionRpc(platform, session, database)
     await expect(cold.recentReactions(10)).resolves.toMatchObject({
       reactions: [
         { documentId: Long.fromNumber(cold.customDocumentId(oldSmile)) },
@@ -381,11 +402,11 @@ describe('ReactionRpc', () => {
         resource: { version, format: 'static', mimeType: 'image/png', width: 56, height: 56, size: 4 },
       },
     })
-    const writer = new ReactionRpc(platform, session, 1, database)
+    const writer = new ReactionRpc(platform, session, database)
     await writer.markUsed('group', [face(1)])
     await writer.markUsed('group', [face(2)])
 
-    const cold = new ReactionRpc(platform, session, 1, database)
+    const cold = new ReactionRpc(platform, session, database)
     await expect(cold.recentReactions(10)).resolves.toMatchObject({
       reactions: [{ documentId: Long.fromNumber(cold.customDocumentId(face(2))) }],
     })
@@ -404,21 +425,21 @@ describe('ReactionRpc', () => {
     // 记录里只有 key + documentId；目录里还有 1:14（新版本），'removed-face' 已经下架。
     await database.create('mtproto_reaction_recent', {
       platformSessionId: session.platformSessionId, reactionType: 'custom',
-      reactionValue: String(legacyInlineCustomEmojiDocumentId(session.platformSessionId, 'group', face('1:14', 1))),
+      reactionValue: String(customReactionDocumentId(session.platformSessionId, face('1:14', 1))),
       definitionKey: '1:14', lastUsedAt: new Date(2),
     })
     await database.create('mtproto_reaction_recent', {
       platformSessionId: session.platformSessionId, reactionType: 'custom',
       reactionValue: '424242', definitionKey: 'removed-face', lastUsedAt: new Date(3),
     })
-    const rpc = new ReactionRpc(platform, session, 1, database)
+    const rpc = new ReactionRpc(platform, session, database)
     rpc.chatReactions('group', { available: [face('1:14', 2)], reactions: [], maxSelected: 20 })
     await expect(rpc.recentReactions(10)).resolves.toMatchObject({
       reactions: [{ documentId: Long.fromNumber(rpc.customDocumentId(face('1:14', 2))) }],
     })
   })
 
-  it('maps a recent row written before keys were stored through a retired inline alias', async () => {
+  it('maps a recent row written before keys were stored through a retired resource version', async () => {
     const database = await createDatabase()
     const platform = { capabilities: {} } as IMPlatform
     const face = (version: number): IMReactionDefinition => ({
@@ -428,16 +449,16 @@ describe('ReactionRpc', () => {
         resource: { version, format: 'static', mimeType: 'image/png', width: 56, height: 56, size: 4 },
       },
     })
-    const legacy = legacyInlineCustomEmojiDocumentId(session.platformSessionId, 'group', face(1))
+    const previous = customReactionDocumentId(session.platformSessionId, face(1))
     await database.create('mtproto_reaction_recent', {
       platformSessionId: session.platformSessionId, reactionType: 'custom',
-      reactionValue: String(legacy), lastUsedAt: new Date(1),
+      reactionValue: String(previous), lastUsedAt: new Date(1),
     })
     await database.create('mtproto_reaction_recent', {
       platformSessionId: session.platformSessionId, reactionType: 'custom',
       reactionValue: '123', lastUsedAt: new Date(0),
     })
-    const rpc = new ReactionRpc(platform, session, 1, database)
+    const rpc = new ReactionRpc(platform, session, database)
     rpc.registerInlineCustomEmoji('group', face(1))
     rpc.chatReactions('group', { available: [face(2)], reactions: [], maxSelected: 20 })
 
@@ -448,7 +469,7 @@ describe('ReactionRpc', () => {
 
   it('keeps distinct platform reaction keys and resource versions separate', () => {
     const platform = { capabilities: {} } as IMPlatform
-    const rpc = new ReactionRpc(platform, session)
+    const rpc = new ReactionRpc(platform, session, unusedDatabase)
     const custom = (key: string, version: number): IMReactionDefinition => ({
       key,
       presentation: {

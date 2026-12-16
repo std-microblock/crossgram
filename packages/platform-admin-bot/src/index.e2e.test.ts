@@ -63,8 +63,7 @@ describe('platform admin bot Cordis e2e', () => {
     const events: IMEvent[] = []
     const serviceFiber = ctx.plugin((serviceCtx) => {
       platforms = new IMPlatformService(serviceCtx)
-      peers = new SystemPeerService(serviceCtx)
-      peers.attach(async (_session, event) => {
+      peers = new SystemPeerService(serviceCtx, async (_session, event) => {
         events.push(event)
       })
       new FakeManagement(serviceCtx)
@@ -95,7 +94,7 @@ describe('platform admin bot Cordis e2e', () => {
     const outgoing = peers.makeOutgoing(session, resolution!, {
       parts: [{ type: 'text', text: '/identities' }],
     })
-    await peers.receive(session, resolution!, outgoing)
+    await resolution!.provider.receive?.(session, resolution!.peer, outgoing, peers)
     const identityReply = events.filter(event => event.type === 'message').at(-1)
     const identityText = identityReply?.type === 'message' && identityReply.message.content.parts[0]?.type === 'text'
       ? identityReply.message.content.parts[0].text
@@ -105,7 +104,7 @@ describe('platform admin bot Cordis e2e', () => {
     const botListOutgoing = peers.makeOutgoing(session, resolution!, {
       parts: [{ type: 'text', text: '/bots' }],
     })
-    await peers.receive(session, resolution!, botListOutgoing)
+    await resolution!.provider.receive?.(session, resolution!.peer, botListOutgoing, peers)
     const botListReply = events.filter(event => event.type === 'message').at(-1)
     const botListText = botListReply?.type === 'message' && botListReply.message.content.parts[0]?.type === 'text'
       ? botListReply.message.content.parts[0].text
@@ -119,9 +118,9 @@ describe('platform admin bot Cordis e2e', () => {
     if (!welcome || welcome.type !== 'message') throw new Error('welcome missing')
     const statusButton = welcome.message.content.inlineKeyboard!.rows[0]!.buttons[0]!
     if (statusButton.type !== 'callback') throw new Error('status callback missing')
-    const answer = await peers.callback(session, resolution!, {
+    const answer = await resolution!.provider.callback?.(session, resolution!.peer, {
       message: welcome.message, data: statusButton.data,
-    })
+    }, peers)
     if (answer?.message !== '已打开') throw new Error('status callback did not return its toast')
     const statusReply = events.filter(event => event.type === 'message').at(-1)
     const statusText = statusReply?.type === 'message' && statusReply.message.content.parts[0]?.type === 'text'

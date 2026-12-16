@@ -11,7 +11,6 @@ import {
   PageHeader,
   useAction,
 } from 'cordis-webui-react/components'
-import { sessionToken } from 'cordis-webui-react/session'
 import {
   copyText,
   formatPhone,
@@ -19,7 +18,6 @@ import {
   parseTelegramLoginUrl,
   remainingSeconds,
   safeImageURL,
-  sameOriginPath,
   serializeServerConfig,
 } from './bridge-model.js'
 export default function AccountsPage(props: PageProps) {
@@ -531,29 +529,8 @@ function QrLogin(props: {
         }
         onClick={() =>
           void approve.run(async () => {
-            const address = sameOriginPath(
-              props.data.loginTokenApprovalUrl.replace(/\/$/, '') +
-                '/' +
-                encodeURIComponent(account) +
-                '/approve',
-            )
-            const headers = new Headers({ 'content-type': 'application/json' })
-            if (sessionToken())
-              headers.set('authorization', 'Bearer ' + sessionToken())
-            const response = await fetch(address, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ token }),
-              credentials: 'same-origin',
-              signal: controller.signal,
-            })
-            if (!response.ok) {
-              let message = 'Login approval failed: HTTP ' + response.status
-              try {
-                message = (await response.json()).error ?? message
-              } catch {}
-              throw new Error(message)
-            }
+            if (!token) return
+            await props.data.approveLoginToken(account, token)
             setApproved(true)
           })
         }

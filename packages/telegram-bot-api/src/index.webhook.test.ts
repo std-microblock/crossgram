@@ -28,13 +28,12 @@ async function createFixture(): Promise<Fixture> {
   await ctx.database.prepared()
   await ctx.database.create('mtproto_platform_session', { id: session.platformSessionId, platformId: session.platformId, userId: session.userId, credentials: {}, metadata: {}, active: true, createdAt: new Date() })
   const imPlatform = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
-  imPlatform.activateSession('static', platform, session)
   const events: IMEvent[] = []
-  peers.attach(async (eventSession, event) => {
+  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
     events.push(event)
     if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
   })
+  imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'test-verifier-secret' })
   await api
   const issued = await ctx.botRegistry.create({ platformId: session.platformId, platformSessionId: session.platformSessionId, userId: session.userId }, 'Webhook Bot', 'webhook_bot')

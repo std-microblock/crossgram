@@ -1,11 +1,17 @@
+import { isIP } from 'node:net'
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
-import { RpcError, type RpcHandler, type ServerRpcContext } from '@mtproto-relay/mtproto'
+import { RpcError, authKeyIdHex, type RpcHandler, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import Long from 'long'
 import type { ClientAuthorizationRow } from './models.js'
+import { requireAuthKey } from './session-service.js'
+import { KeyedQueue, boolTl, mapConcurrent } from './util/async.js'
+import { hexToBytes } from './util/bytes.js'
+import { isPrivateAddress } from './util/net.js'
 
 const DEFAULT_TTL_DAYS = 180
 const OFFICIAL_API_IDS = new Set([1, 5, 6, 7, 24, 1026, 1083, 2040, 2458, 2496, 2521, 2834, 10840, 16352, 21724])
+const AUTH_KEY_CHECK_CONCURRENCY = 16
 
 export interface ActiveSessionIdentity {
   platformSessionId: string
@@ -34,21 +40,27 @@ export type ReserveAuthorization = (authKeyId: string, terminal?: boolean) => Au
 
 /** Serialize authorization transitions and fence a logged-out key until revocation completes. */
 export function createAuthorizationReservationQueue(): ReserveAuthorization {
-  const authorizationLocks = new Map<string, { tail: Promise<void>, terminal: boolean }>()
+  const queue = new KeyedQueue()
+  const terminalKeys = new Set<string>()
   return (authKeyId, terminal = false) => {
-    const previous = authorizationLocks.get(authKeyId)
-    if (previous?.terminal) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    let resolve!: () => void
-    const tail = new Promise<void>((release) => { resolve = release })
-    authorizationLocks.set(authKeyId, { tail, terminal })
+    if (terminalKeys.has(authKeyId)) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
+    if (terminal) terminalKeys.add(authKeyId)
+    let enter!: () => void
+    let leave!: () => void
+    const entered = new Promise<void>((resolve) => { enter = resolve })
+    const done = new Promise<void>((resolve) => { leave = resolve })
+    void queue.run(authKeyId, () => {
+      enter()
+      return done
+    })
     let released = false
     return {
-      wait: () => previous?.tail ?? Promise.resolve(),
+      wait: () => entered,
       release: () => {
         if (released) return
         released = true
-        resolve()
-        if (authorizationLocks.get(authKeyId)?.tail === tail) authorizationLocks.delete(authKeyId)
+        if (terminal) terminalKeys.delete(authKeyId)
+        leave()
       },
     }
   }
@@ -63,9 +75,9 @@ export function registerActiveSessionRpc(
   rpc.register('account.getAuthorizations', async (context) =>
     sessions.list(context, await resolveIdentity(context)))
   rpc.register('auth.logOut', async (context) => {
-    if (!context.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
+    const authKey = requireAuthKey(context)
     if (!context.afterResponseSettled) throw new RpcError(500, 'INTERNAL')
-    const reservation = reserveAuthorization(authKeyHex(context.authKeyId), true)
+    const reservation = reserveAuthorization(authKeyIdHex(authKey), true)
     try {
       await reservation.wait()
       await sessions.beginLogout(context)
@@ -75,84 +87,72 @@ export function registerActiveSessionRpc(
     }
     context.afterResponseSettled(async () => {
       try {
-        const databaseErrors = await sessions.logout(context)
-        let revokeError: unknown
+        const errors = await sessions.logout(context)
         try {
           await sessions.finishLogout(context)
         } catch (error) {
-          revokeError = error
+          errors.push(error)
         }
-        if (databaseErrors.length || revokeError) {
-          throw new AggregateError([...databaseErrors, ...(revokeError ? [revokeError] : [])], 'logout cleanup failed')
-        }
+        if (errors.length) throw new AggregateError(errors, 'logout cleanup failed')
       } finally {
         reservation.release()
       }
     })
-    return { _: context.apiLayer !== null && context.apiLayer < 135 ? 'boolTrue' : 'auth.loggedOut' }
+    return context.apiLayer !== null && context.apiLayer < 135 ? boolTl() : { _: 'auth.loggedOut' }
   })
-  rpc.register('account.resetAuthorization', async (context, request) => ({
-    _: await sessions.reset(
-      context,
-      await resolveIdentity(context),
-      (request as tl.account.RawResetAuthorizationRequest).hash,
-    ) ? 'boolTrue' : 'boolFalse',
-  }))
+  rpc.register('account.resetAuthorization', async (context, request) => boolTl(await sessions.reset(
+    context, await resolveIdentity(context), (request as tl.account.RawResetAuthorizationRequest).hash,
+  )))
   rpc.register('auth.resetAuthorizations', async (context) => {
     await sessions.resetOthers(context, await resolveIdentity(context))
-    return { _: 'boolTrue' }
+    return boolTl()
   })
   rpc.register('account.setAuthorizationTTL', async (context, request) => {
     await sessions.setTtl(
       await resolveIdentity(context),
       (request as tl.account.RawSetAuthorizationTTLRequest).authorizationTtlDays,
     )
-    return { _: 'boolTrue' }
+    return boolTl()
   })
-  rpc.register('account.changeAuthorizationSettings', async (context, request) => ({
-    _: await sessions.changeSettings(
-      context,
-      await resolveIdentity(context),
-      request as tl.account.RawChangeAuthorizationSettingsRequest,
-    ) ? 'boolTrue' : 'boolFalse',
-  }))
+  rpc.register('account.changeAuthorizationSettings', async (context, request) => boolTl(await sessions.changeSettings(
+    context, await resolveIdentity(context), request as tl.account.RawChangeAuthorizationSettingsRequest,
+  )))
 }
+
+const alwaysRegistered: IsAuthKeyRegistered = async () => true
+const noopBeginRevocation: BeginAuthKeyRevocation = async () => {}
 
 /** Durable implementation of Telegram's Settings > Active Sessions RPCs. */
 export class ActiveSessionStore {
-  private readonly _touchLocks = new Map<string, Promise<void>>()
-  private readonly _finishAuthKeyRevocation: FinishAuthKeyRevocation
+  private readonly _touchQueue = new KeyedQueue()
 
   constructor(
     private readonly _database: Database,
     private readonly _revokeAuthKey: RevokeAuthKey,
-    private readonly _now: () => number = () => Date.now(),
-    private readonly _isAuthKeyRegistered: IsAuthKeyRegistered = async () => true,
-    private readonly _beginAuthKeyRevocation: BeginAuthKeyRevocation = async () => {},
-    finishAuthKeyRevocation?: FinishAuthKeyRevocation,
-  ) {
-    this._finishAuthKeyRevocation = finishAuthKeyRevocation ?? (authKeyId => this._revokeAuthKey(authKeyId))
+    private readonly _now: () => number = Date.now,
+    private readonly _isAuthKeyRegistered: IsAuthKeyRegistered = alwaysRegistered,
+    private readonly _beginAuthKeyRevocation: BeginAuthKeyRevocation = noopBeginRevocation,
+    private readonly _finishAuthKeyRevocation: FinishAuthKeyRevocation = _revokeAuthKey,
+    private readonly _onError?: (error: unknown, authKeyId: string) => void,
+  ) {}
+
+  private _removeRows(authKeyId: string): Promise<PromiseSettledResult<unknown>[]> {
+    return Promise.allSettled([
+      this._database.remove('mtproto_auth_binding', { authKeyId }),
+      this._database.remove('mtproto_client_authorization', { authKeyId }),
+    ])
   }
 
-  private async _withTouchLock<T>(authKeyId: string, callback: () => Promise<T>): Promise<T> {
-    const previous = this._touchLocks.get(authKeyId) ?? Promise.resolve()
-    let release!: () => void
-    const current = new Promise<void>((resolve) => { release = resolve })
-    this._touchLocks.set(authKeyId, current)
-    await previous
-    try {
-      return await callback()
-    } finally {
-      release()
-      if (this._touchLocks.get(authKeyId) === current) this._touchLocks.delete(authKeyId)
-    }
+  private async _revokeStored(authKeyId: string): Promise<void> {
+    await this._database.remove('mtproto_auth_binding', { authKeyId })
+    await this._database.remove('mtproto_client_authorization', { authKeyId })
+    await this._revokeAuthKey(hexToBytes(authKeyId))
   }
 
   async touch(rpc: ServerRpcContext, identity: ActiveSessionIdentity): Promise<void> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    const authKey = new Uint8Array(rpc.authKeyId)
-    const authKeyId = authKeyHex(authKey)
-    await this._withTouchLock(authKeyId, async () => {
+    const authKey = new Uint8Array(requireAuthKey(rpc))
+    const authKeyId = authKeyIdHex(authKey)
+    await this._touchQueue.run(authKeyId, async () => {
       if (!await this._isAuthKeyRegistered(authKey)) return
       const [binding] = await this._database.get('mtproto_auth_binding', {
         authKeyId, platformSessionId: identity.platformSessionId,
@@ -162,8 +162,8 @@ export class ActiveSessionStore {
       const now = Math.floor((rpc.lastActiveAt ?? this._now()) / 1000)
       const created = Math.floor((rpc.connectedAt ?? rpc.lastActiveAt ?? this._now()) / 1000)
       const client = rpc.clientInfo
-      const ip = normalizeAddress(rpc.connection.remoteAddress)
-      const row: ClientAuthorizationRow = {
+      const ip = rpc.connection.remoteAddress?.replace(/^::ffff:/, '') ?? ''
+      await this._database.upsert('mtproto_client_authorization', [{
         authKeyId,
         platformSessionId: identity.platformSessionId,
         apiId: client?.apiId ?? stored?.apiId ?? 0,
@@ -180,58 +180,39 @@ export class ActiveSessionStore {
         encryptedRequestsDisabled: stored?.encryptedRequestsDisabled ?? false,
         callRequestsDisabled: stored?.callRequestsDisabled ?? false,
         unconfirmed: stored?.unconfirmed ?? false,
-      }
-      await this._database.upsert('mtproto_client_authorization', [row])
+      }], ['authKeyId'])
     })
   }
 
   async list(rpc: ServerRpcContext, identity: ActiveSessionIdentity): Promise<tl.account.RawAuthorizations> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
+    const currentAuthKeyId = authKeyIdHex(requireAuthKey(rpc))
     await this.touch(rpc, identity)
-    const currentAuthKeyId = authKeyHex(rpc.authKeyId)
-    const bindings = await this._database.get('mtproto_auth_binding', {
-      platformSessionId: identity.platformSessionId,
-    })
-    const rows = await this._database.get('mtproto_client_authorization', {
-      platformSessionId: identity.platformSessionId,
-    })
+    const { platformSessionId } = identity
+    const [bindings, rows, [settings]] = await Promise.all([
+      this._database.get('mtproto_auth_binding', { platformSessionId }),
+      this._database.get('mtproto_client_authorization', { platformSessionId }),
+      this._database.get('mtproto_authorization_settings', { platformSessionId }),
+    ])
     const revoked = new Set<string>()
-    const authKeyIds = [...new Set([...bindings.map(binding => binding.authKeyId), ...rows.map(row => row.authKeyId)])]
-    for (let offset = 0; offset < authKeyIds.length; offset += 16) {
-      const batch = authKeyIds.slice(offset, offset + 16)
-      const active = await Promise.all(batch.map(async (authKeyId) => {
-        try {
-          return await this._isAuthKeyRegistered(authKeyBytes(authKeyId))
-        } catch {
-          return false
-        }
-      }))
-      for (let index = 0; index < batch.length; index++) {
-        if (active[index]) continue
-        const authKeyId = batch[index]!
-        revoked.add(authKeyId)
-        void Promise.allSettled([
-          this._database.remove('mtproto_auth_binding', { authKeyId }),
-          this._database.remove('mtproto_client_authorization', { authKeyId }),
-        ])
+    const authKeyIds = [...new Set([...bindings.map(b => b.authKeyId), ...rows.map(r => r.authKeyId)])]
+    await mapConcurrent(authKeyIds, AUTH_KEY_CHECK_CONCURRENCY, async (authKeyId) => {
+      try {
+        if (await this._isAuthKeyRegistered(hexToBytes(authKeyId))) return
+      } catch (error) {
+        // Skip opportunistic cleanup on transient auth-key lookup failures.
+        this._onError?.(error, authKeyId)
+        return
       }
-    }
-    const rowByAuthKey = new Map(rows
-      .filter(row => !revoked.has(row.authKeyId))
-      .map(row => [row.authKeyId, row]))
-    const authorizations = bindings
-      .filter(binding => !revoked.has(binding.authKeyId))
-      .map(binding => rowByAuthKey.get(binding.authKeyId))
-      .filter((row): row is ClientAuthorizationRow => Boolean(row))
-      .sort((left, right) => {
-        if (left.authKeyId === currentAuthKeyId) return -1
-        if (right.authKeyId === currentAuthKeyId) return 1
-        return right.dateActive - left.dateActive
-      })
-      .map(row => makeAuthorization(row, row.authKeyId === currentAuthKeyId))
-    const [settings] = await this._database.get('mtproto_authorization_settings', {
-      platformSessionId: identity.platformSessionId,
+      revoked.add(authKeyId)
+      void this._removeRows(authKeyId)
     })
+    const rowByAuthKey = new Map(rows.filter(r => !revoked.has(r.authKeyId)).map(r => [r.authKeyId, r]))
+    const authorizations = bindings
+      .filter(b => !revoked.has(b.authKeyId))
+      .map(b => rowByAuthKey.get(b.authKeyId))
+      .filter((row): row is ClientAuthorizationRow => Boolean(row))
+      .sort((a, b) => a.authKeyId === currentAuthKeyId ? -1 : b.authKeyId === currentAuthKeyId ? 1 : b.dateActive - a.dateActive)
+      .map(row => makeAuthorization(row, row.authKeyId === currentAuthKeyId))
     return {
       _: 'account.authorizations',
       authorizationTtlDays: settings?.ttlDays ?? DEFAULT_TTL_DAYS,
@@ -239,61 +220,43 @@ export class ActiveSessionStore {
     }
   }
 
-  async reset(
-    rpc: ServerRpcContext,
-    identity: ActiveSessionIdentity,
-    hash: Long,
-  ): Promise<boolean> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
+  async reset(rpc: ServerRpcContext, identity: ActiveSessionIdentity, hash: Long): Promise<boolean> {
+    const currentAuthKeyId = authKeyIdHex(requireAuthKey(rpc))
     const targetAuthKeyId = authKeyHexFromHash(hash)
-    const currentAuthKeyId = authKeyHex(rpc.authKeyId)
     if (!targetAuthKeyId || targetAuthKeyId === currentAuthKeyId) return false
     const [binding] = await this._database.get('mtproto_auth_binding', {
-      authKeyId: targetAuthKeyId,
-      platformSessionId: identity.platformSessionId,
+      authKeyId: targetAuthKeyId, platformSessionId: identity.platformSessionId,
     })
     if (!binding) return false
-    await this._database.remove('mtproto_auth_binding', { authKeyId: targetAuthKeyId })
-    await this._database.remove('mtproto_client_authorization', { authKeyId: targetAuthKeyId })
-    await this._revokeAuthKey(authKeyBytes(targetAuthKeyId))
+    await this._revokeStored(targetAuthKeyId)
     return true
   }
 
   async resetOthers(rpc: ServerRpcContext, identity: ActiveSessionIdentity): Promise<void> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    const currentAuthKeyId = authKeyHex(rpc.authKeyId)
+    const currentAuthKeyId = authKeyIdHex(requireAuthKey(rpc))
     const bindings = await this._database.get('mtproto_auth_binding', {
       platformSessionId: identity.platformSessionId,
     })
     for (const binding of bindings) {
-      if (binding.authKeyId === currentAuthKeyId) continue
-      await this._database.remove('mtproto_auth_binding', { authKeyId: binding.authKeyId })
-      await this._database.remove('mtproto_client_authorization', { authKeyId: binding.authKeyId })
-      await this._revokeAuthKey(authKeyBytes(binding.authKeyId))
+      if (binding.authKeyId !== currentAuthKeyId) await this._revokeStored(binding.authKeyId)
     }
   }
 
   async beginLogout(rpc: ServerRpcContext): Promise<void> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    await this._beginAuthKeyRevocation(new Uint8Array(rpc.authKeyId), rpc.connection)
+    await this._beginAuthKeyRevocation(new Uint8Array(requireAuthKey(rpc)), rpc.connection)
   }
 
   async logout(rpc: ServerRpcContext): Promise<unknown[]> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    const authKeyId = authKeyHex(rpc.authKeyId)
-    return this._withTouchLock(authKeyId, async () => {
+    const authKeyId = authKeyIdHex(requireAuthKey(rpc))
+    return this._touchQueue.run(authKeyId, async () => {
       rpc.setPlatformData(null)
-      const results = await Promise.allSettled([
-        this._database.remove('mtproto_auth_binding', { authKeyId }),
-        this._database.remove('mtproto_client_authorization', { authKeyId }),
-      ])
-      return results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+      return (await this._removeRows(authKeyId))
+        .flatMap(result => result.status === 'rejected' ? [result.reason] : [])
     })
   }
 
   async finishLogout(rpc: ServerRpcContext): Promise<void> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    await this._finishAuthKeyRevocation(new Uint8Array(rpc.authKeyId))
+    await this._finishAuthKeyRevocation(new Uint8Array(requireAuthKey(rpc)))
   }
 
   async setTtl(identity: ActiveSessionIdentity, ttlDays: number): Promise<void> {
@@ -301,8 +264,7 @@ export class ActiveSessionStore {
       throw new RpcError(400, 'AUTHORIZATION_TTL_INVALID')
     }
     await this._database.upsert('mtproto_authorization_settings', [{
-      platformSessionId: identity.platformSessionId,
-      ttlDays,
+      platformSessionId: identity.platformSessionId, ttlDays,
     }])
   }
 
@@ -311,25 +273,19 @@ export class ActiveSessionStore {
     identity: ActiveSessionIdentity,
     request: tl.account.RawChangeAuthorizationSettingsRequest,
   ): Promise<boolean> {
-    if (!rpc.authKeyId) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-    const targetAuthKeyId = request.hash.isZero()
-      ? authKeyHex(rpc.authKeyId)
-      : authKeyHexFromHash(request.hash)
+    const authKey = requireAuthKey(rpc)
+    const targetAuthKeyId = request.hash.isZero() ? authKeyIdHex(authKey) : authKeyHexFromHash(request.hash)
     if (!targetAuthKeyId) return false
-    const [binding] = await this._database.get('mtproto_auth_binding', {
-      authKeyId: targetAuthKeyId,
-      platformSessionId: identity.platformSessionId,
-    })
-    if (!binding) return false
-    const [stored] = await this._database.get('mtproto_client_authorization', { authKeyId: targetAuthKeyId })
-    if (!stored) return false
+    const [[binding], [stored]] = await Promise.all([
+      this._database.get('mtproto_auth_binding', {
+        authKeyId: targetAuthKeyId, platformSessionId: identity.platformSessionId,
+      }),
+      this._database.get('mtproto_client_authorization', { authKeyId: targetAuthKeyId }),
+    ])
+    if (!binding || !stored) return false
     await this._database.set('mtproto_client_authorization', { authKeyId: targetAuthKeyId }, {
-      ...(request.encryptedRequestsDisabled !== undefined
-        ? { encryptedRequestsDisabled: request.encryptedRequestsDisabled }
-        : {}),
-      ...(request.callRequestsDisabled !== undefined
-        ? { callRequestsDisabled: request.callRequestsDisabled }
-        : {}),
+      ...(request.encryptedRequestsDisabled !== undefined ? { encryptedRequestsDisabled: request.encryptedRequestsDisabled } : {}),
+      ...(request.callRequestsDisabled !== undefined ? { callRequestsDisabled: request.callRequestsDisabled } : {}),
       ...(request.confirmed ? { unconfirmed: false } : {}),
     })
     return true
@@ -353,7 +309,7 @@ function makeAuthorization(row: ClientAuthorizationRow, current: boolean): tl.Ra
     ...(row.encryptedRequestsDisabled ? { encryptedRequestsDisabled: true } : {}),
     ...(row.callRequestsDisabled ? { callRequestsDisabled: true } : {}),
     ...(row.unconfirmed ? { unconfirmed: true } : {}),
-    hash: current ? Long.ZERO : authorizationHash(authKeyBytes(row.authKeyId)),
+    hash: current ? Long.ZERO : authorizationHash(hexToBytes(row.authKeyId)),
     deviceModel: row.deviceModel,
     platform: row.platform,
     systemVersion: row.systemVersion,
@@ -368,45 +324,31 @@ function makeAuthorization(row: ClientAuthorizationRow, current: boolean): tl.Ra
   }
 }
 
-function authKeyHex(authKeyId: Uint8Array): string {
-  return Buffer.from(authKeyId).toString('hex')
-}
-
-function authKeyBytes(authKeyId: string): Uint8Array {
-  return new Uint8Array(Buffer.from(authKeyId, 'hex'))
-}
-
-function normalizeAddress(address?: string): string {
-  if (!address) return ''
-  return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
-}
-
 function locationName(address?: string): string {
-  if (!address) return 'Unknown'
-  if (address === '::1' || address.startsWith('127.') || address.startsWith('10.')
-    || address.startsWith('192.168.') || address.startsWith('172.')) return 'Local network'
-  return 'Unknown'
+  if (!address || address === '0.0.0.0' || !isIP(address)) return 'Unknown'
+  return isPrivateAddress(address) ? 'Local network' : 'Unknown'
 }
+
+const APP_NAMES: ReadonlyArray<readonly [string, string]> = [
+  ['tdesktop', 'Telegram Desktop'],
+  ['android', 'Telegram for Android'],
+  ['ios', 'Telegram for iOS'],
+  ['macos', 'Telegram for macOS'],
+]
 
 function applicationName(langPack: string): string {
   const normalized = langPack.toLowerCase()
-  if (normalized.includes('tdesktop')) return 'Telegram Desktop'
-  if (normalized.includes('android')) return 'Telegram for Android'
-  if (normalized.includes('ios')) return 'Telegram for iOS'
-  if (normalized.includes('macos')) return 'Telegram for macOS'
-  return 'Telegram'
+  return APP_NAMES.find(([key]) => normalized.includes(key))?.[1] ?? 'Telegram'
 }
 
 function platformName(langPack: string, systemVersion: string): string {
   const normalized = langPack.toLowerCase()
-  const system = systemVersion.toLowerCase()
   if (normalized.includes('android')) return 'Android'
   if (normalized.includes('ios')) return 'iOS'
   if (normalized.includes('macos')) return 'macOS'
   if (normalized.includes('tdesktop')) {
-    if (system.includes('windows')) return 'Windows'
-    if (system.includes('mac')) return 'macOS'
-    return 'Linux'
+    const system = systemVersion.toLowerCase()
+    return system.includes('windows') ? 'Windows' : system.includes('mac') ? 'macOS' : 'Linux'
   }
   return langPack || 'Unknown'
 }

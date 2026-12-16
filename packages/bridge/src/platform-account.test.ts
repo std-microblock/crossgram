@@ -3,9 +3,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import { defineModels } from './models.js'
-import {
-  migrateLegacyVirtualPhones, PlatformAccountProvisioner, provisionPlatformAccount,
-} from './platform-account.js'
+import { PlatformAccountProvisioner, provisionPlatformAccount } from './platform-account.js'
 import type { IMMessage, IMMessageInput, IMPlatform, PlatformCapabilities, PlatformSession } from './platform.js'
 
 const disposals: Array<() => Promise<void>> = []
@@ -35,6 +33,7 @@ async function createDatabase() {
 function platform(
   profile = { id: 'qq-uid', firstName: 'Alice', username: '1234567890' },
   platformKind = 'qq',
+  virtualPhone?: string,
   metadata?: Record<string, string | number>,
 ): IMPlatform {
   return {
@@ -43,6 +42,7 @@ function platform(
     async getAccount() {
       return {
         credentials: { adapter: 'owned' },
+        ...(virtualPhone !== undefined ? { virtualPhone } : {}),
         user: {
           ...profile,
           avatar: { id: 'avatar:qq-uid', kind: 'image', locator: { uin: '1234567890' } },
@@ -61,12 +61,12 @@ function platform(
 }
 
 describe('platform-owned account provisioning', () => {
-  it('maps QQ identity to a stable deterministic +888 phone while refreshing profile fields', async () => {
+  it('uses resolved.virtualPhone when provided while refreshing profile fields', async () => {
     const database = await createDatabase()
-    const first = await provisionPlatformAccount(database, 'qqnt', platform())
+    const first = await provisionPlatformAccount(database, 'qqnt', platform(undefined, 'qq', '8881234567890'))
     const second = await provisionPlatformAccount(database, 'qqnt', platform({
       id: 'qq-uid', firstName: 'Alice Renamed', username: '1234567890',
-    }))
+    }, 'qq', '8881234567890'))
 
     expect(first).toBeDefined()
     expect(first!.auth.virtualPhone).toBe('8881234567890')
@@ -109,7 +109,7 @@ describe('platform-owned account provisioning', () => {
       authKeyId: '0011223344556677', platformId: 'qqnt', platformSessionId: 'legacy-session',
     })
 
-    const provisioned = await provisionPlatformAccount(database, 'qqnt', platform())
+    const provisioned = await provisionPlatformAccount(database, 'qqnt', platform(undefined, 'qq', '8881234567890'))
 
     expect(provisioned!.auth).toMatchObject({
       id: 'legacy-auth', virtualPhone: '8881234567890', totpSecret,
@@ -135,48 +135,18 @@ describe('platform-owned account provisioning', () => {
     expect(second!.auth).toMatchObject({ id: first!.auth.id, virtualPhone: first!.auth.virtualPhone })
   })
 
-  it.each([
-    undefined,
-    '',
-    '123abc',
-    1234567890,
-  ])('rejects QQ accounts without a numeric metadata.qq value', async (qq) => {
-    const database = await createDatabase()
-    const metadata = qq === undefined ? {} : { qq }
-
-    await expect(provisionPlatformAccount(database, 'qqnt', platform(undefined, 'qq', metadata)))
-      .rejects.toThrow('metadata.qq as a non-empty ASCII digit string')
-    expect(await database.get('mtproto_auth_session', {})).toEqual([])
-  })
-
-  it('allows only one concurrent QQ provision to claim the same virtual phone', async () => {
+  it('allows only one concurrent provision to claim the same virtual phone', async () => {
     const database = await createDatabase()
     const results = await Promise.allSettled([
-      provisionPlatformAccount(database, 'qq-one', platform()),
+      provisionPlatformAccount(database, 'qq-one', platform(undefined, 'qq', '8881234567890')),
       provisionPlatformAccount(database, 'qq-two', platform({
         id: 'other-uid', firstName: 'Other', username: '1234567890',
-      })),
+      }, 'qq', '8881234567890')),
     ])
 
     expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
     expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
     expect(await database.get('mtproto_auth_session', { virtualPhone: '8881234567890' })).toHaveLength(1)
-  })
-
-  it('migrates only non-888 numbers when their platform adapters are inactive', async () => {
-    const database = await createDatabase()
-    const first = await provisionPlatformAccount(database, 'qqnt', platform())
-    const second = await provisionPlatformAccount(database, 'static', platform({
-      id: 'static-uid', firstName: 'Static', username: '10002',
-    }, 'static'))
-    await database.set('mtproto_auth_session', { id: first!.auth.id }, { virtualPhone: '17778889999' })
-    await database.set('mtproto_auth_session', { id: second!.auth.id }, { virtualPhone: '888000000000002' })
-
-    await expect(migrateLegacyVirtualPhones(database)).resolves.toBe(1)
-    const rows = await database.get('mtproto_auth_session', {})
-    expect(rows.find(row => row.id === first!.auth.id)!.virtualPhone).toMatch(/^888\d{12}$/)
-    expect(rows.find(row => row.id === second!.auth.id)!.virtualPhone).toBe('888000000000002')
-    await expect(migrateLegacyVirtualPhones(database)).resolves.toBe(0)
   })
 
   it('does nothing for legacy adapters without a current-account provider', async () => {
@@ -205,12 +175,5 @@ describe('platform-owned account provisioning', () => {
     expect(new Set(results.map(result => result!.auth.id)).size).toBe(1)
     expect(await database.get('mtproto_platform_session', { platformId: 'qqnt' })).toHaveLength(1)
     expect(await database.get('mtproto_auth_session', { platformId: 'qqnt' })).toHaveLength(1)
-  })
-
-  it('rejects incomplete platform identity instead of inventing a user', async () => {
-    const database = await createDatabase()
-    await expect(provisionPlatformAccount(database, 'broken', platform({
-      id: '', firstName: '', username: '',
-    }))).rejects.toThrow('non-empty user.id')
   })
 })

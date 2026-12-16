@@ -4,13 +4,15 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { DialogRpc } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
 import {
-  IMPlatformService, migrateQualifiedPlatformIds, PlatformDataService, PlatformRegistry, PlatformSubscriptionManager,
-  type CommittedPlatformEvent,
-} from './platform-manager.js'
+  IMPlatformService, resolvePlatformPluginId, type PlatformLookup,
+} from './platform-service.js'
+import { PlatformDataService } from './platform-data.js'
+import { PlatformSubscriptionManager, type CommittedPlatformEvent } from './platform-subscriptions.js'
 import { UpdateManager } from './update-manager.js'
 import type {
   IMConversation, IMEvent, IMMessage, IMMessageInput, IMPlatform, IMRequest, PlatformCapabilities,
@@ -83,8 +85,23 @@ class PushPlatform implements IMPlatform {
   }
 }
 
-class QQPlatform extends PushPlatform {
-  readonly platformKind = 'qq'
+function platformsOf(entries: readonly (readonly [string, IMPlatform])[] = []): PlatformLookup {
+  const map = new Map(entries)
+  return {
+    get: (id) => map.get(id),
+    require: (id) => {
+      const platform = map.get(id)
+      if (!platform) throw new Error(`IM platform is not registered: ${id}`)
+      return platform
+    },
+  }
+}
+
+class TombstonePlatform extends PushPlatform {
+  constructor() {
+    super()
+    this.capabilities.recallAsTombstone = true
+  }
 }
 
 function reorderJsonKeys<T>(value: T): T {
@@ -105,76 +122,121 @@ function incoming(id: string, conversationId = 'room'): IMMessage {
 }
 
 describe('IMPlatformService', () => {
-  it('forwards only local messages through its attached Bridge ingress', async () => {
+  it('forwards local events and messages through its configured ingress', async () => {
     const service = new IMPlatformService(new Context())
     const conversation: IMConversation = { id: 'room', kind: 'group', title: 'Room' }
     const message = incoming('local', conversation.id)
     const ingest = vi.fn(async () => ({} as never))
 
-    await expect(service.ingestLocalMessage(session, conversation, message)).rejects.toThrow('platform message ingress is not attached')
-    service.attachLocalMessageIngress(ingest)
+    await expect(service.ingestLocalMessage(session, conversation, message)).rejects.toThrow('platform event ingress is not attached')
+    service.setIngress(ingest)
     await service.ingestLocalMessage(session, conversation, message)
 
-    expect(ingest).toHaveBeenCalledWith(session, conversation, message)
+    expect(ingest).toHaveBeenCalledWith(session, { type: 'message', conversation, message }, undefined)
+  })
+
+  it('resolves plugin IDs from fiber entry options and serializes stop before re-register', async () => {
+    const ctx = new Context()
+    expect(() => resolvePlatformPluginId(ctx)).toThrow('named Cordis config entry')
+    expect(resolvePlatformPluginId(ctx, 'fallback')).toBe('fallback')
+    ;(ctx.fiber as any).entry = { options: { id: 'qq-main' } }
+    expect(resolvePlatformPluginId(ctx)).toBe('qq-main')
+
+    const service = new IMPlatformService(ctx)
+    const releaseStop = Promise.withResolvers<void>()
+    const events: string[] = []
+    ctx.on('im-platform/change', (event, id, platform) => events.push(`${event}:${id}:${(platform as PushPlatform).subscribeCalls}`))
+    service.setStopPlatform(async (id) => {
+      events.push(`stop-start:${id}`)
+      await releaseStop.promise
+      events.push(`stop-end:${id}`)
+    })
+
+    const first = new PushPlatform()
+    first.subscribeCalls = 1
+    const second = new PushPlatform()
+    second.subscribeCalls = 2
+    const unregisterFirst = service.register(first, 'qq')
+    expect(service.entries).toEqual([['qq', first]])
+    const stopping = unregisterFirst()
+    const unregisterSecond = service.register(second, 'qq')
+    expect(() => service.register(new PushPlatform(), 'qq')).toThrow('duplicate IM platform ID')
+    expect(service.get('qq')).toBeUndefined()
+    expect(events).toEqual(['register:qq:1', 'unregister:qq:1', 'stop-start:qq'])
+
+    releaseStop.resolve()
+    await stopping
+    await vi.waitFor(() => expect(service.get('qq')).toBe(second))
+    expect(events).toEqual(['register:qq:1', 'unregister:qq:1', 'stop-start:qq', 'stop-end:qq', 'register:qq:2'])
+    await unregisterSecond()
+  })
+
+  it('finds active sessions and queries persisted active sessions with virtual phones', async () => {
+    const database = await createDatabase()
+    const ctx = new Context()
+    ;(ctx as any).database = database
+    const service = new IMPlatformService(ctx)
+    const platform = new PushPlatform()
+    service.activateSession('push', platform, session)
+    expect(service.findSession(session.platformSessionId)?.platform).toBe(platform)
+    expect(service.findSession('missing')).toBeUndefined()
+
+    await database.create('mtproto_platform_session', {
+      id: 'active-s', platformId: 'push', userId: 'u1', credentials: {}, metadata: {}, active: true, createdAt: new Date(),
+    })
+    await database.create('mtproto_platform_session', {
+      id: 'inactive-s', platformId: 'push', userId: 'u2', credentials: {}, metadata: {}, active: false, createdAt: new Date(),
+    })
+    await database.create('mtproto_auth_session', {
+      id: 'auth-1', virtualPhone: '8881234', totpSecret: '11'.repeat(20), platformId: 'push', platformSessionId: 'active-s',
+    })
+    await expect(service.isPersistedSessionActive('active-s')).resolves.toBe(true)
+    await expect(service.isPersistedSessionActive('inactive-s')).resolves.toBe(false)
+    await expect(service.listPersistedSessions()).resolves.toMatchObject([
+      { platformSessionId: 'active-s', virtualPhone: '8881234' },
+    ])
   })
 })
 
 describe('PlatformSubscriptionManager', () => {
-  it('processes each platform event in a derived-context fiber and Cordis waterfall pipeline', async () => {
+  it('commits events via options callbacks, notifies session lifecycle, and serializes stopPlatform', async () => {
     const database = await createDatabase()
-    const ctx = new Context()
     const platform = new PushPlatform()
+    const releaseUnsub = Promise.withResolvers<void>()
+    const lifecycle: string[] = []
+    platform.subscribe = async () => {
+      lifecycle.push('sub')
+      return async () => {
+        lifecycle.push('unsub-start')
+        await releaseUnsub.promise
+        lifecycle.push('unsub-end')
+      }
+    }
     const store = new MessageStore(database)
-    const order: string[] = []
-    const contexts: Context[] = []
     const committed: CommittedPlatformEvent[] = []
-    ctx.on('bridge/platform-event', async function (activeSession, event, _options, next) {
-      expect(Context.is(this)).toBe(true)
-      expect(this.bridgeSession.session).toBe(activeSession)
-      expect(this.bridgeEvent.event).toBe(event)
-      contexts.push(this)
-      order.push('ingest:before')
-      const result = await next()
-      order.push('ingest:after')
-      return result
-    })
-    ctx.on('bridge/platform-event/publish', async function (_activeSession, event, _options, next) {
-      expect(this.bridgeEvent.event).toBeTruthy()
-      order.push('publish:before')
-      const result = await next()
-      order.push('publish:after')
-      return result
-    })
-    ctx.on('im-platform/event-committed', (_activeSession, event) => {
-      committed.push(event)
-      order.push('committed')
-    })
-    const manager = new PlatformSubscriptionManager(
-      database,
-      new PlatformRegistry([['push', platform]]),
-      store,
-      undefined,
-      async () => {
-        order.push('publisher')
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: async (_session, event) => {
+        committed.push(event)
         return { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 1 }
       },
-      undefined,
-      ctx,
-    )
-    const conversation: IMConversation = { id: 'fiber-room', kind: 'group', title: 'Fiber room' }
-    const event: IMEvent = { type: 'message', conversation, message: incoming('fiber-1', conversation.id) }
+      onSessionActivated: (s) => lifecycle.push(`activated:${s.platformSessionId}`),
+      onSessionDeactivated: (s) => lifecycle.push(`deactivated:${s.platformSessionId}`),
+    })
+    const conversation: IMConversation = { id: 'room', kind: 'group', title: 'Room' }
     await manager.ensure(session)
-
-    const result = await manager.ingestLocalEvent(session, event)
-
+    const result = await manager.ingestLocalEvent(session, { type: 'message', conversation, message: incoming('1', conversation.id) })
     expect(result).toMatchObject({ _: 'updates' })
-    expect(order).toEqual([
-      'ingest:before', 'publish:before', 'publisher', 'publish:after', 'committed', 'ingest:after',
-    ])
     expect(committed).toHaveLength(1)
-    expect(contexts[0].bridgeSession).toEqual({ platform, session })
-    expect(contexts[0].bridgeEvent).toEqual({ event, options: undefined })
-    expect(contexts[0].fiber.name).toBe('platformEventFiber')
+
+    const stopping = manager.stopPlatform('push')
+    const restarting = manager.ensure(session)
+    await vi.waitFor(() => expect(lifecycle).toContain('unsub-start'))
+    expect(lifecycle.filter((x) => x === 'sub')).toHaveLength(1)
+    releaseUnsub.resolve()
+    await Promise.all([stopping, restarting])
+    expect(lifecycle).toEqual([
+      'sub', 'activated:session-one', 'unsub-start', 'unsub-end', 'deactivated:session-one', 'sub', 'activated:session-one',
+    ])
     await manager.stop()
   })
 
@@ -184,10 +246,9 @@ describe('PlatformSubscriptionManager', () => {
     const store = new MessageStore(database)
     const committed: unknown[] = []
     const ingest = vi.spyOn(store, 'ingest')
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { committed.push(value) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value) => { committed.push(value) },
+    })
     const conversation: IMConversation = { id: 'alice', kind: 'direct', title: 'Alice' }
     await manager.ensure(session)
 
@@ -205,53 +266,15 @@ describe('PlatformSubscriptionManager', () => {
     await manager.stop()
   })
 
-  it('publishes a native voice transcript through Cordis without replacing voice media', async () => {
+  it('turns tombstone-recall deletes into idempotent recall edits without strikethrough while other platforms still delete', async () => {
     const database = await createDatabase()
-    const ctx = new Context()
-    const platform = new PushPlatform()
-    const store = new MessageStore(database)
-    const committed: CommittedPlatformEvent[] = []
-    const transcripts: unknown[] = []
-    ctx.on('bridge/speech/transcript', (event) => { transcripts.push(event) })
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { if (value) committed.push(value as never) },
-      undefined, ctx,
-    )
-    const conversation: IMConversation = { id: 'transcript-room', kind: 'direct', title: 'Transcript' }
-    await manager.ensure(session)
-    await manager.ingestLocalEvent(session, {
-      type: 'message', conversation,
-      message: {
-        id: 'voice-1', conversationId: conversation.id, senderId: 'peer', timestamp: 1,
-        content: { parts: [{ type: 'media', media: { id: 'voice', kind: 'file', voice: true, duration: 2 } }] },
-      },
-    })
-    await manager.ingestLocalEvent(session, {
-      type: 'voice-transcript', eventId: 'transcript-1', conversation,
-      messageId: 'voice-1', transcript: '自动转写', timestamp: 2,
-    })
-    expect(transcripts).toMatchObject([{
-      session, conversation, messageId: 'voice-1', text: '自动转写',
-      provider: 'push', timestamp: 2,
-    }])
-    expect(committed).toHaveLength(1)
-    expect((await store.findProjectedByPlatformId(
-      session.platformSessionId, conversation.id, 'voice-1',
-    ))?.source.content.parts).toMatchObject([
-      { type: 'media', media: { voice: true } },
-    ])
-    await manager.stop()
-  })
-
-  it('turns QQ deletes into idempotent recall edits without strikethrough while other platforms still delete', async () => {
-    const database = await createDatabase()
-    const qq = new QQPlatform()
+    const qq = new TombstonePlatform()
     const other = new PushPlatform()
     const qqSession = { ...session, platformId: 'qq' }
     const otherSession = { ...session, platformSessionId: 'other-session' }
-    const registry = new PlatformRegistry([['qq', qq] as const, ['push', other] as const])
-    const store = new MessageStore(database)
+    const registry = platformsOf([['qq', qq] as const, ['push', other] as const])
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(database, undefined, updateStore)
     const sent: tl.TypeUpdates[] = []
     let throwRecallDelivery = false
     await database.create('mtproto_auth_binding', {
@@ -262,19 +285,21 @@ describe('PlatformSubscriptionManager', () => {
       authKeyId: '8899aabbccddeeff', platformId: otherSession.platformId,
       platformSessionId: otherSession.platformSessionId,
     })
-    const updates = new UpdateManager(database, registry, store, (_authKeyId, update) => {
-      if (throwRecallDelivery && (update as tl.RawUpdates).updates.some((item) =>
-        item._ === 'updateEditMessage' || item._ === 'updateEditChannelMessage')) {
-        throwRecallDelivery = false
-        throw new Error('recall delivery failed')
-      }
-      sent.push(update)
-      return 1
+    const updates = new UpdateManager({
+      database, platforms: registry, store, updateStore,
+      sendUpdate: (_authKeyId, update) => {
+        if (throwRecallDelivery && (update as tl.RawUpdates).updates.some((item) =>
+          item._ === 'updateEditMessage' || item._ === 'updateEditChannelMessage')) {
+          throwRecallDelivery = false
+          throw new Error('recall delivery failed')
+        }
+        sent.push(update)
+        return 1
+      },
     })
-    const manager = new PlatformSubscriptionManager(
-      database, registry, store, undefined,
-      (activeSession, event, options) => updates.publish(activeSession, event, options),
-    )
+    const manager = new PlatformSubscriptionManager(database, registry, store, {
+      onCommit: (activeSession, event, options) => updates.publish(activeSession, event, options),
+    })
     const conversation: IMConversation = { id: 'recall-room', kind: 'group', title: 'Recall Room' }
     const recalled: IMMessage = {
       id: 'qq-recalled', conversationId: conversation.id, senderId: 'alice', timestamp: 1,
@@ -443,26 +468,26 @@ describe('PlatformSubscriptionManager', () => {
     await manager.stop()
   })
 
-  it('hides recalled QQ messages when configured while retaining the recalled marker', async () => {
+  it('hides recalled messages when configured while retaining the recalled marker', async () => {
     const database = await createDatabase()
-    const qq = new QQPlatform()
+    const qq = new TombstonePlatform()
     const qqSession = { ...session, platformId: 'qq', platformSessionId: 'qq-hide-session' }
-    const registry = new PlatformRegistry([['qq', qq] as const])
-    const store = new MessageStore(database)
+    const registry = platformsOf([['qq', qq] as const])
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(database, undefined, updateStore)
     const sent: tl.TypeUpdates[] = []
     await database.create('mtproto_auth_binding', {
       authKeyId: '0011223344556677', platformId: qqSession.platformId,
       platformSessionId: qqSession.platformSessionId,
     })
-    const updates = new UpdateManager(database, registry, store, (_authKeyId, update) => {
-      sent.push(update)
-      return 1
-    }, 1, undefined, undefined, undefined, undefined, undefined, 'hide')
-    const manager = new PlatformSubscriptionManager(
-      database, registry, store, undefined,
-      (activeSession, event, options) => updates.publish(activeSession, event, options),
-      undefined, undefined, 'hide',
-    )
+    const updates = new UpdateManager({
+      database, platforms: registry, store, updateStore, recalledMessageMode: 'hide',
+      sendUpdate: (_authKeyId, update) => { sent.push(update); return 1 },
+    })
+    const manager = new PlatformSubscriptionManager(database, registry, store, {
+      onCommit: (activeSession, event, options) => updates.publish(activeSession, event, options),
+      recalledMessageMode: 'hide',
+    })
     const conversation: IMConversation = { id: 'hide-room', kind: 'group', title: 'Hide room' }
     const message = incoming('qq-hide-target', conversation.id)
     await manager.ensure(qqSession)
@@ -479,7 +504,7 @@ describe('PlatformSubscriptionManager', () => {
     const database = await createDatabase()
     const platform = new PushPlatform()
     const store = new MessageStore(database)
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
     const conversation: IMConversation = { id: 'room', kind: 'group', title: 'Push room' }
 
     await Promise.all([manager.ensure(session), manager.ensure(session), manager.ensure(session)])
@@ -501,7 +526,7 @@ describe('PlatformSubscriptionManager', () => {
     const database = await createDatabase()
     const platform = new PushPlatform()
     const store = new MessageStore(database)
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
     const conversation: IMConversation = { id: 'channel', kind: 'channel', title: 'Channel' }
     await manager.ensure(session)
 
@@ -521,9 +546,8 @@ describe('PlatformSubscriptionManager', () => {
     const store = new MessageStore(database)
     const committed: IMEvent[] = []
     const deliveryOptions: unknown[] = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value, options) => {
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value, options) => {
         committed.push(value.event)
         deliveryOptions.push(options)
         return {
@@ -532,7 +556,7 @@ describe('PlatformSubscriptionManager', () => {
           seq: value.event.type === 'message-delete' ? 1 : 2,
         } satisfies tl.RawUpdates
       },
-    )
+    })
     const conversation: IMConversation = { id: 'room', kind: 'group', title: 'Room' }
     await manager.ensure(session)
     await platform.emit({ type: 'message', conversation, message: incoming('original') })
@@ -566,10 +590,9 @@ describe('PlatformSubscriptionManager', () => {
     const platform = new PushPlatform()
     const store = new MessageStore(database)
     const committed: unknown[] = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, event) => { committed.push(event) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, event) => { committed.push(event) },
+    })
     const conversation: IMConversation = { id: 'room', kind: 'group', title: 'Room' }
     await manager.ensure(session)
     await platform.emit({ type: 'message', conversation, message: incoming('1') })
@@ -595,7 +618,7 @@ describe('PlatformSubscriptionManager', () => {
     const database = await createDatabase()
     const platform = new PushPlatform()
     const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), new MessageStore(database),
+      database, platformsOf([['push', platform]]), new MessageStore(database),
     )
     const conversation: IMConversation = { id: 'burst-group', kind: 'group', title: 'Burst Group' }
     await manager.ensure(session)
@@ -628,7 +651,7 @@ describe('PlatformSubscriptionManager', () => {
       platformId: session.platformId, platformSessionId: session.platformSessionId,
     })
     const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), new MessageStore(database),
+      database, platformsOf([['push', platform]]), new MessageStore(database),
     )
     await manager.startActiveSessions()
     expect(platform.subscribeCalls).toBe(1)
@@ -652,10 +675,9 @@ describe('PlatformSubscriptionManager', () => {
       messages: [incoming('3', conversation.id), incoming('2', conversation.id)],
     }))
     const committed: Array<{ event: IMEvent }> = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, event) => { committed.push(event) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, event) => { committed.push(event) },
+    })
 
     await manager.ensure(session)
     await vi.waitFor(() => expect(committed).toHaveLength(2))
@@ -776,7 +798,7 @@ describe('PlatformDataService', () => {
     }))
     const recovered: string[] = []
     const data = new PlatformDataService(
-      platform, session, store, undefined, undefined,
+      platform, session, store, undefined,
       async (event) => {
         if (event.type !== 'message') return
         recovered.push(event.message.id)
@@ -1124,7 +1146,7 @@ describe('PlatformDataService', () => {
     const findProjected = vi.spyOn(store, 'findProjectedByPlatformId')
     const recovered: string[] = []
     const data = new PlatformDataService(
-      platform, session, store, undefined, undefined,
+      platform, session, store, undefined,
       async (event) => {
         if (event.type !== 'message') return
         recovered.push(event.message.id)
@@ -1177,7 +1199,7 @@ describe('PlatformDataService', () => {
       .mockRejectedValueOnce(new Error('temporary upstream failure'))
       .mockResolvedValueOnce({ messages: [incoming('9', conversation.id)] })
     platform.getHistory = getHistory
-    const data = new PlatformDataService(platform, session, store, undefined, () => 10_000)
+    const data = new PlatformDataService(platform, session, store)
 
     await expect(data.syncHistory(conversation.id, { limit: 50 }))
       .rejects.toThrow('temporary upstream failure')
@@ -1249,7 +1271,7 @@ describe('PlatformDataService', () => {
     })
     const recovered: string[] = []
     const data = new PlatformDataService(
-      platform, session, store, undefined, undefined,
+      platform, session, store, undefined,
       async (event) => {
         if (event.type !== 'message') return
         recovered.push(event.message.id)
@@ -1289,6 +1311,23 @@ describe('PlatformDataService', () => {
 
     expect((await data.getDialogs()).map((dialog) => dialog.conversation.id)).toEqual(['raw-user'])
   })
+
+  it('includes cursor in the getDialogsPage SingleFlight dedup key', async () => {
+    const database = await createDatabase()
+    const platform = new PushPlatform()
+    platform.capabilities.history = true
+    const release = Promise.withResolvers<void>()
+    platform.getDialogs = vi.fn(async () => { await release.promise; return { dialogs: [] } })
+    const data = new PlatformDataService(platform, session, new MessageStore(database))
+    const p1 = data.getDialogsPage({ limit: 10, cursor: 'a' })
+    const p2 = data.getDialogsPage({ limit: 10, cursor: 'b' })
+    const p3 = data.getDialogsPage({ limit: 10, cursor: 'a' })
+    await vi.waitFor(() => expect(platform.getDialogs).toHaveBeenCalledTimes(2))
+    expect(p3).toBe(p1)
+    expect(p2).not.toBe(p1)
+    release.resolve()
+    await Promise.all([p1, p2, p3])
+  })
 })
 
 describe('IMPlatformService', () => {
@@ -1300,10 +1339,10 @@ describe('IMPlatformService', () => {
     const replacement = { ...session, platformSessionId: 'session-two' }
     const lifecycle: Array<{ event: string, sessionId: string }> = []
     const committed: string[] = []
-    service.onSessionChange((event, binding) => {
+    ctx.on('im-platform/session', (event, binding) => {
       lifecycle.push({ event, sessionId: binding.session.platformSessionId })
     })
-    service.onCommittedEvent((_activeSession, value) => {
+    ctx.on('im-platform/event-committed', (_activeSession, value) => {
       if (value.event.type === 'message') committed.push(value.event.message.id)
     })
 
@@ -1353,21 +1392,20 @@ describe('IMPlatformService', () => {
   })
 })
 
-describe('PlatformRegistry', () => {
+describe('IMPlatformService registration', () => {
   it('rejects duplicate IDs and resolves independent adapters', () => {
+    const service = new IMPlatformService(new Context())
     const first = new PushPlatform()
-    expect(() => new PlatformRegistry([
-      ['push', first], ['push', new PushPlatform()],
-    ])).toThrow('duplicate IM platform ID')
-    const registry = new PlatformRegistry([['push', first]])
-    expect(registry.require('push')).toBe(first)
-    expect(() => registry.require('missing')).toThrow('not registered')
+    service.register(first, 'push')
+    expect(() => service.register(new PushPlatform(), 'push')).toThrow('duplicate IM platform ID')
+    expect(service.require('push')).toBe(first)
+    expect(() => service.require('missing')).toThrow('not registered')
 
     const second = new PushPlatform()
-    const unregister = registry.register('second', second)
-    expect(registry.ids).toEqual(['push', 'second'])
+    const unregister = service.register(second, 'second')
+    expect(service.ids).toEqual(['push', 'second'])
     unregister()
-    expect(registry.get('second')).toBeUndefined()
+    expect(service.get('second')).toBeUndefined()
   })
 
   it('cold-syncs requests without requiring dialog history support', async () => {
@@ -1380,7 +1418,7 @@ describe('PlatformRegistry', () => {
       group: { id: 'group-1', kind: 'group', title: 'Group 1' },
     }
     platform.getRequests = vi.fn(async () => ({ requests: [request] }))
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
 
     await manager.ensure(session)
     await vi.waitFor(async () => {
@@ -1400,10 +1438,9 @@ describe('PlatformRegistry', () => {
     const committed: IMEvent[] = []
     const cold = Promise.withResolvers<{ requests: IMRequest[] }>()
     platform.getRequests = vi.fn(async () => cold.promise)
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { committed.push(value.event) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value) => { committed.push(value.event) },
+    })
     const pending: IMRequest = {
       id: 'racing-request', kind: 'friend', state: 'pending', createdAt: 100,
       requester: { id: 'alice', firstName: 'Alice' },
@@ -1441,7 +1478,7 @@ describe('PlatformRegistry', () => {
     platform.getRequests = vi.fn(async (_session, query) => query?.cursor
       ? { requests: [{ ...first, state: 'accepted' as const }, second], nextCursor: 'cursor-2' }
       : { requests: [first], nextCursor: 'cursor-2' })
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
 
     await manager.ensure(session)
     await vi.waitFor(async () => {
@@ -1461,10 +1498,9 @@ describe('PlatformRegistry', () => {
     const platform = new PushPlatform()
     const store = new MessageStore(database)
     const committed: IMEvent[] = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { committed.push(value.event) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value) => { committed.push(value.event) },
+    })
     const request: IMRequest = {
       id: 'recovery-request', kind: 'friend', state: 'accepted', createdAt: 100,
       requester: { id: 'alice', firstName: 'Alice' },
@@ -1491,10 +1527,9 @@ describe('PlatformRegistry', () => {
     const platform = new PushPlatform()
     const store = new MessageStore(database)
     const committed: any[] = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { committed.push(value) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value) => { committed.push(value) },
+    })
     const pending: IMRequest = {
       id: 'request-1', kind: 'friend', state: 'pending',
       requester: { id: 'alice', firstName: 'Alice' }, message: 'hello', createdAt: 100,
@@ -1567,10 +1602,9 @@ describe('PlatformRegistry', () => {
     const platform = new PushPlatform()
     const store = new MessageStore(database)
     const committed: IMEvent[] = []
-    const manager = new PlatformSubscriptionManager(
-      database, new PlatformRegistry([['push', platform]]), store, undefined,
-      (_session, value) => { committed.push(value.event) },
-    )
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store, {
+      onCommit: (_session, value) => { committed.push(value.event) },
+    })
     const request: IMRequest = {
       id: 'replay-request', kind: 'friend', state: 'pending',
       requester: { id: 'alice', firstName: 'Alice' },
@@ -1596,7 +1630,7 @@ describe('PlatformRegistry', () => {
       id: 'dialog-request', kind: 'friend', state: 'pending', createdAt: 100,
       requester: { id: 'alice', firstName: 'Alice' },
     }
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
     await manager.ensure(session)
     await platform.emit({ type: 'request', request: inboxRequest })
     const upstream = {
@@ -1618,7 +1652,7 @@ describe('PlatformRegistry', () => {
     const platform = new PushPlatform()
     platform.capabilities.history = true
     const store = new MessageStore(database)
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([['push', platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([['push', platform]]), store)
     await manager.ensure(session)
     await platform.emit({ type: 'request', request: {
       id: 'after-inbox-request', kind: 'friend', state: 'pending', createdAt: 100,
@@ -1697,35 +1731,11 @@ describe('PlatformRegistry', () => {
     expect(platform.getDialogs).toHaveBeenLastCalledWith(session, { limit: 1, afterId: undefined })
   })
 
-  it('migrates loader-qualified platform IDs across sessions and auth bindings', async () => {
-    const database = await createDatabase()
-    const legacyId = 'parent-group:static'
-    await database.create('mtproto_platform_session', {
-      id: 'legacy-session', platformId: legacyId, userId: 'self', credentials: {}, metadata: {},
-      active: true, createdAt: new Date(),
-    })
-    await database.create('mtproto_auth_session', {
-      id: 'legacy-auth', virtualPhone: '88800001', totpSecret: '11'.repeat(20),
-      platformId: legacyId, platformSessionId: 'legacy-session',
-    })
-    await database.create('mtproto_auth_binding', {
-      authKeyId: '0011223344556677', platformId: legacyId, platformSessionId: 'legacy-session',
-    })
-
-    await expect(migrateQualifiedPlatformIds(database, 'static')).resolves.toBe(1)
-    expect(await database.get('mtproto_platform_session', { id: 'legacy-session' }))
-      .toMatchObject([{ platformId: 'static' }])
-    expect(await database.get('mtproto_auth_session', { id: 'legacy-auth' }))
-      .toMatchObject([{ platformId: 'static' }])
-    expect(await database.get('mtproto_auth_binding', { authKeyId: '0011223344556677' }))
-      .toMatchObject([{ platformId: 'static' }])
-  })
-
   it('increments unreadCount for live incoming messages without double-counting recovery deliveries', async () => {
     const database = await createDatabase()
     const platform = new PushPlatform()
     const store = new MessageStore(database)
-    const manager = new PlatformSubscriptionManager(database, new PlatformRegistry([[session.platformId, platform]]), store)
+    const manager = new PlatformSubscriptionManager(database, platformsOf([[session.platformId, platform]]), store)
     const conversation: IMConversation = { id: 'dm-unread', kind: 'direct', title: 'DM Unread' }
     await manager.ensure(session)
 
@@ -1753,7 +1763,7 @@ describe('PlatformRegistry', () => {
     }))
     const recovered: IMEvent[] = []
     const data = new PlatformDataService(
-      platform, session, store, undefined, undefined,
+      platform, session, store, undefined,
       async (event) => { recovered.push(event) },
     )
 

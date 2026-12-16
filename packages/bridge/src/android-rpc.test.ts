@@ -4,7 +4,7 @@ import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import { isBareVector } from '@mtproto-relay/mtproto'
 import Long from 'long'
-import { androidRpcHandlers } from './android-rpc.js'
+import { androidRpcHandlers } from './rpc-stubs.js'
 
 function roundTrip(object: tl.TlObject): tl.TlObject {
   const bytes = TlBinaryWriter.serializeObject(__tlWriterMap, object)

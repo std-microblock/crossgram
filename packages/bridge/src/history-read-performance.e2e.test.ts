@@ -4,7 +4,7 @@ import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
-import { PlatformDataService } from './platform-manager.js'
+import { PlatformDataService } from './platform-data.js'
 import type { IMConversation, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {

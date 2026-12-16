@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import Long from 'long'
 import type { Context } from 'cordis'
 import type { ServerRpcContext } from '@mtproto-relay/mtproto'
-import { createSessionResolver, finalizeAuthorizedSession } from './index.js'
-import type { BridgeSessionState } from './bridge-service.js'
+import {
+  createSessionResolver, finalizeAuthorizedSession, type BridgeSessionState,
+} from './session-service.js'
+import type { SessionIndex } from './rpc/index.js'
 import type { PlatformSession } from './platform.js'
 
 const authKeyId = new Uint8Array(8).fill(0x11)
@@ -11,11 +13,15 @@ const session = {
   platformId: 'qqnt', platformSessionId: 'qq-main', userId: 'self', credentials: {}, metadata: {},
 }
 
-function createRpc(connection: object, platformData: { value: BridgeSessionState | null }): ServerRpcContext {
+function createRpc(
+  connection: object,
+  platformData: { value: BridgeSessionState | null },
+  key: Uint8Array = authKeyId,
+): ServerRpcContext {
   return {
     connection: connection as ServerRpcContext['connection'],
     apiLayer: 228,
-    authKeyId,
+    authKeyId: key,
     sessionId: Long.ONE,
     isAuthorized: true,
     clientInfo: {
@@ -43,29 +49,27 @@ function setup(onAuthorizedSession: (session: PlatformSession, authKey: string, 
     },
   } as unknown as Context
   const subscriptions = { ensure: vi.fn(async () => {}) }
-  const resolve = createSessionResolver(
-    context,
-    { get: vi.fn(() => platform) } as never,
-    () => ({}) as never,
-    () => ({}) as never,
-    {} as never,
-    { getUser: vi.fn(async () => ({ id: 1 })) } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    subscriptions as never,
-    {} as never,
-    {} as never,
-    {},
-    async () => {},
-    undefined,
-    1,
-    undefined,
+  const sharedStates = new Map<string, SessionIndex>()
+  const resolve = createSessionResolver({
+    ctx: context,
+    platforms: { get: vi.fn(() => platform), require: vi.fn(() => platform), ids: ['qqnt'] } as never,
+    stickerRpcFor: () => ({}) as never,
+    reactionRpcFor: () => ({}) as never,
+    resources: {} as never,
+    store: { getUser: vi.fn(async () => ({ id: 1 })) } as never,
+    drafts: {} as never,
+    notificationSettings: {} as never,
+    blockedPeers: {} as never,
+    dialogFolders: {} as never,
+    subscriptions: subscriptions as never,
+    uploads: {} as never,
+    systemPeers: {} as never,
+    onDraftUpdate: async () => {},
     onAuthorizedSession,
-    {} as never,
-  )
-  return { resolve, subscriptions }
+    messageProjection: {} as never,
+    sharedStates,
+  })
+  return { resolve, subscriptions, sharedStates }
 }
 
 describe('createSessionResolver authorization lifecycle', () => {
@@ -111,5 +115,21 @@ describe('createSessionResolver authorization lifecycle', () => {
     expect(onAuthorizedSession.mock.calls.map(([, , rpc]) => rpc.connection)).toEqual([
       first.connection, second.connection, second.connection,
     ])
+  })
+
+  it('shares one SessionIndex per platformSessionId across devices and releases it on deactivation', async () => {
+    const { resolve, sharedStates } = setup(async () => {})
+    const first = createRpc({}, { value: null }, new Uint8Array(8).fill(0x11))
+    const second = createRpc({}, { value: null }, new Uint8Array(8).fill(0x22))
+
+    await resolve(first)
+    const initial = sharedStates.get(session.platformSessionId)
+    expect(initial).toBeDefined()
+    await resolve(second)
+    expect(sharedStates.size).toBe(1)
+    expect(sharedStates.get(session.platformSessionId)).toBe(initial)
+
+    resolve.releaseSession(session.platformSessionId)
+    expect(sharedStates.size).toBe(0)
   })
 })

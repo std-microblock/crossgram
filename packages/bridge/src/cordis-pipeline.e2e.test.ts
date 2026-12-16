@@ -4,7 +4,8 @@ import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import { describe, expect, it } from 'vitest'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
-import { PlatformRegistry, PlatformSubscriptionManager } from './platform-manager.js'
+import { IMPlatformService } from './platform-service.js'
+import { PlatformSubscriptionManager } from './platform-subscriptions.js'
 import type {
   IMConversation,
   IMEvent,
@@ -75,36 +76,21 @@ describe('bridge Cordis event pipeline e2e', () => {
       content: { parts: [{ type: 'text', text: 'hello from the adapter' }] },
     }
     const stages: string[] = []
-    const fibers: string[] = []
-    ctx.on('bridge/platform-event', async function (_session, _event, _options, next) {
-      stages.push('ingest')
-      fibers.push(this.fiber.name)
-      expect(this.bridgeSession).toEqual({ platform, session })
-      expect(this.bridgeEvent.event).toMatchObject({ type: 'message' })
-      return next()
-    })
-    ctx.on('bridge/platform-event/publish', async function (_session, _event, _options, next) {
-      stages.push('publish')
-      return next()
-    })
     ctx.on('im-platform/event-committed', () => {
       stages.push('committed')
     })
 
     let manager!: PlatformSubscriptionManager
     const bridgeFiber = ctx.plugin(async (bridgeCtx) => {
-      manager = new PlatformSubscriptionManager(
-        ctx.database,
-        new PlatformRegistry([['event-platform', platform]]),
-        new MessageStore(ctx.database),
-        undefined,
-        async () => {
+      const platforms = new IMPlatformService(bridgeCtx)
+      platforms.register(platform, 'event-platform')
+      manager = new PlatformSubscriptionManager(ctx.database, platforms, new MessageStore(ctx.database), {
+        onCommit: async (committedSession, committedEvent) => {
           stages.push('delivered')
+          platforms.emitCommittedEvent(committedSession, committedEvent)
           return { _: 'updates', updates: [], users: [], chats: [], date: 1, seq: 1 }
         },
-        undefined,
-        bridgeCtx,
-      )
+      })
       await manager.ensure(session)
       return () => manager.stop()
     })
@@ -115,8 +101,7 @@ describe('bridge Cordis event pipeline e2e', () => {
 
       expect(await new MessageStore(ctx.database).readHistory(session.platformSessionId, conversation.id))
         .toMatchObject([{ id: message.id, content: message.content }])
-      expect(stages).toEqual(['ingest', 'publish', 'delivered', 'committed'])
-      expect(fibers).toEqual(['platformEventFiber'])
+      expect(stages).toEqual(['delivered', 'committed'])
 
       await bridgeFiber.dispose()
       expect(platform.unsubscribeCalls).toBe(1)

@@ -37,10 +37,10 @@ export interface CrossGramServerConfig {
 export interface PlatformAccountDashboardData {
   accounts: PlatformAccountView[]
   serverConfig: CrossGramServerConfig
-  loginTokenApprovalUrl: string
   updatedAt: number
   refresh(): Promise<void>
   setLoginPassword(platformId: string, password: string | null): Promise<void>
+  approveLoginToken(platformId: string, token: string): Promise<void>
 }
 
 export interface StickerDashboardAccount {

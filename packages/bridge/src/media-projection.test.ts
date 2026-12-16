@@ -9,10 +9,11 @@ import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
-import {
-  demoteStickerMedia, DialogRpc, makeTlArticleMedia, makeTlMessageMedia, projectTlMessage, stableId,
-  stickerSharesMessage,
-} from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { makeTlMessageMedia } from './projection/tl-media.js'
+import { demoteStickerMedia, projectTlMessage, stickerSharesMessage } from './projection/tl-message.js'
+import { makeTlArticleMedia } from './projection/tl-rich.js'
+import { stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import { ReactionRpc } from './reaction-rpc.js'
@@ -294,7 +295,7 @@ async function createStore() {
   const peerId = (await store.upsertUser(session, {
     id: conversation.id, firstName: conversation.title,
   })).id
-  return { store, peerId }
+  return { store, peerId, database: ctx.database }
 }
 
 function historyRequest(userId: number): tl.messages.RawGetHistoryRequest {
@@ -685,7 +686,7 @@ describe('rich-media projection', () => {
         geo: { _: 'geoPoint', lat: 31.230254, long: 121.539386 },
         title: '如家精选酒店(上海陆家嘴羽山路源深体育中心地铁站店)',
         address: '上海市浦东新区羽山路166号',
-        provider: 'QQ',
+        provider: '',
       },
     })
     expect(message.entities).toBeUndefined()
@@ -867,7 +868,7 @@ describe('rich-media projection', () => {
   })
 
   it('preserves mentions, custom emoji, and partial blockquotes in rich-message history', async () => {
-    const { store, peerId } = await createStore()
+    const { store, peerId, database } = await createStore()
     const definition = {
       key: 'custom:article',
       presentation: {
@@ -892,7 +893,7 @@ describe('rich-media projection', () => {
       ] },
       reactionContext: { available: [definition], reactions: [], maxSelected: 1 },
     }
-    const reactions = new ReactionRpc(platform, session)
+    const reactions = new ReactionRpc(platform, session, database)
     const result = await new DialogRpc({ ...platform, async getHistory() { return { messages: [article] } }, }, session, store, {
         dcId: 1,
         reactions: reactions,

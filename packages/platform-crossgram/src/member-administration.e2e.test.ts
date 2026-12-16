@@ -6,7 +6,9 @@ import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { type RpcResult, type ServerRpcContext } from '@mtproto-relay/mtproto'
-import { DialogRpc, stableId } from '../../bridge/src/dialogs.js'
+import { DialogRpc } from '../../bridge/src/rpc/index.js'
+import { createTestDialogStore } from '../../bridge/src/rpc/test-helper.js'
+import { stableId } from '../../bridge/src/util/ids.js'
 import { createCordisRpcTestHarness } from '../../bridge/src/rpc-test-harness.js'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import type { PlatformSession } from '../../bridge/src/platform.js'
@@ -17,8 +19,11 @@ const session: PlatformSession = {
   platformSessionId: 'qq-admin-e2e', platformId: 'qqnt', userId: 'self', credentials: {}, metadata: {},
 }
 let server: Server | undefined
+let cleanupStore: (() => Promise<void>) | undefined
 
 afterEach(async () => {
+  await cleanupStore?.()
+  cleanupStore = undefined
   if (!server?.listening) return
   const closed = new Promise<void>((resolve, reject) => {
     server!.close((error) => error ? reject(error) : resolve())
@@ -118,7 +123,9 @@ describe('QQ administrator management E2E', () => {
     if (!address || typeof address === 'string') throw new Error('missing test server address')
 
     const platform = new QQNTPlatform({ endpoint: `http://127.0.0.1:${address.port}/v1` })
-    const dialogs = new DialogRpc(platform, session)
+    const testStore = await createTestDialogStore()
+    cleanupStore = testStore.dispose
+    const dialogs = new DialogRpc(platform, session, testStore.store)
     const harness = createCordisRpcTestHarness()
     harness.register('messages.getDialogs', async (_context, request) =>
       dialogs.getDialogs(request as tl.messages.RawGetDialogsRequest))

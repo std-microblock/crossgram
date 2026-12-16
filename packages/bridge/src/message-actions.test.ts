@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   MessageActionUnavailableError, PlatformMessageActions, messageRuleAllows,
-} from './message-actions.js'
+} from './rpc/index.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {

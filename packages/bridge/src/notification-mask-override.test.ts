@@ -3,7 +3,10 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Long from 'long'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { MessageStore } from './message-store.js'
+import { DialogRpc } from './rpc/index.js'
+import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { defineModels } from './models.js'
 import { MUTE_FOREVER, NotificationSettingsStore } from './notification-settings.js'
 import type { IMConversation, IMPlatform, PlatformSession } from './platform.js'
@@ -22,7 +25,7 @@ afterEach(async () => {
   await Promise.all(disposals.splice(0).map(dispose => dispose()))
 })
 
-async function createSettings(autoMuteGroupChats = true): Promise<NotificationSettingsStore> {
+async function createSettings(autoMuteGroupChats = true): Promise<{ settings: NotificationSettingsStore, store: MessageStore }> {
   const ctx = new Context()
   const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
   await Promise.all(fibers)
@@ -32,7 +35,7 @@ async function createSettings(autoMuteGroupChats = true): Promise<NotificationSe
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return new NotificationSettingsStore(ctx.database, autoMuteGroupChats)
+  return { settings: new NotificationSettingsStore(ctx.database, autoMuteGroupChats), store: new MessageStore(ctx.database) }
 }
 
 function basePlatform(conversations: IMConversation[], extra: Partial<IMPlatform> = {}): IMPlatform {
@@ -49,15 +52,16 @@ function basePlatform(conversations: IMConversation[], extra: Partial<IMPlatform
     async getHistory() { return { messages: [] } },
     async getUser(_session, id) { return { id, firstName: id } },
     async sendMessage() { throw new Error('send is disabled') },
+    resolveNotificationPolicy: groupMaskNotificationPolicy,
     ...extra,
   } as IMPlatform
 }
 
 async function loadDialogs(
   platform: IMPlatform,
-  settings: NotificationSettingsStore,
+  env: { settings: NotificationSettingsStore, store: MessageStore },
 ): Promise<DialogRpc> {
-  const dialogs = new DialogRpc(platform, session, undefined, { notificationSettings: settings })
+  const dialogs = new DialogRpc(platform, session, env.store, { notificationSettings: env.settings })
   await dialogs.getDialogs({
     _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
     offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,

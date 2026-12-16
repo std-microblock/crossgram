@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { TelegramClient, Long, MemoryStorage, type tl } from '@mtcute/node'
 import { addPublicKey } from '@mtcute/core/utils.js'
 import { NodeCryptoProvider } from '@mtcute/node/utils.js'
-import { generateLoginCode } from '../../bridge/src/login-code.js'
+import { generateLoginCode } from '../../bridge/src/auth.js'
 import {
   parseHistoryProfileOptions, percentile, stableSyntheticId, type HistoryProfileOptions,
 } from './profile-history-utils.js'

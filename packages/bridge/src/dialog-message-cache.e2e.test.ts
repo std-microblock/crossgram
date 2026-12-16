@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
@@ -60,18 +60,9 @@ const platform: IMPlatform = {
   async sendMessage() { throw new Error('send is disabled') },
 }
 
-interface DialogMessageIndexes {
-  _messageToTl: Map<string, number>
-  _tlToMessage: Map<number, unknown>
-  _messageOutgoingByTl: Map<number, boolean>
-}
-
 /** Stands in for the bound having evicted everything the device once indexed. */
 function dropDeviceMessageIndexes(rpc: DialogRpc): void {
-  const indexes = rpc as unknown as DialogMessageIndexes
-  indexes._messageToTl.clear()
-  indexes._tlToMessage.clear()
-  indexes._messageOutgoingByTl.clear()
+  rpc.state.index.clearMessages()
 }
 
 const disposals: Array<() => Promise<void>> = []
@@ -121,7 +112,7 @@ describe('dialog message index bound', () => {
       { _: 'message', id: targetTlId, message: 'the message being replied to' },
     ])
     // The miss re-populated the index from the durable row.
-    expect((rpc as unknown as DialogMessageIndexes)._tlToMessage.has(targetTlId)).toBe(true)
+    expect(rpc.state.index.tlToMessage.has(targetTlId)).toBe(true)
   })
 
   it('re-resolves a reply target from the store after the index dropped it', async () => {

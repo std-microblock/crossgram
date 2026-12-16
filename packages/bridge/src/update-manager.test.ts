@@ -7,19 +7,22 @@ import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import type { ServerConnection } from '@mtproto-relay/mtproto'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
 import type { IMConversation, IMMessage, IMPlatform, IMRequest, PlatformSession } from './platform.js'
-import { UpdateManager } from './update-manager.js'
+import { UpdateManager, type UpdateManagerOptions } from './update-manager.js'
 import { BlockedPeerStore, type BlockedContentMode } from './blocked-peers.js'
-import {
-  customReactionDocumentId, legacyInlineCustomEmojiDocumentId, ReactionRpc,
-} from './reaction-rpc.js'
+import { customReactionDocumentId, ReactionRpc } from './reaction-rpc.js'
 import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
 import { MessageProjectionPipeline } from './projection/pipeline.js'
+import { peerTlSeed, stableId } from './util/ids.js'
+
+const platformsFor = (id: string, target: IMPlatform) => ({
+  get: (key: string) => key === id ? target : undefined,
+  require: (key: string) => { if (key !== id) throw new Error(`missing platform ${key}`); return target },
+})
 
 const session: PlatformSession = {
   platformSessionId: 'updates-session', platformId: 'updates-platform', userId: 'self',
@@ -56,11 +59,11 @@ afterEach(async () => {
 async function createHarness(
   updateDeliveryRetention?: number,
   targetPlatform: IMPlatform = platform,
-  projectSticker?: ConstructorParameters<typeof UpdateManager>[6],
+  projectSticker?: UpdateManagerOptions['projectSticker'],
   deliveredConnections = 1,
   blockedMode?: BlockedContentMode,
-  registerReactions?: ConstructorParameters<typeof UpdateManager>[8],
-  registerCustomEmoji?: ConstructorParameters<typeof UpdateManager>[11],
+  registerReactions?: UpdateManagerOptions['registerReactions'],
+  registerCustomEmoji?: UpdateManagerOptions['registerCustomEmoji'],
 ) {
   const ctx = new Context()
   const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
@@ -83,19 +86,24 @@ async function createHarness(
   // Share the update store with the test so cases can plant deliveries that no
   // publisher of this process owns, the way a restart leaves them behind.
   const updateStore = new MemoryUpdateStore({ retention: updateDeliveryRetention })
-  const store = new MessageStore(
-    ctx.database, updateDeliveryRetention, updateStore, undefined, messageProjection,
-  )
+  const store = new MessageStore(ctx.database, updateDeliveryRetention, updateStore)
   const blockedPeers = blockedMode ? new BlockedPeerStore(ctx.database, blockedMode) : undefined
-  const manager = new UpdateManager(
-    ctx.database, new PlatformRegistry([[session.platformId, targetPlatform]]), store,
-    (authKeyId, update, excludeConnection) => {
+  const manager = new UpdateManager({
+    database: ctx.database,
+    platforms: platformsFor(session.platformId, targetPlatform),
+    store,
+    updateStore,
+    sendUpdate: (authKeyId, update, excludeConnection) => {
       sent.push({ authKeyId, update, excludeConnection })
       return deliveredConnections
     },
-    1, undefined, projectSticker, blockedPeers, registerReactions, messageProjection,
-    undefined, registerCustomEmoji,
-  )
+    dcId: 1,
+    projectSticker,
+    blockedPeers,
+    registerReactions,
+    messageProjection,
+    registerCustomEmoji,
+  })
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
@@ -182,7 +190,7 @@ describe('UpdateManager', () => {
   })
 
   it('only requests immediate channel pagination while another durable page is available', async () => {
-    const { store, manager } = await createHarness()
+    const { store, updateStore, manager } = await createHarness()
     const channelId = 1234
     const request = {
       _: 'updates.getChannelDifference' as const,
@@ -194,7 +202,7 @@ describe('UpdateManager', () => {
     for (let i = 0; i < 3; i++) {
       const key = 'pagination-' + i
       const delivery = await store.prepareUpdateDelivery(key, session.platformSessionId, 1, 100 + i, channelId)
-      if (i < 2) await store.setUpdatePayload(key, { _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq })
+      if (i < 2) await updateStore.setPayload(key, { _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq })
     }
     expect(await manager.getChannelDifference(session.platformSessionId, request))
       .toMatchObject({ final: false, pts: 2 })
@@ -202,20 +210,20 @@ describe('UpdateManager', () => {
       .toMatchObject({ final: true, pts: 3, timeout: 1 })
     expect(roundTrip(await manager.getChannelDifference(session.platformSessionId, { ...request, pts: 3 })))
       .toMatchObject({ final: true, pts: 3, timeout: 1 })
-    const pending = await store.getUpdateDelivery('pagination-2')
-    await store.setUpdatePayload('pagination-2', { _: 'updates', updates: [], users: [], chats: [], date: pending!.date, seq: pending!.seq })
+    const pending = await updateStore.get('pagination-2')
+    await updateStore.setPayload('pagination-2', { _: 'updates', updates: [], users: [], chats: [], date: pending!.date, seq: pending!.seq })
     expect(await manager.getChannelDifference(session.platformSessionId, { ...request, pts: 3 }))
       .toMatchObject({ final: true, pts: 4, timeout: 30 })
   })
 
   it('asks the client to reset a channel whose updates fell out of the retained window', async () => {
     // 每个频道只保留两条 delivery：更旧的更新被清理后，客户端手上的 pts 已经补不上连续的一段。
-    const { store, manager } = await createHarness(2)
+    const { store, updateStore, manager } = await createHarness(2)
     const channelId = 4321
     for (let index = 0; index < 4; index++) {
       const key = `retained-${index}`
       const delivery = await store.prepareUpdateDelivery(key, session.platformSessionId, 1, 100 + index, channelId)
-      await store.setUpdatePayload(key, {
+      await updateStore.setPayload(key, {
         _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
       })
     }
@@ -233,12 +241,12 @@ describe('UpdateManager', () => {
   })
 
   it('keeps streaming a contiguous window instead of asking for a reset', async () => {
-    const { store, manager } = await createHarness()
+    const { store, updateStore, manager } = await createHarness()
     const channelId = 4322
     for (let index = 0; index < 3; index++) {
       const key = `contiguous-${index}`
       const delivery = await store.prepareUpdateDelivery(key, session.platformSessionId, 1, 100 + index, channelId)
-      await store.setUpdatePayload(key, {
+      await updateStore.setPayload(key, {
         _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
       })
     }
@@ -256,12 +264,12 @@ describe('UpdateManager', () => {
   })
 
   it('asks for a reset once the backlog exceeds one catch-up window', async () => {
-    const { store, manager } = await createHarness()
+    const { store, updateStore, manager } = await createHarness()
     const channelId = 4323
     const delivery = await store.prepareUpdateDelivery(
       'backlog', session.platformSessionId, 1_002, 100, channelId,
     )
-    await store.setUpdatePayload('backlog', {
+    await updateStore.setPayload('backlog', {
       _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
     })
     const buildTooLong = vi.fn(async (requestedChannel: number, latestPts: number) =>
@@ -279,12 +287,12 @@ describe('UpdateManager', () => {
   })
 
   it('asks for a reset when the client pts is newer than the relay journal', async () => {
-    const { store, manager } = await createHarness()
+    const { store, updateStore, manager } = await createHarness()
     const channelId = 4324
     const delivery = await store.prepareUpdateDelivery(
       'client-ahead', session.platformSessionId, 1, 100, channelId,
     )
-    await store.setUpdatePayload('client-ahead', {
+    await updateStore.setPayload('client-ahead', {
       _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
     })
     const buildTooLong = vi.fn(async (requestedChannel: number, latestPts: number) =>
@@ -471,17 +479,18 @@ describe('UpdateManager', () => {
   })
 
   it('registers live custom reactions with the same document ID used by history RPCs', async () => {
-    const reactionRpc = new ReactionRpc({
+    let reactionRpc!: ReactionRpc
+    const harness = await createHarness(
+      undefined, platform, undefined, 1, undefined,
+      (_session, message) => reactionRpc.registerContext(message.conversationId, message.reactionContext),
+    )
+    reactionRpc = new ReactionRpc({
       ...platform,
       capabilities: {
         ...platform.capabilities,
         reactions: { read: true, write: true, events: true, actorList: false, maxSelected: 20 },
       },
-    }, session)
-    const harness = await createHarness(
-      undefined, platform, undefined, 1, undefined,
-      (_session, message) => reactionRpc.registerContext(message.conversationId, message.reactionContext),
-    )
+    }, session, harness.ctx.database)
     const conversation: IMConversation = { id: 'custom-reaction-group', kind: 'group', title: 'Custom' }
     const definition = {
       key: 'custom:wave',
@@ -543,7 +552,7 @@ describe('UpdateManager', () => {
     }
     const harness = await createHarness(undefined, targetPlatform)
     const ingested = await harness.store.ingest(session, conversation, message)
-    const reactions = new ReactionRpc(targetPlatform, session)
+    const reactions = new ReactionRpc(targetPlatform, session, harness.ctx.database)
     const rpc = new DialogRpc(targetPlatform, session, harness.store, {
         dcId: 1,
         reactions: reactions,
@@ -585,7 +594,9 @@ describe('UpdateManager', () => {
     const alice = await harness.store.getUser(session.platformId, 'alice')
     await harness.blockedPeers!.block(session.platformSessionId, 'alice')
 
+    const listScan = vi.spyOn(harness.store, 'listProjectedMessages')
     await harness.manager.publishPeerBlocked(session, alice!.id, true, new Date(1_800_000_000_000))
+    expect(listScan).not.toHaveBeenCalled()
     expect(harness.sent).toHaveLength(2)
     expect(harness.sent.map(({ update }) => (update as tl.RawUpdates).updates[0])).toMatchObject([
       { _: 'updatePeerBlocked', blocked: true, peerId: { _: 'peerUser', userId: alice!.id } },
@@ -653,7 +664,7 @@ describe('UpdateManager', () => {
   })
 
   it('replays an in-memory phone snapshot only to its reconnecting authorized binding', async () => {
-    const { ctx, manager, sent, store } = await createHarness()
+    const { ctx, manager, sent, updateStore } = await createHarness()
     await ctx.database.create('mtproto_auth_binding', {
       authKeyId: '1021324354657687', platformId: session.platformId, platformSessionId: session.platformSessionId,
     })
@@ -674,7 +685,7 @@ describe('UpdateManager', () => {
     expect(roundTrip(sent[0]!.update)).toMatchObject({ _: 'updateShort', update })
     expect(await manager.publishPhoneCall(session, update, '0011223344556677')).toBe(1)
     expect(sent).toHaveLength(2)
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toEqual([])
+    expect(await updateStore.getPending(session.platformSessionId)).toEqual([])
   })
 
   it('advances persisted state and targets only auth keys bound to the source platform session', async () => {
@@ -753,7 +764,7 @@ describe('UpdateManager', () => {
   })
 
   it('correlates observer-auth-key pushes with the sending client random ID', async () => {
-    const { ctx, store, manager, sent } = await createHarness()
+    const { ctx, store, updateStore, manager, sent } = await createHarness()
     await ctx.database.create('mtproto_auth_binding', {
       authKeyId: '1122334455667788',
       platformId: session.platformId,
@@ -805,7 +816,7 @@ describe('UpdateManager', () => {
         replyTo: { _: 'messageReplyHeader', replyToMsgId, replyToTopId: 1 },
       } },
     ])
-    const delivery = await store.getUpdateDelivery(
+    const delivery = await updateStore.get(
       `${session.platformSessionId}:message:${result.message.id}`,
     )
     expect(delivery?.payload).toMatchObject({
@@ -819,7 +830,7 @@ describe('UpdateManager', () => {
   })
 
   it('returns RPC-delivered replacements while excluding only the requester connection', async () => {
-    const { ctx, store, manager, sent } = await createHarness(undefined, platform, undefined, 1)
+    const { ctx, store, updateStore, manager, sent } = await createHarness(undefined, platform, undefined, 1)
     await ctx.database.create('mtproto_auth_binding', {
       authKeyId: '1122334455667788',
       platformId: session.platformId,
@@ -873,19 +884,19 @@ describe('UpdateManager', () => {
     })
     expect(sent.slice(0, 2).every(({ update }) => update === deletePayload)).toBe(true)
     expect(sent.slice(2).every(({ update }) => update === replacementPayload)).toBe(true)
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toEqual([])
+    expect(await updateStore.getPending(session.platformSessionId)).toEqual([])
   })
 
 
-  it('converts supplementary-plane mention offsets to Telegram UTF-16 offsets in live updates', async () => {
+  it('preserves UTF-16 mention offsets after supplementary-plane characters in live updates', async () => {
     const { store, manager, sent } = await createHarness()
     const conversation: IMConversation = { id: 'emoji-mentions', kind: 'group', title: 'Emoji Mentions' }
-    // 两个 emoji 各占 2 个 UTF-16 码元：mention 前缀 2 emoji + 1 空格 = 5 码元，JS 下标只算 3。
+    // 两个 emoji 各占 2 个 UTF-16 码元：IMTextEntity.offset 按 UTF-16 码元计数，2 emoji + 1 空格 = 5。
     const text = '😀😀 @Bob 加群'
     const message: IMMessage = {
       id: 'emoji-mention-live', conversationId: conversation.id, senderId: 'alice', timestamp: 1_800_000_000,
       content: { parts: [{ type: 'text', text, entities: [
-        { type: 'mention', offset: 3, length: 4, userId: 'bob' },
+        { type: 'mention', offset: 5, length: 4, userId: 'bob' },
       ] }] },
     }
     const result = await store.ingest(session, conversation, message)
@@ -984,11 +995,12 @@ describe('UpdateManager', () => {
         },
       },
     }
-    const reactions = new ReactionRpc(platform, session)
-    const { store, manager, sent } = await createHarness(
+    let reactions!: ReactionRpc
+    const { ctx, store, manager, sent } = await createHarness(
       undefined, platform, undefined, 1, undefined,
       (_session, message) => reactions.registerContext(message.conversationId, message.reactionContext),
     )
+    reactions = new ReactionRpc(platform, session, ctx.database)
     const conversation: IMConversation = { id: 'live-rich-article', kind: 'group', title: 'Live Article' }
     const article: IMMessage = {
       id: 'live-rich-article-message', conversationId: conversation.id, senderId: 'alice', timestamp: 1_800_000_003,
@@ -1027,7 +1039,7 @@ describe('UpdateManager', () => {
     expect(reactions.getCustomEmojiDocuments([emoji!.documentId])).toHaveLength(1)
   })
 
-  it('publishes the canonical inline custom emoji document and keeps the retired id resolvable', async () => {
+  it('publishes the canonical inline custom emoji document', async () => {
     const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
     const definition = {
       key: '1:14', title: 'QQ 微笑',
@@ -1050,11 +1062,12 @@ describe('UpdateManager', () => {
         yield bytes.subarray(start, start + (options.limit ?? bytes.length))
       },
     }
-    const reactions = new ReactionRpc(emojiPlatform, session)
-    const { store, manager, sent } = await createHarness(
+    let reactions!: ReactionRpc
+    const { ctx, store, manager, sent } = await createHarness(
       undefined, emojiPlatform, undefined, 1, undefined, undefined,
       (_session, conversationId, item) => reactions.registerInlineCustomEmoji(conversationId, item),
     )
+    reactions = new ReactionRpc(emojiPlatform, session, ctx.database)
     const conversation: IMConversation = { id: 'live-face', kind: 'group', title: 'Live Face' }
     const message: IMMessage = {
       id: 'live-face-message', conversationId: conversation.id, senderId: 'alice', timestamp: 1_800_000_004,
@@ -1077,11 +1090,7 @@ describe('UpdateManager', () => {
       { size: bytes.length, mimeType: 'image/png' },
     ])
 
-    const legacyId = legacyInlineCustomEmojiDocumentId(session.platformSessionId, conversation.id, definition)
-    expect(reactions.getCustomEmojiDocuments([Long.fromNumber(legacyId)])).toMatchObject([
-      { id: Long.fromNumber(legacyId), size: bytes.length },
-    ])
-    await expect(reactions.getFile(legacyId, 0, bytes.length)).resolves.toMatchObject({
+    await expect(reactions.getFile(entity.documentId.toNumber(), 0, bytes.length)).resolves.toMatchObject({
       mimeType: 'image/png',
     })
   })
@@ -1273,7 +1282,7 @@ describe('UpdateManager', () => {
   })
 
   it('bounds the channel mirror of a difference whose cursor predates the journal', async () => {
-    const { store, manager } = await createHarness()
+    const { store, updateStore, manager } = await createHarness()
     const channels: IMConversation[] = Array.from({ length: 5 }, (_, index) => ({
       id: `stale-${index}`, kind: 'channel', title: `Stale ${index}`,
     }))
@@ -1298,7 +1307,7 @@ describe('UpdateManager', () => {
       }
     }
 
-    const since = vi.spyOn(store, 'getChannelUpdateDeliveriesSince')
+    const since = vi.spyOn(updateStore, 'getSince')
     const response = await manager.getDifference(session.platformSessionId, {
       _: 'updates.getDifference', pts: before.pts, date: before.date, qts: before.qts,
     })
@@ -2203,35 +2212,42 @@ describe('UpdateManager', () => {
   })
 
   it('reuses the reserved pts and retries delivery after a send failure', async () => {
-    const { ctx, store } = await createHarness()
-    const registry = new PlatformRegistry([[session.platformId, platform]])
+    const { ctx, store, updateStore } = await createHarness()
+    const platforms = platformsFor(session.platformId, platform)
     const conversation: IMConversation = { id: 'retry', kind: 'direct', title: 'Retry' }
     const message: IMMessage = {
       id: 'retry-message', conversationId: conversation.id, senderId: 'alice', timestamp: 20,
       content: { parts: [{ type: 'text', text: 'retry me' }] },
     }
     const result = await store.ingest(session, conversation, message)
-    const failing = new UpdateManager(ctx.database, registry, store, () => { throw new Error('socket failed') })
+    const failing = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore, sendUpdate: () => { throw new Error('socket failed') },
+    })
     await expect(failing.publish(session, { event: { type: 'message', conversation, message }, result }))
       .rejects.toThrow('socket failed')
     expect(await failing.getState(session.platformSessionId)).toMatchObject({ pts: 2, seq: 1 })
 
     const retried: tl.TypeUpdates[] = []
-    const retrying = new UpdateManager(ctx.database, registry, store, (_key, update) => retried.push(update))
+    const retrying = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore, sendUpdate: (_key, update) => retried.push(update),
+    })
     await retrying.publish(session, { event: { type: 'message', conversation, message }, result })
     expect(retried).toMatchObject([{ _: 'updates', seq: 1, updates: [{ pts: 2 }] }])
     expect(await retrying.getState(session.platformSessionId)).toMatchObject({ pts: 2, seq: 1 })
   })
 
   it('keeps offline updates pending and replays them when a bound connection returns', async () => {
-    const { ctx, store } = await createHarness()
-    const registry = new PlatformRegistry([[session.platformId, platform]])
+    const { ctx, store, updateStore } = await createHarness()
+    const platforms = platformsFor(session.platformId, platform)
     const sent: tl.TypeUpdates[] = []
     let online = false
-    const manager = new UpdateManager(ctx.database, registry, store, (_key, update) => {
-      if (!online) return 0
-      sent.push(update)
-      return 1
+    const manager = new UpdateManager({
+      database: ctx.database, platforms, store, updateStore,
+      sendUpdate: (_key, update) => {
+        if (!online) return 0
+        sent.push(update)
+        return 1
+      },
     })
     const conversation: IMConversation = { id: 'offline', kind: 'group', title: 'Offline' }
     const message: IMMessage = {
@@ -2242,7 +2258,7 @@ describe('UpdateManager', () => {
     await manager.publish(session, { event: { type: 'message', conversation, message }, result })
 
     expect(sent).toHaveLength(0)
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toMatchObject([{
+    expect(await updateStore.getPending(session.platformSessionId)).toMatchObject([{
       published: false, pts: 2, payload: expect.objectContaining({ _: 'updates' }),
     }])
     online = true
@@ -2255,13 +2271,14 @@ describe('UpdateManager', () => {
       _: 'updates.channelDifference', final: true, pts: 2,
       newMessages: [{ message: 'persist before push' }],
     })
-    expect(await store.getPendingUpdateDeliveries(session.platformSessionId)).toEqual([])
+    expect(await updateStore.getPending(session.platformSessionId)).toEqual([])
   })
 
   it('recovers journaled messages and mutations through updates.getDifference', async () => {
-    const { ctx, store } = await createHarness()
-    const registry = new PlatformRegistry([[session.platformId, platform]])
-    const manager = new UpdateManager(ctx.database, registry, store, () => 0)
+    const { ctx, store, updateStore } = await createHarness()
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store, updateStore, sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'difference', kind: 'direct', title: 'Difference' }
     const original: IMMessage = {
       id: 'difference-message', conversationId: conversation.id, senderId: 'alice', timestamp: 50,
@@ -2288,13 +2305,14 @@ describe('UpdateManager', () => {
   })
 
   it('does not advance account difference past a delivery whose payload is still being prepared', async () => {
-    const { ctx, store } = await createHarness()
-    const manager = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const { ctx, store, updateStore } = await createHarness()
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'pending-direct', kind: 'direct', title: 'Pending Direct' }
     const message: IMMessage = {
       id: 'pending-direct-message', conversationId: conversation.id, senderId: 'alice', timestamp: 55,
@@ -2310,7 +2328,7 @@ describe('UpdateManager', () => {
       _: 'updates.differenceSlice', newMessages: [], otherUpdates: [],
       intermediateState: { pts: 1, qts: 0, date: 0, seq: 0 },
     })
-    await expect(store.getUpdateDelivery(eventKey)).resolves.toMatchObject({
+    await expect(updateStore.get(eventKey)).resolves.toMatchObject({
       pts: 2, published: false, payload: null,
     })
 
@@ -2328,7 +2346,7 @@ describe('UpdateManager', () => {
       ...platform,
       async getUser() { throw new Error('QQNT bridge 503: QQNT kernel is not ready') },
     }
-    const { store, manager } = await createHarness(undefined, failingPlatform)
+    const { store, updateStore, manager } = await createHarness(undefined, failingPlatform)
     const conversation: IMConversation = { id: 'failed-direct', kind: 'direct', title: 'Failed' }
     const message: IMMessage = {
       id: 'failed-message', conversationId: conversation.id, senderId: 'alice', timestamp: 54,
@@ -2340,7 +2358,7 @@ describe('UpdateManager', () => {
     await expect(manager.publish(session, { event: { type: 'message', conversation, message }, result }))
       .rejects.toThrow('QQNT kernel is not ready')
     // The reservation is gone, so the next difference cannot stall on it.
-    await expect(store.getUpdateDelivery(eventKey)).resolves.toBeUndefined()
+    await expect(updateStore.get(eventKey)).resolves.toBeUndefined()
     await expect(manager.getDifference(session.platformSessionId, {
       _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
     })).resolves.toMatchObject({
@@ -2410,13 +2428,14 @@ describe('UpdateManager', () => {
   })
 
   it('does not advance channel difference past a delivery whose payload is still being prepared', async () => {
-    const { ctx, store } = await createHarness()
-    const manager = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const { ctx, store, updateStore } = await createHarness()
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'pending-channel', kind: 'group', title: 'Pending Channel' }
     const channelId = peerTlId(conversation.id)
     const request = {
@@ -2435,7 +2454,7 @@ describe('UpdateManager', () => {
     await expect(manager.getChannelDifference(session.platformSessionId, request)).resolves.toMatchObject({
       _: 'updates.channelDifferenceEmpty', final: true, pts: 1, timeout: 1,
     })
-    await expect(store.getUpdateDelivery(eventKey)).resolves.toMatchObject({
+    await expect(updateStore.get(eventKey)).resolves.toMatchObject({
       pts: 2, published: false, payload: null,
     })
 
@@ -2447,13 +2466,14 @@ describe('UpdateManager', () => {
   })
 
   it('replays and deletes the same Telegram ID after QQ finalizes a live msgSeq', async () => {
-    const { ctx, store } = await createHarness()
-    const manager = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const { ctx, store, updateStore } = await createHarness()
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'final-sequence', kind: 'group', title: 'Final sequence' }
     const make = (id: string, sequence: number, text: string): IMMessage => ({
       id, conversationId: conversation.id, senderId: 'alice', timestamp: 70,
@@ -2565,13 +2585,14 @@ describe('UpdateManager', () => {
   })
 
   it('recovers retained updates without returning unsupported differenceTooLong across a pruned pts gap', async () => {
-    const { ctx, store } = await createHarness(3)
-    const manager = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const { ctx, store, updateStore } = await createHarness(3)
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'bounded', kind: 'direct', title: 'Bounded' }
     for (let index = 1; index <= 4; index++) {
       const message: IMMessage = {
@@ -2585,7 +2606,7 @@ describe('UpdateManager', () => {
       await manager.publish(session, { event: { type: 'message', conversation, message }, result })
     }
 
-    const retained = await store.getUpdateDeliveriesAfter(session.platformSessionId, 1)
+    const retained = await updateStore.getAfter(session.platformSessionId, 'account', 1, 101)
     expect(retained.map((delivery) => delivery.pts)).toEqual([3, 4, 5])
     await expect(manager.getDifference(session.platformSessionId, {
       _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
@@ -2597,9 +2618,10 @@ describe('UpdateManager', () => {
   })
 
   it('realigns state with a supported empty difference after the in-memory journal is restarted', async () => {
-    const { ctx, store } = await createHarness()
-    const registry = new PlatformRegistry([[session.platformId, platform]])
-    const manager = new UpdateManager(ctx.database, registry, store, () => 0)
+    const { ctx, store, updateStore } = await createHarness()
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store, updateStore, sendUpdate: () => 0,
+    })
     const conversation: IMConversation = { id: 'restart-gap', kind: 'direct', title: 'Restart Gap' }
     const message: IMMessage = {
       id: 'restart-gap-message', conversationId: conversation.id, senderId: 'alice', timestamp: 200,
@@ -2609,9 +2631,13 @@ describe('UpdateManager', () => {
     await manager.publish(session, { event: { type: 'message', conversation, message }, result })
     expect(await manager.getState(session.platformSessionId)).toMatchObject({ pts: 2, seq: 1 })
 
-    const restartedStore = new MessageStore(ctx.database)
-    const restarted = new UpdateManager(ctx.database, registry, restartedStore, () => 0)
-    expect(await restartedStore.getUpdateDeliveriesAfter(session.platformSessionId, 1)).toEqual([])
+    const restartedUpdateStore = new MemoryUpdateStore()
+    const restartedStore = new MessageStore(ctx.database, undefined, restartedUpdateStore)
+    const restarted = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform),
+      store: restartedStore, updateStore: restartedUpdateStore, sendUpdate: () => 0,
+    })
+    expect(await restartedUpdateStore.getAfter(session.platformSessionId, 'account', 1, 101)).toEqual([])
     await expect(restarted.getDifference(session.platformSessionId, {
       _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
     })).resolves.toMatchObject({
@@ -2717,5 +2743,41 @@ describe('UpdateManager', () => {
       stillUnreadCount: 1,
       pts: 3,
     })
+  })
+
+  it('wakes a waiting getDifference immediately when an in-process publish writes the pending payload', async () => {
+    const { store, manager } = await createHarness(undefined, platform, undefined, 0)
+    const conversation: IMConversation = { id: 'wake-direct', kind: 'direct', title: 'Wake Direct' }
+    const message: IMMessage = {
+      id: 'wake-message', conversationId: conversation.id, senderId: 'alice', timestamp: 55,
+      content: { parts: [{ type: 'text', text: 'woken' }] },
+    }
+    const result = await store.ingest(session, conversation, message)
+    await store.prepareUpdateDelivery(`${session.platformSessionId}:message:${result.message.id}`, session.platformSessionId, 1, message.timestamp)
+
+    const startedAt = Date.now()
+    const pendingDiff = manager.getDifference(session.platformSessionId, {
+      _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await manager.publish(session, { event: { type: 'message', conversation, message }, result })
+    const difference = await pendingDiff
+    expect(Date.now() - startedAt).toBeLessThan(1_000)
+    expect(difference).toMatchObject({ _: 'updates.difference', newMessages: [{ message: 'woken' }] })
+  })
+
+  it('reuses the persisted self user row instead of calling platform.getUser on every published message', async () => {
+    const getUser = vi.fn(platform.getUser!)
+    const { store, manager } = await createHarness(undefined, { ...platform, getUser })
+    const conversation: IMConversation = { id: 'self-cache', kind: 'group', title: 'Self Cache' }
+    for (const id of ['m1', 'm2', 'm3']) {
+      const message: IMMessage = {
+        id, conversationId: conversation.id, senderId: session.userId, outgoing: true, timestamp: 100,
+        content: { parts: [{ type: 'text', text: id }] },
+      }
+      const result = await store.ingest(session, conversation, message)
+      await manager.publish(session, { event: { type: 'message', conversation, message }, result })
+    }
+    expect(getUser.mock.calls.filter(([, userId]) => userId === session.userId)).toHaveLength(1)
   })
 })

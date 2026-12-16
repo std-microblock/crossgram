@@ -2,15 +2,12 @@ import { Context } from 'cordis'
 import Server from '@cordisjs/plugin-server'
 import { chromium } from 'playwright'
 import QRCode from 'qrcode'
+import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { waitForConnection, openPage } from './browser-test-utils.js'
 import type { BridgeDashboardData } from '../../bridge/src/dashboard-types.js'
-import {
-  LoginTokenStore,
-  parseTelegramLoginToken,
-} from '../../bridge/src/login-token.js'
 import ReactWebUI from './index.js'
 describe('Crossgram accounts, stickers and bots in the Solid shell', () => {
   it('keeps identity cards stable, decodes QR in a worker, requires explicit account approval and manages sticker/bot pages on a phone', async () => {
@@ -26,27 +23,11 @@ describe('Crossgram accounts, stickers and bots in the Solid shell', () => {
         expect(fibers.every((fiber) => fiber.state === 2)).toBe(true),
       )
       const ui = ctx.get('webui') as unknown as ReactWebUI,
-        tokenStore = new LoginTokenStore(),
-        authKey = new Uint8Array([1, 2, 3, 4]),
-        issued = tokenStore.issue(authKey)
-      const tokenUrl =
-          'tg://login?token=' + Buffer.from(issued).toString('base64url'),
+        issued = randomBytes(32).toString('base64url'),
+        approved = new Map<string, { platformId: string, platformSessionId: string }>()
+      const tokenUrl = 'tg://login?token=' + issued,
         approvals: unknown[] = [],
         assignments: unknown[][] = []
-      ctx.server.post('/bridge/login-tokens/:platform/approve', async (req) => {
-        const body = await req.json(),
-          token = parseTelegramLoginToken(body.token)
-        if (
-          !token ||
-          !tokenStore.approve(token, {
-            platformId: req.params.platform,
-            platformSessionId: req.params.platform + '-session',
-          })
-        )
-          return Response.json({ error: 'AUTH_TOKEN_INVALID' }, { status: 400 })
-        approvals.push({ platform: req.params.platform, token: body.token })
-        return Response.json({ ok: true })
-      })
       const data: BridgeDashboardData = {
         accounts: [
           {
@@ -86,7 +67,13 @@ describe('Crossgram accounts, stickers and bots in the Solid shell', () => {
             '-----BEGIN RSA PUBLIC KEY-----\nPUBLIC_TEST_KEY\n-----END RSA PUBLIC KEY-----',
           dcs: [],
         },
-        loginTokenApprovalUrl: '/bridge/login-tokens',
+        async approveLoginToken(platformId, rawToken) {
+          const parsed = new URL(rawToken)
+          const token = parsed.protocol === 'tg:' && parsed.hostname === 'login' ? parsed.searchParams.get('token') : null
+          if (!token || token !== issued || approved.has(token)) throw new Error('AUTH_TOKEN_INVALID')
+          approved.set(token, { platformId, platformSessionId: platformId + '-session' })
+          approvals.push({ platform: platformId, token: rawToken })
+        },
         updatedAt: Date.now(),
         stickerAccounts: [
           {
@@ -299,7 +286,7 @@ describe('Crossgram accounts, stickers and bots in the Solid shell', () => {
       await page
         .getByText('Login approved. Continue in your Telegram client.')
         .waitFor()
-      expect(tokenStore.claim(issued, authKey)?.identity).toEqual({
+      expect(approved.get(issued)).toEqual({
         platformId: 'matrix-alt',
         platformSessionId: 'matrix-alt-session',
       })

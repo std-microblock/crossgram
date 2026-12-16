@@ -6,7 +6,7 @@ import z from 'schemastery'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import {
-  IMMediaUnavailableError, IMMessageSendRejectedError, IMMessageTargetUnavailableError,
+  IMMediaUnavailableError, IMMessageSendRejectedError, IMMessageTargetUnavailableError, MUTE_FOREVER,
   messagePartText, peerTlSeed, resolvePlatformPluginId, serviceActionText, stableId,
   type IMConversation, type IMConversationMember, type IMConversationMemberPage, type IMConversationRef, type IMDialogPage, type IMGroupFilePage,
   type IMDirectDownload, type IMDownloadOptions, type IMEvent, type IMHistoryPage, type IMHistoryQuery, type IMMedia, type IMMessage, type IMMessageInput, type IMMessageTarget,
@@ -215,6 +215,18 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     poke: { maxCount: QQ_POKE_MAX_COUNT },
     // QQ 没有“把任意图片注册成表情”的接口：native 走表情元素，upload 计划降级成图片/文件发送。
     stickers: { native: true, upload: true, formats: ['static', 'animated', 'video'] },
+    recallAsTombstone: true,
+    favoriteStickersAsPack: true,
+    countFilteredFolderTotals: true,
+    voiceCalls: true,
+  }
+
+  resolveNotificationPolicy(conversation: IMConversation): { muteUntil: number, folderId: 0 | 1 } | undefined {
+    if (conversation.kind !== 'group') return
+    const mask = conversation.metadata?.qqGroupMsgMask
+    if (mask === 1) return { muteUntil: 0, folderId: 0 }
+    if (mask === 2) return { muteUntil: MUTE_FOREVER, folderId: 1 }
+    if (mask === 4) return { muteUntil: MUTE_FOREVER, folderId: 0 }
   }
 
   readonly client: QQNTClient
@@ -349,6 +361,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     if (!qq) throw new Error('QQNT current account must provide a numeric selfUin or user.numericId')
     return {
       credentials: {},
+      virtualPhone: `888${qq}`,
       user: {
         id: user.id,
         firstName: user.name,
@@ -2774,8 +2787,24 @@ function mapConversation(input: WireConversation): IMConversation<QQMediaLocator
   }
 }
 
+function qqLevelBadge(level: number): string {
+  if (!Number.isInteger(level) || level <= 0) return ''
+  return ([[64, '👑'], [16, '☀️'], [4, '🌙'], [1, '⭐']] as const)
+    .map(([unit, icon], i) => icon.repeat(i === 0 ? Math.floor(level / unit) : Math.floor((level % (unit * 4)) / unit)))
+    .join('')
+}
+
 function mapRequest(input: WireRequest): IMRequest<QQMediaLocator> {
   input = sanitizeWireRequest(input)
+  const details: string[] = []
+  if (typeof input.requester.level === 'number') {
+    const badge = qqLevelBadge(input.requester.level)
+    details.push(`QQ 等级：${input.requester.level}${badge ? `（${badge}）` : ''}`)
+  }
+  if (input.source === 'doubt') {
+    details.push('QQ 已过滤')
+    if (input.reason?.trim()) details.push(`风险提示：${input.reason}`)
+  }
   return {
     id: input.id,
     kind: input.kind,
@@ -2783,8 +2812,10 @@ function mapRequest(input: WireRequest): IMRequest<QQMediaLocator> {
     requester: {
       id: input.requester.id,
       firstName: input.requester.name ?? input.requester.id,
+      ...(input.requester.uin && /^\d+$/u.test(input.requester.uin) ? { displayId: input.requester.uin } : {}),
       ...(input.requester.uin ? { metadata: qqUserMetadata({ numericId: input.requester.uin }) } : {}),
     },
+    ...(details.length ? { details } : {}),
     group: input.group ? {
       id: input.group.id,
       kind: 'group',

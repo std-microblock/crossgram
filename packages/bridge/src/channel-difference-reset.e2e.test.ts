@@ -6,13 +6,18 @@ import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
-import { DialogRpc } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
 import { MessageProjectionPipeline } from './projection/pipeline.js'
 import { UpdateManager } from './update-manager.js'
+
+const platformsFor = (id: string, target: IMPlatform) => ({
+  get: (key: string) => key === id ? target : undefined,
+  require: (key: string) => { if (key !== id) throw new Error(`missing platform ${key}`); return target },
+})
 
 /**
  * 客户端落后到补不上连续的一段频道更新时，服务端必须按 `updates.channelDifferenceTooLong` 的契约
@@ -77,7 +82,8 @@ async function createStore() {
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return { ctx, store: new MessageStore(ctx.database) }
+  const updateStore = new MemoryUpdateStore()
+  return { ctx, updateStore, store: new MessageStore(ctx.database, undefined, updateStore) }
 }
 
 function wireRoundTrip<T>(object: T): T {
@@ -87,16 +93,17 @@ function wireRoundTrip<T>(object: T): T {
 
 describe('channel difference reset', () => {
   it('publishes a dialog the client can reset the channel with instead of skipping pruned pts', async () => {
-    const { ctx, store } = await createStore()
+    const { ctx, store, updateStore } = await createStore()
     const projection = new MessageProjectionPipeline(new Context())
     const rpc = new DialogRpc(platform, session, store)
-    const updates = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const updates = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-      1, undefined, undefined, undefined, undefined, projection,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+      messageProjection: projection,
+    })
 
     await store.ingestDialogs(session, [{
       conversation, unreadCount: 0, lastMessage: messages.at(-1),
@@ -107,7 +114,7 @@ describe('channel difference reset', () => {
     const delivery = await store.prepareUpdateDelivery(
       'reset-channel-update', session.platformSessionId, 1_201, messages.at(-1)!.timestamp, channelId,
     )
-    await store.setUpdatePayload('reset-channel-update', {
+    await updateStore.setPayload('reset-channel-update', {
       _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
     })
 
@@ -144,16 +151,17 @@ describe('channel difference reset', () => {
   })
 
   it('still streams a contiguous window so an up-to-date client keeps its local history', async () => {
-    const { ctx, store } = await createStore()
+    const { ctx, store, updateStore } = await createStore()
     const projection = new MessageProjectionPipeline(new Context())
     const rpc = new DialogRpc(platform, session, store)
-    const updates = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[session.platformId, platform]]),
+    const updates = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
       store,
-      () => 0,
-      1, undefined, undefined, undefined, undefined, projection,
-    )
+      updateStore,
+      sendUpdate: () => 0,
+      messageProjection: projection,
+    })
     await store.ingestDialogs(session, [{
       conversation, unreadCount: 0, lastMessage: messages.at(-1),
     }])
@@ -161,7 +169,7 @@ describe('channel difference reset', () => {
     const delivery = await store.prepareUpdateDelivery(
       'contiguous-channel-update', session.platformSessionId, 1, messages.at(-1)!.timestamp, channelId,
     )
-    await store.setUpdatePayload('contiguous-channel-update', {
+    await updateStore.setPayload('contiguous-channel-update', {
       _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
     })
 

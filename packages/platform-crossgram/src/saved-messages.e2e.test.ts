@@ -5,7 +5,8 @@ import Long from 'long'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
-import { DialogRpc } from '../../bridge/src/dialogs.js'
+import { DialogRpc } from '../../bridge/src/rpc/index.js'
+import { createTestDialogStore } from '../../bridge/src/rpc/test-helper.js'
 import type { PlatformSession } from '@mtproto-relay/bridge'
 import { QQNTPlatform } from './index.js'
 
@@ -15,8 +16,11 @@ const session: PlatformSession = {
 
 describe('QQ Saved Messages E2E', () => {
   let server: Server | undefined
+  let cleanupStore: (() => Promise<void>) | undefined
 
   afterEach(async () => {
+    await cleanupStore?.()
+    cleanupStore = undefined
     if (!server?.listening) return
     const closed = once(server, 'close')
     server.close()
@@ -70,7 +74,9 @@ describe('QQ Saved Messages E2E', () => {
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('missing test server address')
     const platform = new QQNTPlatform({ endpoint: 'http://127.0.0.1:' + address.port + '/v1' })
-    const rpc = new DialogRpc(platform, session)
+    const testStore = await createTestDialogStore()
+    cleanupStore = testStore.dispose
+    const rpc = new DialogRpc(platform, session, testStore.store)
     let request: tl.messages.RawGetDialogsRequest = {
       _: 'messages.getDialogs', excludePinned: true, folderId: 0,
       offsetDate: 0, offsetId: 0, offsetPeer: { _: 'inputPeerEmpty' }, limit: 20, hash: Long.ZERO,

@@ -7,8 +7,9 @@ import { __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryWriter, TlSerializationCounter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { getApiLayerWriterMap } from '@mtproto-relay/mtproto'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { defineModels } from './models.js'
-import { MessageStore } from './message-store.js'
+import { ACCOUNT_UPDATE_SCOPE, MessageStore } from './message-store.js'
 import type { IMConversation, IMMessage, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {
@@ -25,7 +26,7 @@ afterEach(async () => {
   await Promise.all(disposals.splice(0).map((dispose) => dispose()))
 })
 
-async function createStore(messageProjection?: unknown) {
+async function createStore() {
   const ctx = new Context()
   const fibers = [
     ctx.plugin(Database),
@@ -38,7 +39,8 @@ async function createStore(messageProjection?: unknown) {
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return { ctx, store: new MessageStore(ctx.database, undefined, undefined, undefined, messageProjection) }
+  const updateStore = new MemoryUpdateStore()
+  return { ctx, store: new MessageStore(ctx.database, undefined, updateStore), updateStore }
 }
 
 function reorderJsonKeys<T>(value: T): T {
@@ -112,7 +114,7 @@ describe('MessageStore', () => {
   })
 
   it('uses the default projection plan for single, album, and mixed media and keeps Telegram IDs stable', async () => {
-    const { store } = await createStore({})
+    const { store } = await createStore()
     const conversation: IMConversation = { id: 'default-plan', kind: 'group', title: 'Default plan' }
     const album: IMMessage = {
       id: 'album-msg', conversationId: conversation.id, senderId: 'alice', timestamp: 100,
@@ -1467,7 +1469,7 @@ describe('MessageStore', () => {
   })
 
   it('allocates independent outbox rows while deduplicating by event key', async () => {
-    const { store } = await createStore()
+    const { store, updateStore } = await createStore()
     const first = await store.prepareUpdateDelivery('event:first', session.platformSessionId, 1, 100)
     const second = await store.prepareUpdateDelivery('event:second', session.platformSessionId, 2, 101)
     const repeated = await store.prepareUpdateDelivery('event:first', session.platformSessionId, 1, 100)
@@ -1475,7 +1477,7 @@ describe('MessageStore', () => {
     expect(first).toMatchObject({ messageId: 1, eventKey: 'event:first', pts: 2, seq: 1 })
     expect(second).toMatchObject({ messageId: 2, eventKey: 'event:second', pts: 4, seq: 2 })
     expect(repeated).toEqual(first)
-    expect(await store.getUpdateDeliveriesAfter(session.platformSessionId, 1)).toEqual([first, second])
+    expect(await updateStore.getAfter(session.platformSessionId, ACCOUNT_UPDATE_SCOPE, 1, 100)).toEqual([first, second])
   })
 
   it('persists and hydrates content.serviceAction', async () => {

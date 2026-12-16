@@ -79,4 +79,4 @@ export function formatServerConfig(
   return config ? JSON.stringify(config, null, 2) : undefined
 }
 
-export { sameOriginPath, copyText } from 'cordis-webui-react/utils'
+export { copyText } from 'cordis-webui-react/utils'

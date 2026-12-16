@@ -480,7 +480,7 @@ export function apply(ctx: Context, config: Config): void {
     return current
   }
   const report = (scope: string, error: unknown) => ctx.logger('telegram-bot-api').warn('%s: %s', scope, String(error))
-  ctx.imPlatform.onCommittedEvent((session, event) => {
+  ctx.on('im-platform/event-committed', (session, event) => {
     const committed = event.event
     if (committed.type !== 'message' || committed.message.outgoing !== true) return
     void ctx.botRegistry.byConversation(session.platformSessionId, committed.conversation.id)
@@ -491,7 +491,7 @@ export function apply(ctx: Context, config: Config): void {
     const current = runtimes.get(bot.id)
     if (current) void current.invalidate(bot).catch((error) => report('generation invalidation failed', error))
   })
-  ctx.imPlatform.onSessionChange((event, binding) => {
+  ctx.on('im-platform/session', (event, binding) => {
     if (event !== 'activate') return
     void ctx.database.get('mtproto_bot_api_state', {}).then(async (states) => {
       for (const state of states) {

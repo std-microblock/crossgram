@@ -1,154 +1,100 @@
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
-import { createHash } from 'node:crypto'
+import { RpcError, type BareBool } from '@mtproto-relay/mtproto'
 import Long from 'long'
-import { RpcError } from '@mtproto-relay/mtproto'
-import { stableId } from './dialogs.js'
-import { decodeTelegramStickerPath, telegramStickerPlaceholder } from './sticker-outline.js'
-import { isAutomaticallyAssociated, providerBelongsToAccount } from './sticker-dashboard.js'
+import { createHash } from 'node:crypto'
+import type { StickerSetInstallRow } from './models.js'
 import type { IMDirectDownload, IMPlatform, PlatformSession } from './platform.js'
-import type {
-  IMSticker, IMStickerAsset, IMStickerPack, IMStickerPackSummary, IMStickerProvider, IMStickerSendPlan,
-  StickerProviderContext, StickerProviderRegistry,
+import { STICKER_DOCUMENT_DATE } from './projection/tl-media.js'
+import { decodeTelegramStickerPath, telegramStickerPlaceholder } from './sticker-outline.js'
+import {
+  isAutomaticallyAssociated, providerBelongsToAccount,
+  type IMSticker, type IMStickerAsset, type IMStickerPack, type IMStickerPackSummary,
+  type IMStickerProvider, type IMStickerSendPlan, type IMStickerService, type StickerProviderContext,
 } from './sticker-provider.js'
+import { boolTl, BoundedMap, mapConcurrent, TtlCache } from './util/async.js'
+import { readStreamRange } from './util/bytes.js'
+import { decodeFileRef, encodeFileRef, stableId } from './util/ids.js'
+import { paginate } from './util/json.js'
 
-interface ResolvedSticker {
-  providerId: string
-  provider: IMStickerProvider
-  sticker: IMSticker
-}
+interface ResolvedSticker { providerId: string, provider: IMStickerProvider, sticker: IMSticker }
+interface PackEntry<T extends IMStickerPackSummary = IMStickerPackSummary> { providerId: string, provider: IMStickerProvider, pack: T }
 
 // 贴纸投影版本号（变更后使客户端缓存的贴纸包与 document 失效）：
-// v8 改为宽位确定性 ID；v9 补齐 QQ 收藏表情真实宽高比；v10 剔除 Telegram Desktop 精简 SVG 解析器不支持的二次贝塞尔曲线轮廓。
+// v8 改为宽位确定性 ID；v9 补齐收藏表情真实宽高比；v10 剔除客户端精简 SVG 解析器不支持的二次贝塞尔曲线轮廓。
 const STICKER_PROJECTION_VERSION = 10
 const STICKER_PROVIDER_CACHE_TTL_MS = 5 * 60_000
-// Telegram Desktop 遇到 date=0 的 document 会忽略所有属性并当成 0 字节普通文件处理，需固定为非零时间戳。
-const STICKER_DOCUMENT_DATE = 1_700_000_000
+const STICKER_DOCUMENT_CACHE_LIMIT = 16_384
+const STICKER_CACHE_LIMIT = 4_096
+const MAX_PACK_PAGES = 100
+const UNSUPPORTED_BUILTIN_SETS = new Set([
+  'inputStickerSetAnimatedEmoji', 'inputStickerSetDice', 'inputStickerSetEmojiDefaultStatuses', 'inputStickerSetEmojiDefaultTopicIcons',
+])
+const INSTALL_KEYS = ['platformSessionId', 'providerId', 'providerPackId'] as const
 
 export class StickerRpc {
-  private readonly _documents = new Map<number, ResolvedSticker>()
-  private readonly _sets = new Map<number, { providerId: string, packId: string }>()
+  private readonly _documents = new BoundedMap<number, ResolvedSticker>(STICKER_DOCUMENT_CACHE_LIMIT)
+  private readonly _sets = new BoundedMap<number, { providerId: string, packId: string }>(STICKER_CACHE_LIMIT)
+  private readonly _providerCache: TtlCache<string, unknown>
   private _projectionRevision?: string
-  private readonly _providerCache = new Map<string, {
-    expiresAt: number
-    revision: string
-    value: Promise<unknown>
-  }>()
 
   constructor(
     private readonly _database: Database,
-    private readonly _registry: StickerProviderRegistry,
+    private readonly _registry: Pick<IMStickerService, 'entries' | 'get' | 'require' | 'revisionFor'>,
     private readonly _platform: IMPlatform,
     private readonly _session: PlatformSession,
     private readonly _dcId = 1,
-    private readonly _providerCacheTtlMs = STICKER_PROVIDER_CACHE_TTL_MS,
-  ) {}
+    providerCacheTtlMs = STICKER_PROVIDER_CACHE_TTL_MS,
+  ) {
+    this._providerCache = new TtlCache(providerCacheTtlMs, STICKER_CACHE_LIMIT)
+  }
 
   async getAllStickers(req: tl.messages.RawGetAllStickersRequest): Promise<tl.messages.TypeAllStickers> {
     this._refreshProjectionCache()
     const packs = await this._listPackSummaries()
-    for (const { providerId, pack } of packs) {
-      this._sets.set(this._setId(providerId, pack.packId), { providerId, packId: pack.packId })
-    }
+    for (const { providerId, pack } of packs) this._rememberSet(providerId, pack.packId)
     const installed = await this._installedPacks()
-    const visible = packs.filter(({ provider, pack }) => {
+    const visible = packs
+      .filter(({ provider, pack }) => this._isVisible(provider, pack, installed))
+      .sort((left, right) => {
+        const autoA = this._isAutomatic(left.provider, left.pack)
+        const autoB = this._isAutomatic(right.provider, right.pack)
+        if (autoA !== autoB) return autoA ? -1 : 1
+        const a = installed.get(packKey(left.pack.providerId, left.pack.packId))
+        const b = installed.get(packKey(right.pack.providerId, right.pack.packId))
+        if (Boolean(a) !== Boolean(b)) return a ? -1 : 1
+        return a && b ? a.sortOrder - b.sortOrder : 0
+      })
+    const hash = Long.fromNumber(catalogHash(visible.map(({ provider, pack }) => {
       const row = installed.get(packKey(pack.providerId, pack.packId))
-      return isAutomaticallyAssociated(provider, pack, this._session.platformId)
-        || !!row && !row.uninstalled
-    })
-    visible.sort((left, right) => {
-      const a = installed.get(packKey(left.pack.providerId, left.pack.packId))
-      const b = installed.get(packKey(right.pack.providerId, right.pack.packId))
-      const automaticA = isAutomaticallyAssociated(left.provider, left.pack, this._session.platformId)
-      const automaticB = isAutomaticallyAssociated(right.provider, right.pack, this._session.platformId)
-      if (automaticA !== automaticB) return automaticA ? -1 : 1
-      if (!!a !== !!b) return a ? -1 : 1
-      if (a && b) return a.sortOrder - b.sortOrder
-      return 0
-    })
-    const hash = Long.fromNumber(catalogHash(
-      visible.map(({ provider, pack }) => {
-        const row = installed.get(packKey(pack.providerId, pack.packId))
-        const automatic = isAutomaticallyAssociated(provider, pack, this._session.platformId)
-        return `${pack.providerId}:${pack.packId}:${pack.version ?? 0}:${automatic ? 'a' : row?.sortOrder ?? '-'}:${row?.archived ? 1 : 0}`
-      }),
-    ))
+      return `${pack.providerId}:${pack.packId}:${pack.version ?? 0}:${this._isAutomatic(provider, pack) ? 'a' : row?.sortOrder ?? '-'}:${row?.archived ? 1 : 0}`
+    })))
     if (hashMatches(req.hash, hash)) return { _: 'messages.allStickersNotModified' }
     return {
-      _: 'messages.allStickers',
-      hash,
-      sets: visible.map(({ provider, pack }) => this._makeSet(
-        pack,
-        installed.get(packKey(pack.providerId, pack.packId)),
-        isAutomaticallyAssociated(provider, pack, this._session.platformId),
-      )),
+      _: 'messages.allStickers', hash,
+      sets: visible.map(({ provider, pack }) => this._makeSet(pack, installed.get(packKey(pack.providerId, pack.packId)), this._isAutomatic(provider, pack))),
     }
   }
 
   async getStickerSet(req: tl.messages.RawGetStickerSetRequest): Promise<tl.messages.TypeStickerSet> {
     this._refreshProjectionCache()
-    if (req.stickerset._ === 'inputStickerSetAnimatedEmoji'
-      || req.stickerset._ === 'inputStickerSetDice'
-      || req.stickerset._ === 'inputStickerSetEmojiDefaultStatuses'
-      || req.stickerset._ === 'inputStickerSetEmojiDefaultTopicIcons') {
-      // Android 客户端将 stickerSetNotModified 作为 TL_messages_stickerSet 的子类处理；
-      // 对首次请求（hash=0）返回 NotModified 会导致 MediaDataController 访问空 set 字段崩溃。
-      throw new RpcError(400, 'STICKERSET_INVALID')
-    }
+    // Android 将 stickerSetNotModified 当作 stickerSet 子类，首次 hash=0 返回它会导致空 set 崩溃。
+    if (UNSUPPORTED_BUILTIN_SETS.has(req.stickerset._)) throw new RpcError(400, 'STICKERSET_INVALID')
     const ref = await this._resolveSet(req.stickerset)
     const provider = this._registry.require(ref.providerId)
     const pack = await this._getPack(ref.providerId, provider, ref.packId)
     if (!pack) throw new RpcError(400, 'STICKERSET_INVALID')
-    const normalized = pack
-    const hash = catalogHash(normalized.stickers.map((sticker) =>
-      `v${STICKER_PROJECTION_VERSION}:${sticker.stickerId}:${sticker.version ?? 0}`))
-    if (hashMatches(req.hash, hash)) return { _: 'messages.stickerSetNotModified' }
-    return this._projectStickerSet(ref.providerId, provider, normalized)
+    return hashMatches(req.hash, packStickersHash(pack.stickers))
+      ? { _: 'messages.stickerSetNotModified' }
+      : this._projectStickerSet(ref.providerId, provider, pack)
   }
 
-  /**
-   * 关联/内容变化后要推给客户端的完整 set。
-   *
-   * `updateNewStickerSet` 只接受 `messages.stickerSet`（客户端会丢弃 NotModified），
-   * 且 set 必须带 `installed_date`、不带 `archived`，否则 Telegram Desktop 直接忽略整条 update。
-   */
-  async makeStickerSetUpdate(
-    providerId: string,
-    packId: string,
-  ): Promise<tl.messages.RawStickerSet | undefined> {
+  /** 关联或内容变化后推送给客户端的完整 `messages.stickerSet`。 */
+  async makeStickerSetUpdate(providerId: string, packId: string): Promise<tl.messages.RawStickerSet | undefined> {
     this._refreshProjectionCache()
-    const provider = this._registry.entries.find(([id]) => id === providerId)?.[1]
-    if (!provider) return
-    const pack = await this._getPack(providerId, provider, packId)
-    if (!pack) return
-    return this._projectStickerSet(providerId, provider, pack)
-  }
-
-  private async _projectStickerSet(
-    providerId: string,
-    provider: IMStickerProvider,
-    pack: IMStickerPack,
-  ): Promise<tl.messages.RawStickerSet> {
-    const installed = (await this._installedPacks()).get(packKey(providerId, pack.packId))
-    const automatic = isAutomaticallyAssociated(provider, pack, this._session.platformId)
-    const documents = pack.stickers.map((sticker) => this._makeDocument({
-      providerId, provider, sticker,
-    }))
-    const byEmoji = new Map<string, Long[]>()
-    for (const sticker of pack.stickers) {
-      for (const emoji of sticker.emoji ?? ['']) {
-        const list = byEmoji.get(emoji) ?? []
-        list.push(Long.fromNumber(this._documentId(sticker.providerId, sticker.stickerId)))
-        byEmoji.set(emoji, list)
-      }
-    }
-    return {
-      _: 'messages.stickerSet',
-      set: this._makeSet(pack, installed, automatic),
-      packs: [...byEmoji].map(([emoticon, documents]) => ({ _: 'stickerPack', emoticon, documents })),
-      keywords: [],
-      documents,
-    }
+    const provider = this._registry.get(providerId)
+    const pack = provider && await this._getPack(providerId, provider, packId)
+    return provider && pack ? this._projectStickerSet(providerId, provider, pack) : undefined
   }
 
   async getStickers(req: tl.messages.RawGetStickersRequest): Promise<tl.messages.TypeStickers> {
@@ -162,338 +108,229 @@ export class StickerRpc {
 
   async getRecentStickers(req: tl.messages.RawGetRecentStickersRequest): Promise<tl.messages.TypeRecentStickers> {
     const rows = await this._database.select('mtproto_sticker_recent', {
-      platformSessionId: this._session.platformSessionId,
-      attached: req.attached ?? false,
+      platformSessionId: this._session.platformSessionId, attached: req.attached ?? false,
     }).orderBy('lastUsedAt', 'desc').limit(200).execute()
-    const resolvedRows = uniqueResolvedRows(await this._resolveRowsWithRows(rows))
+    const resolvedRows = uniqueBy(await this._resolveRows(rows), ({ resolved }) => stickerKey(resolved))
     const resolved = resolvedRows.map((item) => item.resolved)
     const hash = documentVectorHash(resolved)
     if (hashMatches(req.hash, hash)) return { _: 'messages.recentStickersNotModified' }
     return {
-      _: 'messages.recentStickers',
-      hash,
-      packs: stickerPacks(resolved),
+      _: 'messages.recentStickers', hash,
+      packs: stickerPacks(resolved.map((item) => item.sticker)),
       stickers: resolved.map((item) => this._makeDocument(item)),
       dates: resolvedRows.map(({ row }) => Math.floor(row.lastUsedAt.getTime() / 1000)),
     }
   }
 
-  async saveRecentSticker(req: tl.messages.RawSaveRecentStickerRequest): Promise<tl.TlObject> {
+  async saveRecentSticker(req: tl.messages.RawSaveRecentStickerRequest): Promise<BareBool> {
     const resolved = await this._resolveInputDocument(req.id)
     if (req.unsave) {
       await this._database.remove('mtproto_sticker_recent', {
-        platformSessionId: this._session.platformSessionId,
-        providerId: resolved.providerId,
-        providerStickerId: resolved.sticker.stickerId,
-        attached: req.attached ?? false,
+        platformSessionId: this._session.platformSessionId, providerId: resolved.providerId,
+        providerStickerId: resolved.sticker.stickerId, attached: req.attached ?? false,
       })
     } else {
-      await this.markUsed(resolved, req.attached ?? false)
+      await this.markUsedByRef(resolved.providerId, resolved.sticker.stickerId, req.attached ?? false)
     }
-    return { _: 'boolTrue' } as unknown as tl.TlObject
+    return boolTl()
   }
 
-  async clearRecentStickers(req: tl.messages.RawClearRecentStickersRequest): Promise<tl.TlObject> {
+  async clearRecentStickers(req: tl.messages.RawClearRecentStickersRequest): Promise<BareBool> {
     await this._database.remove('mtproto_sticker_recent', {
-      platformSessionId: this._session.platformSessionId,
-      attached: req.attached ?? false,
+      platformSessionId: this._session.platformSessionId, attached: req.attached ?? false,
     })
-    return { _: 'boolTrue' } as unknown as tl.TlObject
+    return boolTl()
   }
 
   async getFavedStickers(req: tl.messages.RawGetFavedStickersRequest): Promise<tl.messages.TypeFavedStickers> {
-    if (this._platform.platformKind === 'qq') {
-      // QQ 收藏表情已作为独立贴纸包（qq-favorites）暴露，不再重复塞入 Telegram 自身的收藏栏。
+    if (this._platform.capabilities.favoriteStickersAsPack === true) {
+      // 原生收藏已作为独立贴纸包暴露，不再重复塞入 Telegram 收藏栏。
       const hash = Long.fromNumber(catalogHash([]))
-      if (hashMatches(req.hash, hash)) return { _: 'messages.favedStickersNotModified' }
-      return { _: 'messages.favedStickers', hash, packs: [], stickers: [] }
+      return hashMatches(req.hash, hash) ? { _: 'messages.favedStickersNotModified' } : { _: 'messages.favedStickers', hash, packs: [], stickers: [] }
     }
-    const rows = await this._database.select('mtproto_sticker_favorite', {
-      platformSessionId: this._session.platformSessionId,
-    }).orderBy('createdAt', 'desc').limit(200).execute()
-    const local = await this._resolveRows(rows)
-    const provided = await this._providerSavedStickers()
-    const resolved = uniqueResolved([...local, ...provided])
-    for (const item of resolved) {
-      this._documents.set(this._documentId(item.providerId, item.sticker.stickerId), item)
-    }
-    const hash = Long.fromNumber(catalogHash(resolved.map((item) =>
-      `${item.providerId}:${item.sticker.stickerId}:${item.sticker.version ?? 0}`)))
+    const rows = await this._database.select('mtproto_sticker_favorite', { platformSessionId: this._session.platformSessionId })
+      .orderBy('createdAt', 'desc').limit(200).execute()
+    const resolved = uniqueBy([...(await this._resolveRows(rows)).map((item) => item.resolved), ...await this._providerSavedStickers()], stickerKey)
+    for (const item of resolved) this._documents.set(stickerDocumentId(item.providerId, item.sticker.stickerId), item)
+    const hash = Long.fromNumber(catalogHash(resolved.map((item) => `${item.providerId}:${item.sticker.stickerId}:${item.sticker.version ?? 0}`)))
     if (hashMatches(req.hash, hash)) return { _: 'messages.favedStickersNotModified' }
     return {
-      _: 'messages.favedStickers',
-      hash,
-      packs: stickerPacks(resolved),
+      _: 'messages.favedStickers', hash,
+      packs: stickerPacks(resolved.map((item) => item.sticker)),
       stickers: resolved.map((item) => this._makeDocument(item)),
     }
   }
 
-  async faveSticker(req: tl.messages.RawFaveStickerRequest): Promise<tl.TlObject> {
+  async faveSticker(req: tl.messages.RawFaveStickerRequest): Promise<BareBool> {
     const resolved = await this._resolveInputDocument(req.id)
-    if (this._platform.platformKind === 'qq') {
-      if (!this._providerBelongsToCurrentAccount(resolved.provider) || !resolved.provider.setSavedSticker) {
-        throw new RpcError(400, 'STICKER_FAVORITES_UNSUPPORTED')
-      }
-      // QQ 账号下收藏/取消收藏直接操作 QQ 原生收藏，结果通过 qq-favorites 贴纸包呈现。
+    const isNative = this._providerBelongsToCurrentAccount(resolved.provider)
+    if (this._platform.capabilities.favoriteStickersAsPack === true) {
+      if (!isNative || !resolved.provider.setSavedSticker) throw new RpcError(400, 'STICKER_FAVORITES_UNSUPPORTED')
       await resolved.provider.setSavedSticker(this._context(), resolved.sticker, !req.unfave)
       this._providerCache.clear()
-      return { _: 'boolTrue' } as unknown as tl.TlObject
+      return boolTl()
     }
-    if (this._providerBelongsToCurrentAccount(resolved.provider)) {
-      await resolved.provider.setSavedSticker?.(this._context(), resolved.sticker, !req.unfave)
-    }
+    if (isNative) await resolved.provider.setSavedSticker?.(this._context(), resolved.sticker, !req.unfave)
     this._providerCache.clear()
-    const query = {
-      platformSessionId: this._session.platformSessionId,
-      providerId: resolved.providerId,
-      providerStickerId: resolved.sticker.stickerId,
-    }
+    const query = { platformSessionId: this._session.platformSessionId, providerId: resolved.providerId, providerStickerId: resolved.sticker.stickerId }
     if (req.unfave) await this._database.remove('mtproto_sticker_favorite', query)
-    else await this._database.upsert('mtproto_sticker_favorite', [{ ...query, createdAt: new Date() }], [
-      'platformSessionId', 'providerId', 'providerStickerId',
-    ])
-    return { _: 'boolTrue' } as unknown as tl.TlObject
+    else await this._database.upsert('mtproto_sticker_favorite', [{ ...query, createdAt: new Date() }], ['platformSessionId', 'providerId', 'providerStickerId'])
+    return boolTl()
   }
 
-  async installStickerSet(
-    req: tl.messages.RawInstallStickerSetRequest,
-  ): Promise<tl.messages.RawStickerSetInstallResultSuccess> {
+  async installStickerSet(req: tl.messages.RawInstallStickerSetRequest): Promise<tl.messages.RawStickerSetInstallResultSuccess> {
     const ref = await this._resolveSet(req.stickerset)
     const provider = this._registry.require(ref.providerId)
     const pack = await this._getPack(ref.providerId, provider, ref.packId)
-    if (pack && isAutomaticallyAssociated(provider, pack, this._session.platformId)) {
-      return { _: 'messages.stickerSetInstallResultSuccess' }
+    if (!pack || !this._isAutomatic(provider, pack)) {
+      const rows = await this._database.get('mtproto_sticker_set_install', { platformSessionId: this._session.platformSessionId })
+      await this._database.upsert('mtproto_sticker_set_install', [{
+        platformSessionId: this._session.platformSessionId, providerId: ref.providerId, providerPackId: ref.packId,
+        installedAt: new Date(), sortOrder: rows.reduce((v, r) => Math.max(v, r.sortOrder), -1) + 1,
+        archived: req.archived, uninstalled: false,
+      }], [...INSTALL_KEYS])
     }
-    const rows = await this._database.get('mtproto_sticker_set_install', {
-      platformSessionId: this._session.platformSessionId,
-    })
-    const maxOrder = rows.reduce((value, row) => Math.max(value, row.sortOrder), -1)
-    await this._database.upsert('mtproto_sticker_set_install', [{
-      platformSessionId: this._session.platformSessionId,
-      providerId: ref.providerId,
-      providerPackId: ref.packId,
-      installedAt: new Date(),
-      sortOrder: maxOrder + 1,
-      archived: req.archived,
-      uninstalled: false,
-    }], ['platformSessionId', 'providerId', 'providerPackId'])
     return { _: 'messages.stickerSetInstallResultSuccess' }
   }
 
-  async uninstallStickerSet(req: tl.messages.RawUninstallStickerSetRequest): Promise<tl.TlObject> {
-    const ref = await this._resolveSet(req.stickerset)
-    const provider = this._registry.require(ref.providerId)
-    const pack = await this._getPack(ref.providerId, provider, ref.packId)
-    if (pack && isAutomaticallyAssociated(provider, pack, this._session.platformId)) {
-      return { _: 'boolTrue' } as unknown as tl.TlObject
-    }
-    const query = {
-      platformSessionId: this._session.platformSessionId,
-      providerId: ref.providerId,
-      providerPackId: ref.packId,
-    }
-    const [existing] = await this._database.get('mtproto_sticker_set_install', query)
-    await this._database.upsert('mtproto_sticker_set_install', [{
-      ...query,
-      installedAt: existing?.installedAt ?? new Date(),
-      sortOrder: existing?.sortOrder ?? 0,
-      archived: false,
-      uninstalled: true,
-    }], ['platformSessionId', 'providerId', 'providerPackId'])
-    return { _: 'boolTrue' } as unknown as tl.TlObject
+  async uninstallStickerSet(req: tl.messages.RawUninstallStickerSetRequest): Promise<BareBool> {
+    await this._updateInstallState(req.stickerset, { uninstall: true })
+    return boolTl()
   }
 
-  async reorderStickerSets(req: tl.messages.RawReorderStickerSetsRequest): Promise<tl.TlObject> {
+  async reorderStickerSets(req: tl.messages.RawReorderStickerSetsRequest): Promise<BareBool> {
     await this._listPacks()
     for (const [sortOrder, id] of req.order.entries()) {
       const ref = this._sets.get(id.toNumber())
-      if (!ref) continue
-      await this._database.set('mtproto_sticker_set_install', {
-        platformSessionId: this._session.platformSessionId,
-        providerId: ref.providerId,
-        providerPackId: ref.packId,
-      }, { sortOrder })
-    }
-    return { _: 'boolTrue' } as unknown as tl.TlObject
-  }
-
-  async toggleStickerSets(req: tl.messages.RawToggleStickerSetsRequest): Promise<tl.TlObject> {
-    for (const input of req.stickersets) {
-      const ref = await this._resolveSet(input)
-      const query = {
-        platformSessionId: this._session.platformSessionId,
-        providerId: ref.providerId,
-        providerPackId: ref.packId,
-      }
-      if (req.uninstall) {
-        const [existing] = await this._database.get('mtproto_sticker_set_install', query)
-        await this._database.upsert('mtproto_sticker_set_install', [{
-          ...query,
-          installedAt: existing?.installedAt ?? new Date(),
-          sortOrder: existing?.sortOrder ?? 0,
-          archived: false,
-          uninstalled: true,
-        }], ['platformSessionId', 'providerId', 'providerPackId'])
-      } else {
-        const [existing] = await this._database.get('mtproto_sticker_set_install', query)
-        await this._database.upsert('mtproto_sticker_set_install', [{
-          ...query,
-          installedAt: existing?.installedAt ?? new Date(),
-          sortOrder: existing?.sortOrder ?? 0,
-          archived: req.archive ? true : req.unarchive ? false : existing?.archived ?? false,
-          uninstalled: false,
-        }], ['platformSessionId', 'providerId', 'providerPackId'])
+      if (ref) {
+        await this._database.set('mtproto_sticker_set_install', {
+          platformSessionId: this._session.platformSessionId, providerId: ref.providerId, providerPackId: ref.packId,
+        }, { sortOrder })
       }
     }
-    return { _: 'boolTrue' } as unknown as tl.TlObject
+    return boolTl()
   }
 
-  async resolveSend(id: tl.TypeInputDocument): Promise<{
-    providerId: string
-    stickerId: string
-    plan: IMStickerSendPlan
-  } | undefined> {
+  async toggleStickerSets(req: tl.messages.RawToggleStickerSetsRequest): Promise<BareBool> {
+    for (const input of req.stickersets) await this._updateInstallState(input, req)
+    return boolTl()
+  }
+
+  async resolveSend(id: tl.TypeInputDocument): Promise<{ providerId: string, stickerId: string, plan: IMStickerSendPlan } | undefined> {
     if (id._ !== 'inputDocument') return
     const resolved = await this._resolveInputDocument(id).catch(() => undefined)
     if (!resolved) return
     const context = this._context()
-    let plan = this._providerBelongsToCurrentAccount(resolved.provider)
-      ? await resolved.provider.prepareSend?.(context, resolved.sticker)
-      : undefined
-    if (!plan) {
-      const asset = await resolved.provider.openAsset(context, resolved.sticker)
-      plan = uploadPlan(resolved, asset)
-    }
+    const plan = (this._providerBelongsToCurrentAccount(resolved.provider) ? await resolved.provider.prepareSend?.(context, resolved.sticker) : undefined)
+      ?? uploadPlan(resolved, await resolved.provider.openAsset(context, resolved.sticker))
     return { providerId: resolved.providerId, stickerId: resolved.sticker.stickerId, plan }
   }
 
   async markUsedByRef(providerId: string, stickerId: string, attached = false): Promise<void> {
-    const query = {
-      platformSessionId: this._session.platformSessionId,
-      providerId,
-      providerStickerId: stickerId,
-      attached,
-    }
+    const query = { platformSessionId: this._session.platformSessionId, providerId, providerStickerId: stickerId, attached }
     const [existing] = await this._database.get('mtproto_sticker_recent', query)
     await this._database.upsert('mtproto_sticker_recent', [{
       ...query, useCount: (existing?.useCount ?? 0) + 1, lastUsedAt: new Date(),
     }], ['platformSessionId', 'providerId', 'providerStickerId', 'attached'] as any)
   }
 
-  private async markUsed(resolved: ResolvedSticker, attached = false): Promise<void> {
-    await this.markUsedByRef(resolved.providerId, resolved.sticker.stickerId, attached)
-  }
-
-  async getFile(
-    documentId: number,
-    offset: number,
-    limit: number,
-    fileReference?: Uint8Array,
-    thumbSize?: string,
-  ): Promise<Uint8Array | undefined> {
+  async getFile(documentId: number, offset: number, limit: number, fileReference?: Uint8Array, thumbSize?: string): Promise<Uint8Array | undefined> {
     const resolved = await this._resolveDocument(documentId, fileReference)
     if (!resolved) return
     const asset = thumbSize
       ? await resolved.provider.openThumbnail?.(this._context(), resolved.sticker)
       : await resolved.provider.openAsset(this._context(), resolved.sticker)
-    if (!asset) return
-    return readAssetRange(asset, offset, limit)
+    return asset ? readAssetRange(asset, offset, limit) : undefined
   }
 
-  async getFileUrl(
-    documentId: number,
-    fileReference?: Uint8Array,
-  ): Promise<IMDirectDownload | undefined> {
+  async getFileUrl(documentId: number, fileReference?: Uint8Array): Promise<IMDirectDownload | undefined> {
     const resolved = await this._resolveDocument(documentId, fileReference)
-    if (!resolved?.provider.resolveAssetUrl) return
-    return resolved.provider.resolveAssetUrl(this._context(), resolved.sticker)
+    return resolved?.provider.resolveAssetUrl?.(this._context(), resolved.sticker)
   }
 
-  async getSetThumb(
-    input: tl.TypeInputStickerSet,
-    offset: number,
-    limit: number,
-  ): Promise<Uint8Array | undefined> {
+  async getSetThumb(input: tl.TypeInputStickerSet, offset: number, limit: number): Promise<Uint8Array | undefined> {
     const ref = await this._resolveSet(input).catch(() => undefined)
-    if (!ref) return
-    const provider = this._registry.get(ref.providerId)
-    if (!provider) return
-    const pack = await this._getPack(ref.providerId, provider, ref.packId)
+    const provider = ref && this._registry.get(ref.providerId)
+    const pack = ref && provider && await this._getPack(ref.providerId, provider, ref.packId)
     const sticker = pack && packCover(pack)
-    if (!sticker) return
+    if (!ref || !provider || !sticker) return
     const normalized = { ...sticker, providerId: ref.providerId }
-    const asset = await provider.openThumbnail?.(this._context(), normalized)
-      ?? await provider.openAsset(this._context(), normalized)
+    const asset = await provider.openThumbnail?.(this._context(), normalized) ?? await provider.openAsset(this._context(), normalized)
     return readAssetRange(asset, offset, limit)
   }
 
   makeMessageMedia(sticker: IMSticker, providerId = sticker.providerId): tl.RawMessageMediaDocument {
     this._refreshProjectionCache()
     const provider = this._registry.get(providerId)
-    if (provider && !provider.capabilities?.canonicalLookup) this._documents.set(this._documentId(providerId, sticker.stickerId), {
-      providerId, provider, sticker: { ...sticker, providerId },
-    })
-    return { _: 'messageMediaDocument', document: this._makeDocument({
-      providerId, provider: provider ?? missingProvider(), sticker: { ...sticker, providerId },
-    }) }
+    const normalized = { ...sticker, providerId }
+    if (provider && !provider.capabilities?.canonicalLookup) {
+      this._documents.set(stickerDocumentId(providerId, sticker.stickerId), { providerId, provider, sticker: normalized })
+    }
+    return {
+      _: 'messageMediaDocument',
+      document: this._makeDocument({ providerId, provider: provider ?? missingProvider(), sticker: normalized }),
+    }
   }
 
-  private async _listPackSummaries(): Promise<Array<{
-    providerId: string
-    provider: IMStickerProvider
-    pack: IMStickerPackSummary
-  }>> {
+  private async _updateInstallState(input: tl.TypeInputStickerSet, action: { uninstall?: boolean, archive?: boolean, unarchive?: boolean }): Promise<void> {
+    const ref = await this._resolveSet(input)
+    const provider = this._registry.require(ref.providerId)
+    const pack = await this._getPack(ref.providerId, provider, ref.packId)
+    if (pack && this._isAutomatic(provider, pack)) return
+    const query = { platformSessionId: this._session.platformSessionId, providerId: ref.providerId, providerPackId: ref.packId }
+    const [existing] = await this._database.get('mtproto_sticker_set_install', query)
+    await this._database.upsert('mtproto_sticker_set_install', [{
+      ...query,
+      installedAt: existing?.installedAt ?? new Date(),
+      sortOrder: existing?.sortOrder ?? 0,
+      archived: action.uninstall ? false : action.archive ? true : action.unarchive ? false : existing?.archived ?? false,
+      uninstalled: Boolean(action.uninstall),
+    }], [...INSTALL_KEYS])
+  }
+
+  private async _projectStickerSet(providerId: string, provider: IMStickerProvider, pack: IMStickerPack): Promise<tl.messages.RawStickerSet> {
+    const installed = (await this._installedPacks()).get(packKey(providerId, pack.packId))
+    return {
+      _: 'messages.stickerSet',
+      set: this._makeSet(pack, installed, this._isAutomatic(provider, pack)),
+      packs: stickerPacks(pack.stickers),
+      keywords: [],
+      documents: pack.stickers.map((sticker) => this._makeDocument({ providerId, provider, sticker })),
+    }
+  }
+
+  private _listPackSummaries(): Promise<PackEntry[]> {
     return this._cached('catalog-summaries', async () => {
-      const result: Array<{
-        providerId: string
-        provider: IMStickerProvider
-        pack: IMStickerPackSummary
-      }> = []
+      const result: PackEntry[] = []
       for (const [providerId, provider] of this._registry.entries) {
-        let cursor: string | undefined
-        const seen = new Set<string>()
-        for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
-          const page = await provider.listPacks(this._context(), { cursor, limit: 200 })
-          result.push(...page.packs.map((pack) => ({
-            providerId,
-            provider,
-            pack: { ...pack, providerId },
-          })))
-          if (!page.nextCursor) break
-          if (seen.has(page.nextCursor)) throw new Error(`sticker pack pagination repeated cursor: ${page.nextCursor}`)
-          seen.add(page.nextCursor)
-          cursor = page.nextCursor
-          if (pageIndex === 99) throw new Error('sticker pack pagination exceeded 100 pages')
-        }
+        let pages = 0
+        await paginate(
+          (cursor) => provider.listPacks(this._context(), { cursor, limit: 200 }),
+          (page) => {
+            for (const pack of page.packs) result.push({ providerId, provider, pack: { ...pack, providerId } })
+            if (page.nextCursor && ++pages >= MAX_PACK_PAGES) throw new Error(`sticker pack pagination exceeded ${MAX_PACK_PAGES} pages`)
+          },
+        )
       }
       const listed = new Set(result.map(({ providerId, pack }) => packKey(providerId, pack.packId)))
-      const installed = await this._database.get('mtproto_sticker_set_install', {
-        platformSessionId: this._session.platformSessionId,
-      })
-      for (const row of installed) {
+      for (const row of await this._database.get('mtproto_sticker_set_install', { platformSessionId: this._session.platformSessionId })) {
         const key = packKey(row.providerId, row.providerPackId)
-        if (row.uninstalled || listed.has(key)) continue
-        const provider = this._registry.get(row.providerId)
+        const provider = !row.uninstalled && !listed.has(key) ? this._registry.get(row.providerId) : undefined
         if (!provider) continue
         // provider 的列表接口在重启初期可能尚未完整返回，按本地已安装记录用 getPack 补齐。
-        const pack = await this._getPack(row.providerId, provider, row.providerPackId)
-          .catch(() => null)
+        const pack = await this._getPack(row.providerId, provider, row.providerPackId).catch(() => null)
         if (!pack) continue
         const { stickers, ...summary } = pack
-        result.push({
-          providerId: row.providerId,
-          provider,
-          pack: { ...summary, count: pack.count ?? stickers.length },
-        })
+        result.push({ providerId: row.providerId, provider, pack: { ...summary, count: pack.count ?? stickers.length } })
         listed.add(key)
       }
       return result
     })
   }
 
-  private async _listPacks(): Promise<Array<{ providerId: string, provider: IMStickerProvider, pack: IMStickerPack }>> {
+  private async _listPacks(): Promise<PackEntry<IMStickerPack>[]> {
     const all = await this._cached('catalog', async () => {
-      const result: Array<{ providerId: string, provider: IMStickerProvider, pack: IMStickerPack }> = []
+      const result: PackEntry<IMStickerPack>[] = []
       for (const { providerId, provider, pack: summary } of await this._listPackSummaries()) {
         const pack = await this._getPack(providerId, provider, summary.packId)
         if (pack) result.push({ providerId, provider, pack })
@@ -501,49 +338,26 @@ export class StickerRpc {
       return result
     })
     const installed = await this._installedPacks()
-    return all.filter(({ providerId, provider, pack }) => {
-      const row = installed.get(packKey(providerId, pack.packId))
-      return isAutomaticallyAssociated(provider, pack, this._session.platformId)
-        || !!row && !row.uninstalled
-    })
+    return all.filter(({ provider, pack }) => this._isVisible(provider, pack, installed))
   }
 
-  private async _getPack(
-    providerId: string,
-    provider: IMStickerProvider,
-    packId: string,
-  ): Promise<IMStickerPack | null> {
+  private async _getPack(providerId: string, provider: IMStickerProvider, packId: string): Promise<IMStickerPack | null> {
     const pack = await this._cached(`pack:${packKey(providerId, packId)}`, async () => {
       const loaded = await provider.getPack(this._context(), packId)
       return loaded ? normalizePack(providerId, loaded) : null
     })
-    if (pack) this._rememberPack(providerId, provider, pack)
+    if (pack) {
+      this._rememberSet(providerId, pack.packId)
+      if (!provider.capabilities?.canonicalLookup) {
+        for (const sticker of pack.stickers) this._documents.set(stickerDocumentId(providerId, sticker.stickerId), { providerId, provider, sticker })
+      }
+    }
     return pack
   }
 
-  private _rememberPack(providerId: string, provider: IMStickerProvider, pack: IMStickerPack): void {
-    this._sets.set(this._setId(providerId, pack.packId), { providerId, packId: pack.packId })
-    if (provider.capabilities?.canonicalLookup) return
-    for (const sticker of pack.stickers) {
-      this._documents.set(this._documentId(providerId, sticker.stickerId), {
-        providerId, provider, sticker,
-      })
-    }
-  }
-
-  private async _cached<T>(key: string, load: () => Promise<T>): Promise<T> {
-    const revision = this._registry.revisionFor(this._session.platformSessionId)
-    const cached = this._providerCache.get(key)
-    if (cached && cached.revision === revision && cached.expiresAt > Date.now()) return cached.value as Promise<T>
-    const value = load()
-    const entry = { expiresAt: Date.now() + this._providerCacheTtlMs, revision, value }
-    this._providerCache.set(key, entry)
-    try {
-      return await value
-    } catch (error) {
-      if (this._providerCache.get(key) === entry) this._providerCache.delete(key)
-      throw error
-    }
+  private _cached<T>(key: string, load: () => Promise<T>): Promise<T> {
+    this._refreshProjectionCache()
+    return this._providerCache.getOrLoad(key, load) as Promise<T>
   }
 
   private async _search(emoji: string): Promise<ResolvedSticker[]> {
@@ -551,95 +365,53 @@ export class StickerRpc {
     for (const { providerId, provider, pack } of await this._listPacks()) {
       for (const sticker of pack.stickers) {
         if (!emoji || sticker.emoji?.includes(emoji)) {
-          result.push({ providerId, provider, sticker: { ...sticker, providerId } })
+          const item = { providerId, provider, sticker: { ...sticker, providerId } }
+          this._documents.set(stickerDocumentId(providerId, sticker.stickerId), item)
+          result.push(item)
         }
       }
     }
-    for (const item of result) this._documents.set(
-      this._documentId(item.providerId, item.sticker.stickerId), item,
-    )
     return result
   }
 
-  private async _resolveRows(rows: Array<{ providerId: string, providerStickerId: string }>): Promise<ResolvedSticker[]> {
-    return (await this._resolveRowsWithRows(rows)).map((item) => item.resolved)
-  }
-
-  private async _resolveRowsWithRows<T extends { providerId: string, providerStickerId: string }>(
-    rows: T[],
-  ): Promise<Array<{ row: T, resolved: ResolvedSticker }>> {
+  private async _resolveRows<T extends { providerId: string, providerStickerId: string }>(rows: T[]) {
     const resolved = await mapConcurrent(rows, 8, async (row) => {
       const provider = this._registry.get(row.providerId)
       if (!provider) return
-      const sticker = await this._cached(
-        `sticker:${packKey(row.providerId, row.providerStickerId)}`,
-        () => provider.getSticker(this._context(), row.providerStickerId),
-      ).catch(() => null)
-      if (sticker) return {
-        row,
-        resolved: {
-          providerId: row.providerId, provider, sticker: { ...sticker, providerId: row.providerId },
-        },
-      }
+      const sticker = await this._cached(`sticker:${packKey(row.providerId, row.providerStickerId)}`, () => provider.getSticker(this._context(), row.providerStickerId)).catch(() => null)
+      return sticker ? { row, resolved: { providerId: row.providerId, provider, sticker: { ...sticker, providerId: row.providerId } } } : undefined
     })
     return resolved.filter((item): item is { row: T, resolved: ResolvedSticker } => item !== undefined)
   }
 
   private async _resolveInputDocument(input: tl.TypeInputDocument): Promise<ResolvedSticker> {
     if (input._ !== 'inputDocument') throw new RpcError(400, 'DOCUMENT_INVALID')
-    // 客户端发送贴纸时会把 document 的 file reference 一起带回来，它是贴纸身份的自描述载荷；
-    // 只按 id 查内存投影会让重启后（或投影版本轮换后）的旧贴纸一律变成「发不出去」。
+    // file reference 携带贴纸身份，支持重启或投影版本轮换后继续解析旧贴纸。
     const resolved = await this._resolveDocument(input.id.toNumber(), input.fileReference)
     if (!resolved) throw new RpcError(400, 'DOCUMENT_INVALID')
     return resolved
   }
 
-  private async _resolveDocument(
-    id: number,
-    fileReference?: Uint8Array,
-  ): Promise<ResolvedSticker | undefined> {
+  private async _resolveDocument(id: number, fileReference?: Uint8Array): Promise<ResolvedSticker | undefined> {
     this._refreshProjectionCache()
-    let resolved = this._documents.get(id)
-    if (resolved) return resolved
-    resolved = await this._resolveDocumentReference(id, fileReference)
-    if (resolved) return resolved
+    const cached = this._documents.get(id) ?? await this._resolveDocumentReference(id, fileReference)
+    if (cached) return cached
     await this._listPacks()
-    resolved = this._documents.get(id)
-    if (!resolved) {
-      const saved = await this._providerSavedStickers()
-      resolved = saved.find((item) => this._documentId(item.providerId, item.sticker.stickerId) === id)
-    }
-    return resolved
+    return this._documents.get(id)
+      ?? (await this._providerSavedStickers()).find((item) => stickerDocumentId(item.providerId, item.sticker.stickerId) === id)
   }
 
-  private async _resolveDocumentReference(
-    id: number,
-    fileReference?: Uint8Array,
-  ): Promise<ResolvedSticker | undefined> {
-    if (!fileReference?.byteLength) return
-    let reference: string
-    try {
-      reference = new TextDecoder('utf-8', { fatal: true }).decode(fileReference)
-    } catch {
-      return
-    }
-    const prefix = 'bridge-sticker:'
-    if (!reference.startsWith(prefix)) return
-    const body = reference.slice(prefix.length)
-    for (const [providerId, provider] of [...this._registry.entries]
-      .sort(([left], [right]) => right.length - left.length)) {
-      const providerPrefix = `${providerId}:`
-      if (!body.startsWith(providerPrefix)) continue
-      const versionSeparator = body.lastIndexOf(':')
-      if (versionSeparator < providerPrefix.length || !/^\d+$/.test(body.slice(versionSeparator + 1))) {
-        return
-      }
-      const stickerId = body.slice(providerPrefix.length, versionSeparator)
-      if (!stickerId) return
-      // 这里不再要求 id 与当前投影算出的 document id 相等：file reference 本身已经携带贴纸身份，
-      // 而投影版本轮换或 provider 把别名归一（QQ 收藏表情的 md5/resId 两种形态）之后，
-      // 客户端缓存的旧 document id 仍然必须能发送和下载，否则一次版本升级就会让旧贴纸永久「发不出去」。
-      const sticker = await provider.getSticker(this._context(), stickerId)
+  private async _resolveDocumentReference(id: number, fileReference?: Uint8Array): Promise<ResolvedSticker | undefined> {
+    const body = fileReference?.byteLength ? decodeFileRef(fileReference, 'bridge-sticker') : undefined
+    if (!body) return
+    for (const [providerId, provider] of [...this._registry.entries].sort(([a], [b]) => b.length - a.length)) {
+      const prefix = `${providerId}:`
+      if (!body.startsWith(prefix)) continue
+      const sep = body.lastIndexOf(':')
+      if (sep < prefix.length || !/^\d+$/.test(body.slice(sep + 1))) return
+      const stickerId = body.slice(prefix.length, sep)
+      // 不要求 id 与当前投影一致：投影版本轮换或别名归一后，旧 document id 仍需通过 file reference 解析。
+      const sticker = stickerId ? await provider.getSticker(this._context(), stickerId) : null
       if (!sticker) return
       const resolved = { providerId, provider, sticker: { ...sticker, providerId } }
       this._documents.set(id, resolved)
@@ -647,119 +419,67 @@ export class StickerRpc {
     }
   }
 
-  private _makeSet(
-    pack: IMStickerPackSummary | IMStickerPack,
-    installed?: import('./models.js').StickerSetInstallRow,
-    automaticallyAssigned = false,
-  ): tl.RawStickerSet {
-    const id = this._setId(pack.providerId, pack.packId)
+  private _makeSet(pack: IMStickerPackSummary | IMStickerPack, installed?: StickerSetInstallRow, automatic = false): tl.RawStickerSet {
+    const id = stickerSetId(pack.providerId, pack.packId)
     const stickers = 'stickers' in pack ? pack.stickers : []
     const cover = 'stickers' in pack ? packCover(pack) : undefined
-    const coverMetadata = cover?.thumbnail ?? cover
+    const coverMeta = cover?.thumbnail ?? cover
     this._sets.set(id, { providerId: pack.providerId, packId: pack.packId })
     return {
       _: 'stickerSet',
-      installedDate: automaticallyAssigned
-        ? STICKER_DOCUMENT_DATE
-        : installed && !installed.archived && !installed.uninstalled
-          ? Math.floor(installed.installedAt.getTime() / 1000)
-          : undefined,
-      archived: !automaticallyAssigned && installed && !installed.uninstalled && installed.archived || undefined,
+      installedDate: automatic ? STICKER_DOCUMENT_DATE
+        : installed && !installed.archived && !installed.uninstalled ? Math.floor(installed.installedAt.getTime() / 1000) : undefined,
+      archived: !automatic && installed && !installed.uninstalled && installed.archived || undefined,
       id: Long.fromNumber(id), accessHash: Long.fromNumber(id),
-      title: pack.title, shortName: this._shortName(pack), count: pack.count ?? stickers.length,
-      thumbs: cover && coverMetadata ? [{
-        _: 'photoSize', type: 'm',
-        w: coverMetadata.width ?? 100,
-        h: coverMetadata.height ?? 100,
-        size: Math.min(coverMetadata.size ?? 0, 0x7fffffff),
-      }] : undefined,
+      title: pack.title, shortName: shortName(pack), count: pack.count ?? stickers.length,
+      thumbs: cover && coverMeta ? [{ _: 'photoSize', type: 'm', w: coverMeta.width ?? 100, h: coverMeta.height ?? 100, size: Math.min(coverMeta.size ?? 0, 0x7fffffff) }] : undefined,
       thumbDcId: cover ? this._dcId : undefined,
-      // Telegram Desktop 按 dc_id + thumb_version 缓存贴纸包缩略图，不同贴纸包不能共用固定常量。
+      // Telegram Desktop 按 dc_id + thumb_version 缓存贴纸包缩略图，不同贴纸包需区分版本。
       thumbVersion: cover ? packThumbVersion(pack, cover) : undefined,
-      thumbDocumentId: cover
-        ? Long.fromNumber(this._documentId(pack.providerId, cover.stickerId))
-        : undefined,
-      // hash 需包含 STICKER_PROJECTION_VERSION，以便投影结构升级时触发客户端重新拉取。
-      hash: stickers.length
-        ? catalogHash(stickers.map((sticker) =>
-            `v${STICKER_PROJECTION_VERSION}:${sticker.stickerId}:${sticker.version ?? 0}`))
-        : catalogHash([`v${STICKER_PROJECTION_VERSION}:${pack.providerId}:${pack.packId}:${pack.version ?? 0}`]),
+      thumbDocumentId: cover ? Long.fromNumber(stickerDocumentId(pack.providerId, cover.stickerId)) : undefined,
+      hash: stickers.length ? packStickersHash(stickers) : catalogHash([`v${STICKER_PROJECTION_VERSION}:${pack.providerId}:${pack.packId}:${pack.version ?? 0}`]),
     }
   }
 
   private _makeDocument(item: ResolvedSticker): tl.RawDocument {
     const { sticker } = item
-    const id = this._documentId(item.providerId, sticker.stickerId)
+    const id = stickerDocumentId(item.providerId, sticker.stickerId)
     if (!item.provider.capabilities?.canonicalLookup) this._documents.set(id, item)
-    if (sticker.packId) {
-      this._sets.set(this._setId(item.providerId, sticker.packId), {
-        providerId: item.providerId,
-        packId: sticker.packId,
-      })
-    }
-    const attributes: tl.TypeDocumentAttribute[] = [{
-      _: 'documentAttributeSticker',
-      alt: sticker.emoji?.[0] ?? '',
-      stickerset: sticker.packId
-        ? {
-            _: 'inputStickerSetID',
-            id: Long.fromNumber(this._setId(item.providerId, sticker.packId)),
-            accessHash: Long.fromNumber(this._setId(item.providerId, sticker.packId)),
-          }
-        : { _: 'inputStickerSetEmpty' },
-    }, {
-      _: 'documentAttributeImageSize', w: sticker.width ?? 512, h: sticker.height ?? 512,
-    }]
-    if (sticker.format === 'video') {
-      attributes.push({
-        _: 'documentAttributeVideo', nosound: true, duration: 0,
-        w: sticker.width ?? 512, h: sticker.height ?? 512,
-      })
-    }
+    if (sticker.packId) this._rememberSet(item.providerId, sticker.packId)
+    const w = sticker.width ?? 512
+    const h = sticker.height ?? 512
+    const setId = sticker.packId ? stickerSetId(item.providerId, sticker.packId) : undefined
+    const attributes: tl.TypeDocumentAttribute[] = [
+      {
+        _: 'documentAttributeSticker', alt: sticker.emoji?.[0] ?? '',
+        stickerset: setId !== undefined ? { _: 'inputStickerSetID', id: Long.fromNumber(setId), accessHash: Long.fromNumber(setId) } : { _: 'inputStickerSetEmpty' },
+      },
+      { _: 'documentAttributeImageSize', w, h },
+      ...(sticker.format === 'video' ? [{ _: 'documentAttributeVideo' as const, nosound: true, duration: 0, w, h }] : []),
+    ]
     return {
       _: 'document', id: Long.fromNumber(id), accessHash: Long.fromNumber(id),
-      fileReference: new TextEncoder().encode(`bridge-sticker:${item.providerId}:${sticker.stickerId}:${sticker.version ?? 0}`),
+      fileReference: encodeFileRef('bridge-sticker', `${item.providerId}:${sticker.stickerId}:${sticker.version ?? 0}`),
       date: STICKER_DOCUMENT_DATE, mimeType: sticker.mimeType, size: sticker.size ?? 0,
       thumbs: [{
         _: 'photoPathSize', type: 'j',
-        // 客户端精简 SVG 解析器遇到未知指令会直接丢弃整个轮廓；仅透传可正常解码的轮廓，否则回退为圆角矩形占位框。
-        bytes: sticker.outline?.byteLength && decodeTelegramStickerPath(sticker.outline)
-          ? sticker.outline
-          : telegramStickerPlaceholder(sticker.width ?? 512, sticker.height ?? 512),
-      }, ...(sticker.thumbnail ? [{
-        _: 'photoSize' as const, type: 'm', w: sticker.thumbnail.width, h: sticker.thumbnail.height,
-        size: Math.min(sticker.thumbnail.size, 0x7fffffff),
-      }] : [])],
+        // 仅透传客户端精简 SVG 解析器可解码的轮廓，否则回退为圆角矩形占位框。
+        bytes: sticker.outline?.byteLength && decodeTelegramStickerPath(sticker.outline) ? sticker.outline : telegramStickerPlaceholder(w, h),
+      }, ...(sticker.thumbnail ? [{ _: 'photoSize' as const, type: 'm', w: sticker.thumbnail.width, h: sticker.thumbnail.height, size: Math.min(sticker.thumbnail.size, 0x7fffffff) }] : [])],
       dcId: this._dcId, attributes,
     }
   }
 
-  private _nativeProviders(): Array<[string, IMStickerProvider]> {
-    return this._registry.entries.filter(([, provider]) => this._providerBelongsToCurrentAccount(provider))
+  private _isAutomatic = (provider: IMStickerProvider, pack: IMStickerPackSummary) => isAutomaticallyAssociated(provider, pack, this._session.platformId)
+  private _isVisible(provider: IMStickerProvider, pack: IMStickerPackSummary, installed: ReadonlyMap<string, StickerSetInstallRow>): boolean {
+    if (this._isAutomatic(provider, pack)) return true
+    const row = installed.get(packKey(pack.providerId, pack.packId))
+    return Boolean(row && !row.uninstalled)
   }
-
-  private _providerBelongsToCurrentAccount(provider: IMStickerProvider): boolean {
-    return providerBelongsToAccount(
-      provider,
-      this._session.platformId,
-      this._platform.platformKind ?? this._session.platformId,
-    )
-  }
-
-  private _context(): StickerProviderContext {
-    return {
-      session: this._session,
-      platformKind: this._platform.platformKind ?? this._session.platformId,
-    }
-  }
-
-  private _setId(providerId: string, packId: string): number {
-    return stickerProjectionId(`sticker-set:v${STICKER_PROJECTION_VERSION}:${providerId}:${packId}`)
-  }
-
-  private _documentId(providerId: string, stickerId: string): number {
-    return stickerProjectionId(`sticker-document:v${STICKER_PROJECTION_VERSION}:${providerId}:${stickerId}`)
-  }
+  private _providerBelongsToCurrentAccount = (provider: IMStickerProvider) =>
+    providerBelongsToAccount(provider, this._session.platformId, this._platform.platformKind ?? this._session.platformId)
+  private _context = (): StickerProviderContext => ({ session: this._session, platformKind: this._platform.platformKind ?? this._session.platformId })
+  private _rememberSet = (providerId: string, packId: string) => void this._sets.set(stickerSetId(providerId, packId), { providerId, packId })
 
   private _refreshProjectionCache(): void {
     const revision = this._registry.revisionFor(this._session.platformSessionId)
@@ -767,16 +487,11 @@ export class StickerRpc {
     this._projectionRevision = revision
     this._documents.clear()
     this._sets.clear()
+    this._providerCache.clear()
   }
 
-  private _shortName(pack: IMStickerPackSummary): string {
-    return pack.shortName ?? `bridge_${this._setId(pack.providerId, pack.packId)}`
-  }
-
-  private async _installedPacks() {
-    const rows = await this._database.get('mtproto_sticker_set_install', {
-      platformSessionId: this._session.platformSessionId,
-    })
+  private async _installedPacks(): Promise<Map<string, StickerSetInstallRow>> {
+    const rows = await this._database.get('mtproto_sticker_set_install', { platformSessionId: this._session.platformSessionId })
     return new Map(rows.map((row) => [packKey(row.providerId, row.providerPackId), row]))
   }
 
@@ -790,21 +505,20 @@ export class StickerRpc {
       const ref = this._sets.get(input.id.toNumber())
       if (ref) return ref
     } else if (input._ === 'inputStickerSetShortName') {
-      const found = packs.find(({ pack }) => this._shortName(pack) === input.shortName)
+      const found = packs.find(({ pack }) => shortName(pack) === input.shortName)
       if (found) return { providerId: found.providerId, packId: found.pack.packId }
     }
     throw new RpcError(400, 'STICKERSET_INVALID')
   }
 
-  private async _providerSavedStickers(): Promise<ResolvedSticker[]> {
+  private _providerSavedStickers(): Promise<ResolvedSticker[]> {
     return this._cached('saved', async () => {
       const result: ResolvedSticker[] = []
-      for (const [providerId, provider] of this._nativeProviders()) {
-        if (!provider.listSavedStickers) continue
-        const page = await provider.listSavedStickers(this._context(), { limit: 200 })
-        for (const sticker of page.stickers) {
+      for (const [providerId, provider] of this._registry.entries) {
+        if (!this._providerBelongsToCurrentAccount(provider) || !provider.listSavedStickers) continue
+        for (const sticker of (await provider.listSavedStickers(this._context(), { limit: 200 })).stickers) {
           const resolved = { providerId, provider, sticker: { ...sticker, providerId } }
-          this._documents.set(this._documentId(providerId, sticker.stickerId), resolved)
+          this._documents.set(stickerDocumentId(providerId, sticker.stickerId), resolved)
           result.push(resolved)
         }
       }
@@ -818,157 +532,74 @@ function stickerProjectionId(value: string): number {
   return 1 + hash.readUInt32BE(0) * 0x10_0000 + (hash.readUInt32BE(4) & 0x0f_ffff)
 }
 
-function normalizePack(providerId: string, pack: IMStickerPack): IMStickerPack {
-  return {
-    ...pack,
-    providerId,
-    cover: pack.cover && { ...pack.cover, providerId },
-    stickers: pack.stickers.map((sticker) => ({ ...sticker, providerId, packId: pack.packId })),
-  }
-}
+const stickerSetId = (providerId: string, packId: string) => stickerProjectionId(`sticker-set:v${STICKER_PROJECTION_VERSION}:${providerId}:${packId}`)
+const stickerDocumentId = (providerId: string, stickerId: string) => stickerProjectionId(`sticker-document:v${STICKER_PROJECTION_VERSION}:${providerId}:${stickerId}`)
+const shortName = (pack: IMStickerPackSummary) => pack.shortName ?? `bridge_${stickerSetId(pack.providerId, pack.packId)}`
+const packKey = (providerId: string, packId: string) => `${providerId}\u0000${packId}`
+const stickerKey = (item: ResolvedSticker) => packKey(item.providerId, item.sticker.stickerId)
+const catalogHash = (values: string[]) => stableId(values.join('\u0000'))
+const packStickersHash = (stickers: readonly IMSticker[]) => catalogHash(stickers.map((s) => `v${STICKER_PROJECTION_VERSION}:${s.stickerId}:${s.version ?? 0}`))
+const packCover = (pack: IMStickerPack) => pack.cover
+  ? pack.stickers.find((s) => s.providerId === pack.cover!.providerId && s.stickerId === pack.cover!.stickerId) ?? pack.stickers[0]
+  : pack.stickers[0]
+const packThumbVersion = (pack: IMStickerPackSummary, cover: IMSticker) =>
+  stableId([`sticker-thumb:v${STICKER_PROJECTION_VERSION}`, pack.providerId, pack.packId, String(pack.version ?? 0), cover.stickerId, String(cover.version ?? 0)].join('\u0000'))
+const normalizePack = (providerId: string, pack: IMStickerPack): IMStickerPack => ({
+  ...pack, providerId, cover: pack.cover && { ...pack.cover, providerId },
+  stickers: pack.stickers.map((s) => ({ ...s, providerId, packId: pack.packId })),
+})
 
-function packCover(pack: IMStickerPack): IMSticker | undefined {
-  if (!pack.cover) return pack.stickers[0]
-  return pack.stickers.find((sticker) =>
-    sticker.providerId === pack.cover!.providerId && sticker.stickerId === pack.cover!.stickerId)
-    ?? pack.stickers[0]
-}
-
-function packThumbVersion(pack: IMStickerPackSummary, cover: IMSticker): number {
-  return stableId([
-    `sticker-thumb:v${STICKER_PROJECTION_VERSION}`,
-    pack.providerId,
-    pack.packId,
-    String(pack.version ?? 0),
-    cover.stickerId,
-    String(cover.version ?? 0),
-  ].join('\u0000'))
-}
-
-function documentVectorHash(items: ResolvedSticker[]): Long {
+function documentVectorHash(items: readonly ResolvedSticker[]): Long {
   let hash = Long.ZERO
   for (const item of items) {
     hash = hash.xor(hash.shiftRightUnsigned(21))
     hash = hash.xor(hash.shiftLeft(35))
     hash = hash.xor(hash.shiftRightUnsigned(4))
-    hash = hash.add(Long.fromNumber(stickerProjectionId(
-      `sticker-document:v${STICKER_PROJECTION_VERSION}:${item.providerId}:${item.sticker.stickerId}`,
-    )))
+    hash = hash.add(Long.fromNumber(stickerDocumentId(item.providerId, item.sticker.stickerId)))
   }
   return hash
 }
 
-function uniqueResolvedRows<T>(
-  items: Array<{ row: T, resolved: ResolvedSticker }>,
-): Array<{ row: T, resolved: ResolvedSticker }> {
+function uniqueBy<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
   const seen = new Set<string>()
-  return items.filter(({ resolved }) => {
-    const key = `${resolved.providerId}\u0000${resolved.sticker.stickerId}`
+  return items.filter((item) => {
+    const key = keyOf(item)
     if (seen.has(key)) return false
     seen.add(key)
     return true
   })
 }
 
-function uploadPlan(resolved: ResolvedSticker, asset: IMStickerAsset): IMStickerSendPlan {
-  return {
-    type: 'upload', providerId: resolved.providerId, stickerId: resolved.sticker.stickerId,
-    packId: resolved.sticker.packId,
-    format: resolved.sticker.format, mimeType: asset.mimeType,
-    emoji: resolved.sticker.emoji, width: asset.width ?? resolved.sticker.width,
-    height: asset.height ?? resolved.sticker.height, source: asset.source,
-  }
-}
+const uploadPlan = ({ providerId, sticker }: ResolvedSticker, asset: IMStickerAsset): IMStickerSendPlan => ({
+  type: 'upload', providerId, stickerId: sticker.stickerId, packId: sticker.packId, format: sticker.format,
+  mimeType: asset.mimeType, emoji: sticker.emoji, width: asset.width ?? sticker.width, height: asset.height ?? sticker.height, source: asset.source,
+})
 
-function stickerPacks(items: ResolvedSticker[]): tl.RawStickerPack[] {
-  const result = new Map<string, Long[]>()
-  for (const item of items) {
-    for (const emoji of item.sticker.emoji ?? ['']) {
-      const documents = result.get(emoji) ?? []
-      documents.push(Long.fromNumber(stickerProjectionId(
-        `sticker-document:v${STICKER_PROJECTION_VERSION}:${item.providerId}:${item.sticker.stickerId}`,
-      )))
-      result.set(emoji, documents)
+function stickerPacks(stickers: readonly IMSticker[]): tl.RawStickerPack[] {
+  const byEmoji = new Map<string, Long[]>()
+  for (const sticker of stickers) {
+    const id = Long.fromNumber(stickerDocumentId(sticker.providerId, sticker.stickerId))
+    for (const emoji of sticker.emoji ?? ['']) {
+      let list = byEmoji.get(emoji)
+      if (!list) byEmoji.set(emoji, list = [])
+      list.push(id)
     }
   }
-  return [...result].map(([emoticon, documents]) => ({ _: 'stickerPack', emoticon, documents }))
-}
-
-function catalogHash(values: string[]): number {
-  return stableId(values.join('\u0000'))
+  return [...byEmoji].map(([emoticon, documents]) => ({ _: 'stickerPack', emoticon, documents }))
 }
 
 function hashMatches(input: number | Long, hash: number | Long): boolean {
-  const inputLong = Long.isLong(input) ? input : Long.fromNumber(input)
-  const hashLong = Long.isLong(hash) ? hash : Long.fromNumber(hash)
-  return !inputLong.isZero() && inputLong.equals(hashLong)
+  const a = Long.isLong(input) ? input : Long.fromNumber(input)
+  const b = Long.isLong(hash) ? hash : Long.fromNumber(hash)
+  return !a.isZero() && a.equals(b)
 }
 
-function packKey(providerId: string, packId: string): string {
-  return `${providerId}\u0000${packId}`
-}
+const missingProvider = (): IMStickerProvider => ({
+  listPacks: async () => ({ packs: [] }), getPack: async () => null, getSticker: async () => null,
+  openAsset: async () => { throw new Error('sticker provider unavailable') },
+})
 
-async function mapConcurrent<T, R>(
-  values: readonly T[],
-  concurrency: number,
-  mapper: (value: T) => Promise<R>,
-): Promise<R[]> {
-  const output = new Array<R>(values.length)
-  let next = 0
-  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-    while (next < values.length) {
-      const index = next++
-      output[index] = await mapper(values[index]!)
-    }
-  }))
-  return output
-}
-
-function uniqueResolved(items: ResolvedSticker[]): ResolvedSticker[] {
-  return [...new Map(items.map((item) => [
-    `${item.providerId}\u0000${item.sticker.stickerId}`,
-    item,
-  ])).values()]
-}
-
-function missingProvider(): IMStickerProvider {
-  return {
-    async listPacks() { return { packs: [] } },
-    async getPack() { return null },
-    async getSticker() { return null },
-    async openAsset() { throw new Error('sticker provider unavailable') },
-  }
-}
-
-async function readAssetRange(
-  asset: IMStickerAsset,
-  offset: number,
-  limit: number,
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = []
-  const ranged = asset.source.streamRange
-  let skipped = ranged ? offset : 0
-  let size = 0
-  const stream = ranged
-    ? ranged.call(asset.source, { offset, limit })
-    : asset.source.stream()
-  for await (const chunk of stream) {
-    if (skipped + chunk.length <= offset) {
-      skipped += chunk.length
-      continue
-    }
-    const start = Math.max(0, offset - skipped)
-    const accepted = chunk.subarray(start, start + Math.max(0, limit - size))
-    chunks.push(accepted)
-    size += accepted.length
-    skipped += chunk.length
-    if (size >= limit) break
-  }
-  const output = new Uint8Array(size)
-  let position = 0
-  for (const chunk of chunks) {
-    output.set(chunk, position)
-    position += chunk.length
-  }
-  return output
-}
+const readAssetRange = (asset: IMStickerAsset, offset: number, limit: number): Promise<Uint8Array> =>
+  asset.source.streamRange
+    ? readStreamRange(asset.source.streamRange({ offset, limit }), 0, limit)
+    : readStreamRange(asset.source.stream(), offset, limit)

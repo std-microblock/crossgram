@@ -61,6 +61,7 @@ describe('standalone Satori exporter lifecycle', () => {
     const ctx = new Context()
     const mtproto = {
       register: vi.fn(), broadcastUpdate: vi.fn(), sendUpdateToAuthKey: vi.fn(),
+      revokeAuthKey: vi.fn(), hasAuthKey: vi.fn(),
       rsaKey: { publicKeyPem: '-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----' },
     }
     const webui = { addEntry: vi.fn(() => ({ mutate: vi.fn() })) }

@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import { type RpcResult, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import Long from 'long'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore } from './rpc/test-helper.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness, type CordisRpcTestHarness } from './rpc-test-harness.js'
 
@@ -70,6 +71,9 @@ async function roundTripRpc(rpcHarness: CordisRpcTestHarness, query: tl.RpcMetho
   return decodeRpcResult(encodeRpcResult(Long.fromNumber(0x228), result))
 }
 
+const disposals: Array<() => Promise<void>> = []
+afterEach(async () => { await Promise.all(disposals.splice(0).map((d) => d())) })
+
 describe('Telegram Android member pagination e2e', () => {
   it('fills a 100-member Android page from QQNT-sized chunks and exposes all mention matches', async () => {
     const calls: Array<{ cursor?: string, limit?: number }> = []
@@ -119,7 +123,9 @@ describe('Telegram Android member pagination e2e', () => {
       },
       async sendMessage() { throw new Error('send is disabled') },
     }
-    const dialogs = new DialogRpc(platform, session)
+    const { store, dispose } = await createTestDialogStore()
+    disposals.push(dispose)
+    const dialogs = new DialogRpc(platform, session, store)
     const rpcHarness = createCordisRpcTestHarness()
     rpcHarness.register('messages.getDialogs', async (_context, request) =>
       dialogs.getDialogs(request as tl.messages.RawGetDialogsRequest))
@@ -132,7 +138,7 @@ describe('Telegram Android member pagination e2e', () => {
     })
     const channel = {
       _: 'inputChannel' as const,
-      channelId: stableId('peer:qq-group'),
+      channelId: dialogs.peerTlId('qq-group'),
       accessHash: Long.ZERO,
     }
     const first = await roundTripRpc(rpcHarness, {

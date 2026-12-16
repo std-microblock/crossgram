@@ -1,6 +1,7 @@
 import type { tl } from '@mtcute/core'
 import { isIP } from 'node:net'
 import Long from 'long'
+import { unixNow } from './util/async.js'
 
 export interface Endpoint {
   host: string
@@ -27,14 +28,14 @@ export function makeConfig(
   host = '127.0.0.1',
   port = 4430,
   altEndpoints: string[] = [],
-): tl.TlObject {
-  const now = Math.floor(Date.now() / 1000)
+): tl.RawConfig {
+  const now = unixNow()
   return {
-    _: 'config', flags: 0, defaultP2pContacts: false, preloadFeaturedStickers: false,
+    _: 'config', defaultP2pContacts: false, preloadFeaturedStickers: false,
     revokePmInbox: false, blockedMode: false, forceTryIpv6: false, date: now, expires: now + 3600,
     testMode: false, thisDc: dcId,
     dcOptions: [{ host, port }, ...altEndpoints.map(parseEndpoint)].map(({ host, port }) => ({
-      _: 'dcOption', flags: 0, ipv6: isIP(host) === 6, mediaOnly: false, tcpoOnly: true, cdn: false, static: true,
+      _: 'dcOption', ipv6: isIP(host) === 6, mediaOnly: false, tcpoOnly: true, cdn: false, static: true,
       id: dcId, ipAddress: host, port,
     })),
     dcTxtDomainName: '', chatSizeMax: 200, megagroupSizeMax: 200000, forwardedCountMax: 100,
@@ -46,11 +47,11 @@ export function makeConfig(
     callPacketTimeoutMs: 10000, meUrlPrefix, captionLengthMax: 1024, messageLengthMax: 4096,
     webfileDcId: dcId, suggestedLangCode: '', langPackVersion: 0,
     baseLangPackVersion: 0, reactionsDefault: { _: 'reactionEmpty' }, autologinToken: '',
-  } as unknown as tl.TlObject
+  }
 }
 
-export function makeAppConfig(): tl.TlObject {
-  return { _: 'help.appConfig', hash: 0, config: { _: 'jsonObject', value: [] } } as unknown as tl.TlObject
+export function makeAppConfig(): tl.help.RawAppConfig {
+  return { _: 'help.appConfig', hash: 0, config: { _: 'jsonObject', value: [] } }
 }
 
 /** 可选字符串字段缺省时必须传 `undefined`，mtcute 会把 `null` 当作有效字段按字符串序列化。 */
@@ -72,7 +73,6 @@ export function makeUser(opts: {
 }): tl.RawUser {
   return {
     _: 'user',
-    flags: 0,
     self: opts.self,
     bot: opts.bot,
     // `bot` 与 `bot_info_version` 共用 `user.flags` 的 bit 14，线上始终带一个 int；
@@ -95,5 +95,5 @@ export function makeUser(opts: {
     // 缺少 `photo` 会导致客户端将头像状态视为未知，桌面端只要界面上有头像按钮就会死循环拉取完整用户信息。
     photo: opts.photo ?? { _: 'userProfilePhotoEmpty' },
     status: { _: 'userStatusRecently' },
-  } as unknown as tl.RawUser
+  }
 }

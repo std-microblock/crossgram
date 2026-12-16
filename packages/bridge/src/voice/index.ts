@@ -3,9 +3,9 @@ import type { tl } from '@mtcute/core'
 import { RpcError, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import type { Context } from 'cordis'
 import z from 'schemastery'
-import type { BridgeSessionState } from '../bridge-service.js'
+import type { BridgeSessionState } from '../session-service.js'
 import type { MessageStore } from '../message-store.js'
-import type { PlatformRegistry } from '../platform-manager.js'
+import type { PlatformLookup } from '../platform-service.js'
 import type { IMEvent, PlatformSession } from '../platform.js'
 import type { UpdateManager } from '../update-manager.js'
 import { bytesToHex } from '../util/bytes.js'
@@ -50,7 +50,7 @@ export const VoiceConfigSchema = {
 
 export interface RegisterVoiceOptions {
   readonly config: VoiceConfig
-  readonly platforms: PlatformRegistry
+  readonly platforms: PlatformLookup
   readonly store: MessageStore
   readonly updates: UpdateManager
   readonly requireSession: (rpc: ServerRpcContext) => Promise<BridgeSessionState>

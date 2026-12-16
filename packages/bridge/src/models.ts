@@ -2,7 +2,13 @@ import type { Context } from 'cordis'
 import type {
   IMConversationKind, IMConversationPermissions, IMConversationRole, IMMediaKind, JsonObject, JsonValue,
 } from './platform.js'
-import type { SrpVerifier } from './login-srp.js'
+import type { SrpVerifier } from './auth.js'
+import { defineBlockedPeerModels } from './blocked-peers.js'
+import { defineConversationMemberModels } from './conversation-members.js'
+import { defineDialogFolderModels } from './dialog-folders.js'
+import { defineDraftModels } from './draft-store.js'
+import { defineNotificationSettingsModels } from './notification-settings.js'
+import { defineScheduledMessageModels } from './scheduled-messages.js'
 
 export interface AuthSessionRow {
   id: string
@@ -100,9 +106,7 @@ export interface IMMessageRow {
   recalled: boolean
   reactionMaxSelected: number | null
   metadata: JsonObject
-  /** 归一化后的可搜索文本（正文、卡片、文件名、链接），PostgreSQL 侧建 bigram GIN 索引加速子串搜索。 */
   searchText: string
-  /** 媒体类别位掩码（见 `SEARCH_KIND`）。 */
   searchKinds: number
   createdAt: Date
   updatedAt: Date
@@ -249,7 +253,6 @@ export interface StickerSetInstallRow {
   installedAt: Date
   sortOrder: number
   archived: boolean
-  /** 标记已被用户从 Telegram 已安装列表中移除的贴纸包。 */
   uninstalled: boolean
 }
 
@@ -286,7 +289,6 @@ export interface DialogFilterRow {
   updatedAt: Date
 }
 
-
 export interface ScheduledMessageRow {
   id: number
   platformSessionId: string
@@ -318,7 +320,6 @@ export interface DialogFolderPeerRow {
   platformSessionId: string
   platformConversationId: string
   folderId: number
-  /** 置顶顺序（升序），未置顶时为 null */
   pinnedOrder: number | null
   updatedAt: Date
 }
@@ -328,7 +329,6 @@ export interface ConversationMemberRow {
   platformSessionId: string
   platformConversationId: string
   platformUserId: string
-  /** 成员记录来源：'member-list' 表示来自群成员列表快照，'message' 表示由群消息/入群事件被动观察到。 */
   source: 'member-list' | 'message'
   updatedAt: Date
 }
@@ -576,85 +576,11 @@ export function defineModels(ctx: Context): void {
     indexes: [['platformSessionId', 'archived', 'sortOrder']],
   })
 
-  ctx.model.extend('mtproto_draft', {
-    id: 'unsigned', platformSessionId: 'string', platformConversationId: 'text',
-    topMsgId: 'unsigned', payload: 'binary', date: 'unsigned',
-  }, {
-    primary: 'id', autoInc: true,
-    unique: [['platformSessionId', 'platformConversationId', 'topMsgId']],
-    indexes: ['platformSessionId'],
-  })
-
-  ctx.model.extend('mtproto_notification_settings', {
-    id: 'string', platformSessionId: 'string', scope: 'text', settings: 'json', updatedAt: 'timestamp',
-  }, {
-    primary: 'id',
-    unique: [['platformSessionId', 'scope']],
-    indexes: ['platformSessionId'],
-  })
-
-  ctx.model.extend('mtproto_blocked_peer', {
-    id: 'unsigned', platformSessionId: 'string', platformUserId: 'text', blockedAt: 'timestamp',
-  }, {
-    primary: 'id', autoInc: true,
-    unique: [['platformSessionId', 'platformUserId']],
-    indexes: [['platformSessionId', 'blockedAt']],
-  })
-
-  ctx.model.extend('mtproto_dialog_filter', {
-    id: 'string', platformSessionId: 'string', filterId: 'unsigned', sortOrder: 'integer',
-    payload: { type: 'json', nullable: true }, updatedAt: 'timestamp',
-  }, {
-    primary: 'id',
-    unique: [['platformSessionId', 'filterId']],
-    indexes: [['platformSessionId', 'sortOrder']],
-  })
-
-  ctx.model.extend('mtproto_dialog_folder_peer', {
-    id: 'string', platformSessionId: 'string', platformConversationId: 'text',
-    folderId: 'unsigned', pinnedOrder: { type: 'integer', nullable: true }, updatedAt: 'timestamp',
-  }, {
-    primary: 'id',
-    unique: [['platformSessionId', 'platformConversationId']],
-    indexes: [['platformSessionId', 'folderId'], ['platformSessionId', 'pinnedOrder']],
-  })
-
-  ctx.model.extend('mtproto_conversation_member', {
-    id: 'unsigned', platformSessionId: 'string', platformConversationId: 'text',
-    platformUserId: 'text', source: 'string', updatedAt: 'timestamp',
-  }, {
-    primary: 'id', autoInc: true,
-    // 左前缀同时覆盖按会话扫描全部成员（全量对账）。
-    unique: [['platformSessionId', 'platformConversationId', 'platformUserId']],
-    // 覆盖索引：按用户查共同群（users.getFullUser / messages.getCommonChats）直接走 index-only scan。
-    indexes: [{
-      name: 'mtproto_conv_member_user_idx',
-      keys: { platformSessionId: 'asc', platformUserId: 'asc', platformConversationId: 'asc' },
-    }],
-  })
-
-  ctx.model.extend('mtproto_scheduled_message', {
-    id: 'unsigned', platformSessionId: 'string', platformConversationId: 'text',
-    conversationKind: 'string', tlMessageId: 'unsigned', text: 'text',
-    entities: { type: 'json', nullable: true },
-    replyToMsgId: { type: 'unsigned', nullable: true },
-    createdAt: 'timestamp',
-  }, {
-    primary: 'id', autoInc: true,
-    unique: [['platformSessionId', 'platformConversationId', 'tlMessageId']],
-    indexes: [['platformSessionId', 'platformConversationId']],
-  })
-
-  ctx.model.extend('mtproto_scheduled_state', {
-    messageId: 'unsigned', dueAt: 'integer', status: 'string', attempts: 'unsigned',
-    nextAttemptAt: 'integer', leaseOwner: { type: 'text', nullable: true },
-    leaseUntil: { type: 'integer', nullable: true }, randomId: 'text',
-    sentTlMessageId: { type: 'unsigned', nullable: true },
-    lastError: { type: 'text', nullable: true }, updatedAt: 'timestamp',
-  }, {
-    primary: 'messageId',
-    unique: [['randomId']],
-    indexes: [['status', 'nextAttemptAt'], ['status', 'leaseUntil']],
-    })
+  defineDraftModels(ctx)
+  defineNotificationSettingsModels(ctx)
+  defineBlockedPeerModels(ctx)
+  defineDialogFolderModels(ctx)
+  defineConversationMemberModels(ctx)
+  defineScheduledMessageModels(ctx)
 }
 

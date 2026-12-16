@@ -43,9 +43,38 @@ describe('group files Mini App security', () => {
   it('ships folder navigation, search, pagination and downloads in the Mini App page', () => {
     expect(GROUP_FILES_MINI_APP_HTML).toContain('搜索当前文件夹')
     expect(GROUP_FILES_MINI_APP_HTML).toContain('data-folder')
-    expect(GROUP_FILES_MINI_APP_HTML).toContain('./api/download')
+    expect(GROUP_FILES_MINI_APP_HTML).toContain('/group-files/api/files')
+    expect(GROUP_FILES_MINI_APP_HTML).toContain('/group-files/api/download')
+    expect(GROUP_FILES_MINI_APP_HTML).not.toContain('./api/')
     expect(GROUP_FILES_MINI_APP_HTML).toContain('加载更多')
     expect(GROUP_FILES_MINI_APP_HTML).toContain('Telegram?.WebApp')
+  })
+
+  it('does not mount HTTP routes or RPC handlers when disabled', () => {
+    const rpc = vi.fn()
+    const get = vi.fn()
+    const ctx = { mtproto: { register: rpc }, server: { baseUrl: 'https://relay.example/', get } } as unknown as Context
+    registerGroupFilesMiniApp(ctx, { sessions: [] } as never, async () => { throw new Error('unused') }, { enabled: false })
+    expect(rpc).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('embeds normalized base paths in HTML so URLs work without a trailing slash', async () => {
+    const routes = new Map<string, (req: any, res: any) => Promise<void>>()
+    const ctx = {
+      mtproto: { register() {} },
+      server: { baseUrl: 'https://relay.example/', get(path: string, handler: any) { routes.set(path, handler) } },
+    } as unknown as Context
+    registerGroupFilesMiniApp(ctx, { sessions: [] } as never, async () => { throw new Error('unused') }, {
+      path: '/custom/files/',
+      publicUrl: 'https://relay.example/proxy/files',
+      secret: 'secret',
+    })
+    const res = response(() => {})
+    await routes.get('/custom/files')!({}, res)
+    expect(res.body).toContain('/proxy/files/api/files')
+    expect(res.body).toContain('/proxy/files/api/download')
+    expect(res.body).not.toContain('./api/')
   })
 })
 

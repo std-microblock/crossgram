@@ -8,7 +8,7 @@ import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
 import {
-  StickerProviderRegistry, StickerRpc, decodeTelegramStickerPath,
+  IMStickerService, StickerRpc, decodeTelegramStickerPath,
   type IMSticker, type IMStickerProvider, type PlatformSession, type StickerProviderContext,
 } from '@mtproto-relay/bridge'
 import { defineModels } from '../../bridge/src/models.js'
@@ -54,10 +54,10 @@ describe('QQ store animated sticker object contract E2E', () => {
       stickerSource: vi.fn(() => { throw new Error('metadata projection must not open sticker bytes') }),
     }
     const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, undefined, 'qqnt')
-    const registry = new StickerProviderRegistry()
-    registry.register('qqnt:stickers', provider)
+    const registry = new IMStickerService(ctx)
+    registry.register(provider, 'qqnt:stickers')
     const rpc = new StickerRpc(
-      ctx.database, registry, { platformKind: 'qq' } as never, session,
+      ctx.database, registry, { platformKind: 'qq', capabilities: { favoriteStickersAsPack: true } } as never, session,
     )
     await ctx.database.create('mtproto_sticker_set_install', {
       platformSessionId: session.platformSessionId, providerId: 'qqnt:stickers', providerPackId: '11690',
@@ -129,9 +129,9 @@ describe('QQ store animated sticker object contract E2E', () => {
       }),
     }
     const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, undefined, 'qqnt')
-    const registry = new StickerProviderRegistry()
-    registry.register('qqnt:stickers', provider)
-    const rpc = new StickerRpc(ctx.database, registry, { platformKind: 'qq' } as never, session)
+    const registry = new IMStickerService(ctx)
+    registry.register(provider, 'qqnt:stickers')
+    const rpc = new StickerRpc(ctx.database, registry, { platformKind: 'qq', capabilities: { favoriteStickersAsPack: true } } as never, session)
     for (const [sortOrder, providerPackId] of [...packs.keys()].entries()) {
       await ctx.database.create('mtproto_sticker_set_install', {
         platformSessionId: session.platformSessionId, providerId: 'qqnt:stickers', providerPackId,
@@ -212,9 +212,9 @@ describe('QQ store animated sticker object contract E2E', () => {
         source: { size: asset.length, async *stream() { yield asset } },
       })),
     }
-    const registry = new StickerProviderRegistry()
-    registry.register('qqnt:stickers', provider)
-    const rpc = new StickerRpc(ctx.database, registry, { platformKind: 'qq' } as never, session)
+    const registry = new IMStickerService(ctx)
+    registry.register(provider, 'qqnt:stickers')
+    const rpc = new StickerRpc(ctx.database, registry, { platformKind: 'qq', capabilities: { favoriteStickersAsPack: true } } as never, session)
 
     await ctx.database.create('mtproto_sticker_recent', {
       platformSessionId: session.platformSessionId, providerId: 'qqnt:stickers',

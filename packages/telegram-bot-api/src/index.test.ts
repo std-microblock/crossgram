@@ -49,15 +49,14 @@ async function createFixture(path = ':memory:'): Promise<Fixture> {
     platformId: session.platformId, platformSessionId: session.platformSessionId,
   })
   const imPlatform = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
-  imPlatform.activateSession('static', platform, session)
   const events: IMEvent[] = []
   const emittedSessions: PlatformSession[] = []
-  peers.attach(async (eventSession, event) => {
+  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
     emittedSessions.push(eventSession)
     events.push(event)
     if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
   })
+  imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'test-verifier-secret' })
   await api
   const issued = await ctx.botRegistry.create({ platformId: session.platformId, platformSessionId: session.platformSessionId, userId: session.userId }, 'Echo Bot', 'echo_bot')

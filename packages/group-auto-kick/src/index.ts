@@ -167,7 +167,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const interval = setInterval(() => schedule('interval', 0), intervalMs)
   unref(interval)
-  const stopSessions = ctx.imPlatform.onSessionChange((event) => {
+  const stopSessions = ctx.on('im-platform/session', (event) => {
     if (event === 'activate') schedule('session', startupDelayMs)
   })
   schedule('startup', startupDelayMs)

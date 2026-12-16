@@ -7,10 +7,10 @@ const session: PlatformSession = {
   metadata: { firstName: 'Current', username: 'current' },
 }
 
-async function bytes(platform: StaticPlatform, media: IMMedia<StaticMediaLocator>): Promise<Uint8Array> {
+async function bytes(platform: StaticPlatform, media: IMMedia<StaticMediaLocator>): Promise<Buffer> {
   const chunks: Uint8Array[] = []
   for await (const chunk of platform.downloadMedia(session, media)) chunks.push(chunk)
-  return Uint8Array.from(chunks.flatMap((chunk) => [...chunk]))
+  return Buffer.concat(chunks)
 }
 
 describe('StaticPlatform administrative domain', () => {
@@ -51,7 +51,7 @@ describe('StaticPlatform administrative domain', () => {
     expect(user?.avatar?.locator).toEqual({ mediaId: 'avatar:user:alice' } satisfies StaticMediaLocator)
     expect(user?.about).toBe('Static Alice signature')
     expect(group?.avatar?.locator).toEqual({ mediaId: 'avatar:conversation:qq-group' } satisfies StaticMediaLocator)
-    expect(await bytes(platform, user!.avatar!)).toEqual(await bytes(platform, group!.avatar!))
+    expect((await bytes(platform, user!.avatar!)).equals(await bytes(platform, group!.avatar!))).toBe(true)
   })
 })
 

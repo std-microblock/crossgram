@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import Long from 'long'
-import { AuthTransferStore } from './auth-transfer.js'
+import { AuthTransferStore } from './auth.js'
 
 function deterministicRandom(...values: Uint8Array[]) {
   let index = 0

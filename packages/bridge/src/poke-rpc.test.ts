@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
 import { RpcError } from '@mtproto-relay/mtproto'
-import { DialogRpc } from './dialogs.js'
+import type { MessageStore } from './message-store.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore } from './rpc/test-helper.js'
 import type { SystemPeerService } from './system-peer.js'
 import type {
   IMDialogPage, IMMessage, IMPlatform, IMUser, PlatformCapabilities, PlatformSession,
@@ -101,10 +103,15 @@ function parseFeatures(response: tl.RawDataJSON): unknown {
   return JSON.parse(response.data)
 }
 
+let store: MessageStore
+let disposeStore: (() => Promise<void>) | undefined
+beforeEach(async () => { const s = await createTestDialogStore(); store = s.store; disposeStore = s.dispose })
+afterEach(async () => { await disposeStore?.(); disposeStore = undefined })
+
 describe('crossgram feature advertisement', () => {
   it('advertises poke support for a direct peer and for a group', async () => {
     const platform = new PokePlatform({ maxCount: 10 })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await materialize(rpc)
 
     expect(parseFeatures(await rpc.getFeatures({
@@ -117,14 +124,14 @@ describe('crossgram feature advertisement', () => {
 
   it('withholds poke support for channels and for platforms without pokes', async () => {
     const withChannel = new PokePlatform({ maxCount: 5 })
-    const channelRpc = new DialogRpc(withChannel, session)
+    const channelRpc = new DialogRpc(withChannel, session, store)
     await materialize(channelRpc)
     expect(parseFeatures(await channelRpc.getFeatures({
       peer: { _: 'inputPeerChannel', channelId: channelRpc.peerTlId('news'), accessHash: Long.ONE },
     }))).toEqual({})
 
     const withoutPoke = new PokePlatform()
-    const plainRpc = new DialogRpc(withoutPoke, session)
+    const plainRpc = new DialogRpc(withoutPoke, session, store)
     await materialize(plainRpc)
     expect(parseFeatures(await plainRpc.getFeatures({
       peer: { _: 'inputPeerUser', userId: plainRpc.peerTlId('alice'), accessHash: Long.ZERO },
@@ -137,7 +144,7 @@ describe('crossgram feature advertisement', () => {
       resolve: vi.fn(async (_session: PlatformSession, conversationId: string) =>
         conversationId === 'alice' ? { id: 'bridge:request-inbox' } : undefined),
     } as unknown as SystemPeerService
-    const rpc = new DialogRpc(platform, session, undefined, {
+    const rpc = new DialogRpc(platform, session, store, {
         dcId: 1,
         systemPeers: systemPeers,
     }
@@ -156,11 +163,9 @@ describe('crossgram feature advertisement', () => {
 describe('crossgram sendPoke', () => {
   it('sends a burst for a group member and publishes the notice', async () => {
     const platform = new PokePlatform({ maxCount: 10 })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await materialize(rpc)
-    const published = vi.spyOn(rpc as unknown as {
-      _publishLocalMessage: (...args: unknown[]) => Promise<unknown>
-    }, '_publishLocalMessage')
+    const published = vi.spyOn(rpc.state, 'publishLocalMessage')
 
     const result = await rpc.sendPoke({
       peer: { _: 'inputPeerChannel', channelId: rpc.peerTlId('group'), accessHash: Long.ONE },
@@ -180,11 +185,9 @@ describe('crossgram sendPoke', () => {
   it('pokes the peer of a direct chat without a published notice', async () => {
     const platform = new PokePlatform({ maxCount: 10 })
     platform.pokeResults.length = 0
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await materialize(rpc)
-    const published = vi.spyOn(rpc as unknown as {
-      _publishLocalMessage: (...args: unknown[]) => Promise<unknown>
-    }, '_publishLocalMessage')
+    const published = vi.spyOn(rpc.state, 'publishLocalMessage')
 
     await rpc.sendPoke({
       peer: { _: 'inputPeerUser', userId: rpc.peerTlId('alice'), accessHash: Long.ZERO },
@@ -198,7 +201,7 @@ describe('crossgram sendPoke', () => {
 
   it('rejects unsupported, invalid and mismatched poke requests', async () => {
     const platform = new PokePlatform({ maxCount: 3 })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await materialize(rpc)
     const group = { _: 'inputPeerChannel', channelId: rpc.peerTlId('group'), accessHash: Long.ONE } as const
     const alice = { _: 'inputPeerUser', userId: rpc.peerTlId('alice'), accessHash: Long.ZERO } as const
@@ -215,7 +218,7 @@ describe('crossgram sendPoke', () => {
     expect(platform.pokeCalls).toEqual([])
 
     const plain = new PokePlatform()
-    const unsupported = new DialogRpc(plain, session)
+    const unsupported = new DialogRpc(plain, session, store)
     await materialize(unsupported)
     await expect(unsupported.sendPoke({
       peer: { _: 'inputPeerUser', userId: unsupported.peerTlId('alice'), accessHash: Long.ZERO },
@@ -227,11 +230,9 @@ describe('crossgram sendPoke', () => {
   it('surfaces platform failures without publishing anything', async () => {
     const platform = new PokePlatform({ maxCount: 10 })
     platform.sendPoke = async () => { throw new Error('QQ poke rejected') }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, store)
     await materialize(rpc)
-    const published = vi.spyOn(rpc as unknown as {
-      _publishLocalMessage: (...args: unknown[]) => Promise<unknown>
-    }, '_publishLocalMessage')
+    const published = vi.spyOn(rpc.state, 'publishLocalMessage')
 
     await expect(rpc.sendPoke({
       peer: { _: 'inputPeerChannel', channelId: rpc.peerTlId('group'), accessHash: Long.ONE },

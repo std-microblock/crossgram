@@ -8,13 +8,12 @@ import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import type { ServerRpcContext } from '@mtproto-relay/mtproto'
 import Long from 'long'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
 import type { IMPlatform, IMRequest, PlatformSession } from './platform.js'
 import {
-  createRequestResolver, REQUEST_ACCEPT_CALLBACK_DATA, REQUEST_INBOX_CONVERSATION_ID,
+  REQUEST_ACCEPT_CALLBACK_DATA, REQUEST_INBOX_CONVERSATION_ID,
   RequestInboxSystemPeerProvider, requestInboxMessage,
 } from './request-inbox.js'
 import { createCordisRpcTestHarness } from './rpc-test-harness.js'
@@ -61,13 +60,12 @@ describe('request inbox callback RPC e2e', () => {
       resolveRequest,
     }
     const store = new MessageStore(ctx.database)
-    const peers = new SystemPeerService(ctx)
     const onError = vi.fn()
-    peers.attach(async (activeSession, event) => {
+    const peers = new SystemPeerService(ctx, async (activeSession, event) => {
       if (event.type === 'request') await store.ingestRequest(activeSession, event.request)
     })
     peers.register(new RequestInboxSystemPeerProvider(
-      store, createRequestResolver(new PlatformRegistry([[session.platformId, platform]])),
+      store, (activeSession, requestId, action) => resolveRequest(activeSession, requestId, action),
       async (activeSession, request) => { await peers.emit(activeSession, { type: 'request', request, delivery: 'recovery' }) },
       onError,
     ))

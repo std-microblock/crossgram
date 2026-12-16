@@ -1,5 +1,5 @@
 import { $, type Database } from '@cordisjs/plugin-database'
-import type { UpdateJson, UpdateStore } from '@mtproto-relay/update-store'
+import type { UpdateStore } from '@mtproto-relay/update-store'
 import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { messageNativeSequence, messageReplyNativeSequence } from './message-id.js'
 import { messageSearchKinds, messageSearchText, SEARCH_KIND, type MessageSearchContext } from './message-search.js'
@@ -27,7 +27,6 @@ export { isPlaceholderUser, toUser } from './store/codec.js'
 
 export const UPDATE_DELIVERY_RETENTION = 1_000
 export const ACCOUNT_UPDATE_SCOPE = 'account'
-const CLAIMED_DELIVERY_GRACE_SECONDS = 30
 const PRECEDING_ANCHOR_CANDIDATES = 16
 
 export interface MessageSearchQuery {
@@ -89,13 +88,11 @@ export class MessageStore {
     updateDeliveryRetention = UPDATE_DELIVERY_RETENTION,
     private readonly _updateStore: UpdateStore | MemoryUpdateStore = new MemoryUpdateStore({ retention: updateDeliveryRetention }),
     private readonly _onTrace?: (format: string, ...args: unknown[]) => void,
-    _messageProjection?: unknown,
-  ) {
-    void _messageProjection
-  }
+  ) {}
 
   get revision(): number { return this._revision }
   get peerRevision(): number { return this._peerRevision }
+  get updateStore(): UpdateStore | MemoryUpdateStore { return this._updateStore }
 
   upsertUser(session: PlatformSession, user: IMUser): Promise<IMUserRow> {
     return this._tx(async (db) => (await this._upsertUsers(db, session.platformId, [user], new Date())).get(user.id)!)
@@ -752,19 +749,6 @@ export class MessageStore {
     })
   }
 
-  getUpdateDelivery(eventKey: string) { return this._updateStore.get(eventKey) }
-  markUpdatePublished(eventKey: string): Promise<void> { return this._updateStore.markPublished(eventKey) }
-  setUpdatePayload(eventKey: string, payload: UpdateJson): Promise<void> { return this._updateStore.setPayload(eventKey, payload) }
-  discardPendingUpdateDelivery(eventKey: string): Promise<boolean> { return this._discardUpdateDelivery(eventKey, false) }
-  discardAbandonedUpdateDelivery(eventKey: string): Promise<boolean> { return this._discardUpdateDelivery(eventKey, true) }
-  getPendingUpdateDeliveries(platformSessionId: string) { return this._updateStore.getPending(platformSessionId) }
-  getUpdateDeliveriesAfter(platformSessionId: string, pts: number, limit = 101, channelId?: number) { return this._updateStore.getAfter(platformSessionId, updateScope(channelId), pts, limit) }
-  getFirstUpdateDelivery(platformSessionId: string, channelId?: number) { return this._updateStore.getFirst(platformSessionId, updateScope(channelId)) }
-  async getChannelUpdateDeliveriesSince(platformSessionId: string, date: number, limit: number) { return (await this._updateStore.getSince(platformSessionId, date, limit)).filter((d) => d.scope.startsWith('channel:')) }
-  getChangedChannelScopes(platformSessionId: string, date: number) { return this._updateStore.getChangedChannelScopes(platformSessionId, date) }
-  getPtslessChannelUpdatesSince(platformSessionId: string, date: number, limit: number) { return this._updateStore.getPtslessChannelUpdatesSince(platformSessionId, date, limit) }
-  pruneUpdateDeliveries(platformSessionId: string): Promise<void> { return this._updateStore.prune(platformSessionId, ACCOUNT_UPDATE_SCOPE) }
-
   listConversationUnreads(platformSessionId: string): Promise<Array<{ platformConversationId: string, unreadCount: number }>> {
     return this._database.get('mtproto_im_conversation', { platformSessionId }, ['platformConversationId', 'unreadCount'])
   }
@@ -1149,16 +1133,6 @@ export class MessageStore {
     }
     await db.upsert('mtproto_channel_update_state', [channel])
     return { state: channel, seq: account.seq, date: deliveryDate }
-  }
-
-  private _discardUpdateDelivery(eventKey: string, onlyIfAbandoned: boolean): Promise<boolean> {
-    return this._write(async () => {
-      const delivery = await this._updateStore.get(eventKey)
-      if (!delivery || delivery.payload) return false
-      if (onlyIfAbandoned && delivery.claimedAt !== null && unixNow() - delivery.claimedAt < CLAIMED_DELIVERY_GRACE_SECONDS) return false
-      await this._updateStore.remove(eventKey)
-      return true
-    })
   }
 
   private async _write<T>(callback: () => Promise<T>, operation = 'write', invalidatesHistory = false): Promise<T> {

@@ -1,4 +1,5 @@
 import type { VoiceCallMediaProvider } from './voice/media.js'
+import type { IMSticker, IMStickerSendPlan } from './sticker-provider.js'
 
 export type JsonValue = boolean | number | string | null | JsonObject | JsonValue[]
 
@@ -68,10 +69,13 @@ export interface PlatformCapabilities {
     actorList: boolean
     maxSelected: number
   }
-  /** 原生戳一戳能力；缺省时客户端隐藏该入口。 */
   poke?: {
     maxCount: number
   }
+  recallAsTombstone?: boolean
+  favoriteStickersAsPack?: boolean
+  countFilteredFolderTotals?: boolean
+  voiceCalls?: boolean
 }
 
 export interface IMMessageDeleteRule {
@@ -91,6 +95,7 @@ export interface PlatformSession {
 export interface IMPlatformAccount<TMediaLocator = unknown> {
   user: IMUser<TMediaLocator>
   credentials?: JsonValue
+  virtualPhone?: string
 }
 
 export interface IMUser<TMediaLocator = unknown> {
@@ -98,6 +103,7 @@ export interface IMUser<TMediaLocator = unknown> {
   firstName: string
   lastName?: string
   username?: string
+  displayId?: string
   about?: string
   avatar?: IMMedia<TMediaLocator>
   metadata?: JsonObject
@@ -150,7 +156,6 @@ export interface IMUserPage<TMediaLocator = unknown> {
   nextCursor?: string
 }
 
-/** 好友申请或入群申请，独立于普通消息与系统通知。 */
 export interface IMRequest<TMediaLocator = unknown> {
   id: string
   kind: 'friend' | 'group-join'
@@ -158,6 +163,7 @@ export interface IMRequest<TMediaLocator = unknown> {
   requester: IMUser<TMediaLocator>
   group?: IMConversation<TMediaLocator>
   message?: string
+  details?: string[]
   createdAt?: string | number
   metadata?: JsonObject
 }
@@ -331,7 +337,7 @@ export type IMTextEntity =
 export type IMMessagePart<TMediaLocator = unknown> =
   | { type: 'text', text: string, entities?: IMTextEntity[] }
   | { type: 'media', media: IMMedia<TMediaLocator> }
-  | { type: 'sticker', sticker: import('./sticker-provider.js').IMSticker }
+  | { type: 'sticker', sticker: IMSticker }
   | { type: 'card', card: IMMessageCard }
   | { type: 'message-bundle', bundle: IMMessageBundle }
 
@@ -364,7 +370,7 @@ export interface IMMessageGroupInvite {
 export type IMMessageInputPart =
   | { type: 'text', text: string, entities?: IMTextEntity[] }
   | { type: 'media', media: IMMediaInput }
-  | { type: 'sticker', sticker: import('./sticker-provider.js').IMStickerSendPlan }
+  | { type: 'sticker', sticker: IMStickerSendPlan }
 
 export interface IMServiceMember {
   id: string
@@ -387,14 +393,6 @@ export interface IMMessageContent<TMediaLocator = unknown> {
   parts: IMMessagePart<TMediaLocator>[]
   inlineKeyboard?: IMInlineKeyboard
   serviceAction?: IMMessageServiceAction
-  /**
-   * Markdown the body was written in, when the platform knows it (QQ official
-   * bots send their whole body as markdown).
-   *
-   * Telegram draws tables, headings and real lists only in a rich message, so
-   * the relay renders this into page blocks and sends the message as one. The
-   * text parts stay the message text.
-   */
   richMarkdown?: string
 }
 
@@ -426,19 +424,18 @@ export interface IMMessage<TMediaLocator = unknown> {
   conversationId: string
   senderId: string
   sender?: IMUser<TMediaLocator>
-  /** 会话内成员头衔。 */
   senderTitle?: string
   content: IMMessageContent<TMediaLocator>
   timestamp: number
-  /** 按字典序排列的平台原生排序键。 */
+  nativeSequence?: string | number
   nativeOrderKey?: string
   outgoing?: boolean
-  /** 标记上游已撤回但保留为墓碑的消息。 */
   recalled?: boolean
   groupId?: string
   metadata?: JsonObject
   reactionContext?: IMReactionContext
   replyToId?: string
+  replyToNativeSequence?: string | number
 }
 
 /** 合并转发包内的单条消息快照，不含 `conversationId`。 */
@@ -839,7 +836,7 @@ export interface IMPlatform<TMediaLocator = unknown> {
     count: number,
   ): Promise<IMMessage<TMediaLocator> | undefined>
 
-  /** 反向同步会话通知屏蔽策略（如 QQ 群消息屏蔽设置）。 */
+  resolveNotificationPolicy?(conversation: IMConversation): { muteUntil: number, folderId: 0 | 1 } | undefined
   setConversationNotificationMask?(
     session: PlatformSession,
     conversationId: string,
@@ -952,49 +949,32 @@ export function messagePartText(part: IMMessagePart<unknown>): string {
   return source ? `${label} · ${source}` : label
 }
 
-/**
- * 判断是否为投影成 Telegram `MessageService` 的系统提示消息。
- * QQ 灰条挂在对应正文消息的 `msgSeq` 上，撤回灰条实际会撤回该正文消息，不能作为独立消息寻址。
- */
-export function isServiceMessage(
-  message: Pick<IMProjectableMessage<unknown>, 'content'>,
-): boolean {
-  return message.content.serviceAction !== undefined && message.content.serviceAction !== null
+export function isServiceMessage(message: Pick<IMProjectableMessage<unknown>, 'content'>): boolean {
+  return message.content.serviceAction != null
 }
 
-export function serviceActionMembers(
-  action: IMMessageServiceAction | undefined | null,
-): IMServiceMember[] {
-  if (action?.type !== 'members-joined') return []
-  return [...(action.actor ? [action.actor] : []), ...action.members]
+export function serviceActionMembers(action: IMMessageServiceAction | undefined | null): IMServiceMember[] {
+  return action?.type === 'members-joined' ? [...(action.actor ? [action.actor] : []), ...action.members] : []
 }
 
-export function serviceActionText(
-  action: IMMessageServiceAction | undefined | null,
-): string {
+export function serviceActionText(action: IMMessageServiceAction | undefined | null): string {
   return action && 'text' in action ? action.text : ''
 }
 
 export function cardUrl(card: IMMessageCard): string | undefined {
-  if (!card.url) return
+  if (!card.url || /\s/u.test(card.url)) return
   try {
-    const url = new URL(card.url)
-    return (url.protocol === 'http:' || url.protocol === 'https:') && !/\s/u.test(card.url)
-      ? card.url
-      : undefined
+    const { protocol } = new URL(card.url)
+    return protocol === 'http:' || protocol === 'https:' ? card.url : undefined
   } catch {
     return
   }
 }
 
-function cardKindLabel(kind: IMMessageCard['kind']): string {
-  if (kind === 'mini-app') return '小程序'
-  if (kind === 'music') return '音乐'
-  if (kind === 'contact') return '联系人'
-  if (kind === 'location') return '位置'
-  if (kind === 'application') return '应用'
-  return '分享'
+const CARD_KIND_LABELS: Record<IMMessageCard['kind'], string> = {
+  'mini-app': '小程序', link: '分享', music: '音乐', contact: '联系人', location: '位置', application: '应用',
 }
+const cardKindLabel = (kind: IMMessageCard['kind']): string => CARD_KIND_LABELS[kind]
 
 export function messageMedia<TMediaLocator>(message: IMProjectableMessage<TMediaLocator>): IMMedia<TMediaLocator>[] {
   return message.content.parts.flatMap((part) => part.type === 'media' ? [part.media] : [])
@@ -1011,6 +991,6 @@ export function isArticleMessage(message: IMProjectableMessage<unknown>): boolea
       && message.content.parts.slice(index + 1).some((after) => after.type === 'media'))
 }
 
-export function messageStickers(message: IMMessage<unknown>): import('./sticker-provider.js').IMSticker[] {
+export function messageStickers(message: IMMessage<unknown>): IMSticker[] {
   return message.content.parts.flatMap((part) => part.type === 'sticker' ? [part.sticker] : [])
 }

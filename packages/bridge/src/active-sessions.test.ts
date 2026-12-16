@@ -82,7 +82,7 @@ describe('ActiveSessionStore', () => {
       { authKeyId: Buffer.from(other).toString('hex'), platformId: 'test', platformSessionId: 'account' },
     ])
     await store.touch(rpcContext(other, android, {
-      ip: '203.0.113.20', connectedAt: 1_699_000_000_000, lastActiveAt: 1_699_000_100_000,
+      ip: '8.8.8.8', connectedAt: 1_699_000_000_000, lastActiveAt: 1_699_000_100_000,
     }), { platformSessionId: 'account' })
     const currentRpc = rpcContext(current, desktop)
 
@@ -96,7 +96,7 @@ describe('ActiveSessionStore', () => {
     })
     expect(result.authorizations[1]).toMatchObject({
       hash: authorizationHash(other), deviceModel: 'Pixel 10', platform: 'Android',
-      appName: 'Telegram for Android', ip: '203.0.113.20', country: 'Unknown',
+      appName: 'Telegram for Android', ip: '8.8.8.8', country: 'Unknown',
     })
     const resumed = new ActiveSessionStore(database, revoke)
     await expect(resumed.list(currentRpc, { platformSessionId: 'account' }))
@@ -392,5 +392,45 @@ describe('ActiveSessionStore', () => {
       authorizationTtlDays: 30,
       authorizations: [{ encryptedRequestsDisabled: true, callRequestsDisabled: true }],
     })
+  })
+
+  it('classifies only 172.16.0.0/12 as local network and keeps rows on transient auth-key lookup errors', async () => {
+    const database = await createDatabase()
+    const current = authKey(1)
+    const private172 = authKey(2)
+    const public172 = authKey(3)
+    const public172Hex = Buffer.from(public172).toString('hex')
+    await database.upsert('mtproto_auth_binding', [current, private172, public172].map(key => ({
+      authKeyId: Buffer.from(key).toString('hex'), platformId: 'test', platformSessionId: 'account',
+    })))
+    let failLookup = false
+    const onError = vi.fn()
+    const store = new ActiveSessionStore(
+      database,
+      async () => true,
+      undefined,
+      async (key) => {
+        if (failLookup && Buffer.from(key).toString('hex') === public172Hex) throw new Error('transient I/O')
+        return true
+      },
+      undefined,
+      undefined,
+      onError,
+    )
+    const currentRpc = rpcContext(current, desktop, { ip: '172.15.255.255' })
+    await store.touch(currentRpc, { platformSessionId: 'account' })
+    await store.touch(rpcContext(private172, android, { ip: '172.16.0.1' }), { platformSessionId: 'account' })
+    await store.touch(rpcContext(public172, android, { ip: '172.32.0.1' }), { platformSessionId: 'account' })
+
+    failLookup = true
+    const listed = await store.list(currentRpc, { platformSessionId: 'account' })
+    expect(onError).toHaveBeenCalledOnce()
+    expect(listed.authorizations.map(item => [item.ip, item.country])).toEqual([
+      ['172.15.255.255', 'Unknown'],
+      ['172.16.0.1', 'Local network'],
+      ['172.32.0.1', 'Unknown'],
+    ])
+    await expect(database.get('mtproto_auth_binding', { authKeyId: public172Hex })).resolves.toHaveLength(1)
+    await expect(database.get('mtproto_client_authorization', { authKeyId: public172Hex })).resolves.toHaveLength(1)
   })
 })

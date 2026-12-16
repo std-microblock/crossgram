@@ -5,7 +5,7 @@ import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import { isBareVector, type RpcResult, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import Long from 'long'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { androidRpcHandlers } from './android-rpc.js'
+import { androidRpcHandlers } from './rpc-stubs.js'
 import { createCordisRpcTestHarness } from './rpc-test-harness.js'
 
 const RPC_RESULT_ID = 0xf35c6d01

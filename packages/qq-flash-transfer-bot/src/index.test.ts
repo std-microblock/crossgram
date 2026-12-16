@@ -20,9 +20,8 @@ function outgoing(): IMMessage {
 async function fixture(config: bot.Config = {}, options: { flashTransfer?: boolean } = {}) {
   const ctx = new Context()
   const platforms = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
   const events: IMEvent[] = []
-  peers.attach(async (_session, event) => { events.push(event); return {} as never })
+  const peers = new SystemPeerService(ctx, async (_session, event) => { events.push(event); return {} as never })
   const create = vi.fn(async () => ({
     fileSetId: 'fileset-1', shareLink: 'https://qq.example/flash/code', expiresAt: 2_000_000_000_000,
   }))
@@ -59,7 +58,7 @@ describe('QQ Flash Transfer bot', () => {
       hashes: { size: 4, md5: '11'.repeat(16), sha1: '22'.repeat(20), file10MMd5: '11'.repeat(16) },
     }
 
-    await expect(peers.prepareMediaUpload(session, resolution, probe)).resolves.toMatchObject({
+    await expect(resolution.provider.prepareMediaUpload?.(session, resolution.peer, probe, peers)).resolves.toMatchObject({
       media: { name: 'preflight.bin', size: 4 },
     })
     expect(prepareUpload).toHaveBeenCalledWith(session, probe)
@@ -78,7 +77,7 @@ describe('QQ Flash Transfer bot', () => {
     const file = input.parts[1]
     if (!file || file.type !== 'media') throw new Error('missing file input')
 
-    await peers.receive(session, resolution, outgoing(), input)
+    await resolution.provider.receive?.(session, resolution.peer, outgoing(), peers, input)
 
     expect(create).toHaveBeenCalledWith(session, [file.media], expect.objectContaining({
       name: 'Release files', signal: expect.any(AbortSignal),
@@ -127,7 +126,7 @@ describe('QQ Flash Transfer bot', () => {
       type: 'media', media: { kind: 'file', name, size: 1, source: { size: 1, async *stream() { yield Uint8Array.of(1) } } },
     })
 
-    await peers.receive(session, resolution, outgoing(), { parts: [media('a'), media('b')] })
+    await resolution.provider.receive?.(session, resolution.peer, outgoing(), peers, { parts: [media('a'), media('b')] })
 
     expect(create).not.toHaveBeenCalled()
     expect(events).toMatchObject([{ type: 'message', message: { content: { parts: [{ text: expect.stringContaining('最多') }] } } }])
@@ -140,7 +139,7 @@ describe('QQ Flash Transfer bot', () => {
     create.mockRejectedValueOnce(new Error(
       'QQNT bridge 502: QQ remote media has no reusable MD5/SHA-1 identity: archived.zip',
     ))
-    await peers.receive(session, resolution, outgoing(), { parts: [{
+    await resolution.provider.receive?.(session, resolution.peer, outgoing(), peers, { parts: [{
       type: 'media',
       media: {
         kind: 'file', name: 'archived.zip', size: 10,
@@ -162,7 +161,7 @@ describe('QQ Flash Transfer bot', () => {
   it('keeps stale bot dialogs resolvable when the platform provider is misconfigured', async () => {
     const { plugin, peers, events, create, resolution } = await fixture({}, { flashTransfer: false })
     events.length = 0
-    await peers.receive(session, resolution, outgoing(), { parts: [{
+    await resolution.provider.receive?.(session, resolution.peer, outgoing(), peers, { parts: [{
       type: 'media',
       media: {
         kind: 'file', name: 'alpha.bin', size: 3,

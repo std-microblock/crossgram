@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   LoginTokenSourceLimitError, LoginTokenStore, LoginTokenStoreFullError, parseTelegramLoginToken,
-} from './login-token.js'
+} from './auth.js'
 
 const token = new Uint8Array(32).fill(7)
 const authKey = new Uint8Array(8).fill(1)

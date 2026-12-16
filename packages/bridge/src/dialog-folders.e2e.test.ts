@@ -11,7 +11,9 @@ import {
 } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import { DialogFolderStore } from './dialog-folders.js'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
 import type { IMDialog, IMPlatform, PlatformSession } from './platform.js'
@@ -69,12 +71,11 @@ function makeContext(): ServerRpcContext {
   }
 }
 
-function createDialog(folders: DialogFolderStore, targetPlatform: IMPlatform = platform, store?: MessageStore): DialogRpc {
+function createDialog(folders: DialogFolderStore, targetPlatform: IMPlatform, store: MessageStore): DialogRpc {
   return new DialogRpc(targetPlatform, session, store, {
-        dcId: 1,
-        dialogFolders: folders,
-    }
-  )
+    dcId: 1,
+    dialogFolders: folders,
+  })
 }
 
 function rpcHarnessFor(dialogs: DialogRpc): CordisRpcTestHarness {
@@ -182,6 +183,8 @@ describe('dialog folders RPC e2e', () => {
     })
     const target: IMPlatform = {
       ...platform, platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs(_session, query) {
         const start = query?.afterId ? source.findIndex(item => item.conversation.id === query.afterId) + 1 : 0
         return { dialogs: source.slice(start, start + (query?.limit ?? 100)), total: source.length }
@@ -260,6 +263,8 @@ describe('dialog folders RPC e2e', () => {
     const contactPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() {
         return {
           dialogs: [
@@ -275,7 +280,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const rpcHarness = rpcHarnessFor(createDialog(
-      new DialogFolderStore(ctx.database), contactPlatform,
+      new DialogFolderStore(ctx.database), contactPlatform, new MessageStore(ctx.database),
     ))
 
     const dialogs = await roundTripRpc(rpcHarness, getDialogs())
@@ -297,7 +302,7 @@ describe('dialog folders RPC e2e', () => {
     })
 
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, platform, new MessageStore(ctx.database)))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('group-a'), accessHash: Long.ONE,
     }
@@ -323,7 +328,8 @@ describe('dialog folders RPC e2e', () => {
       _: 'messages.updateDialogFiltersOrder', order: [2, 0],
     })).resolves.toEqual({ _: 'boolTrue' })
 
-    const resumedHarness = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database)))
+    const resumedDialogs = createDialog(new DialogFolderStore(ctx.database), platform, new MessageStore(ctx.database))
+    const resumedHarness = rpcHarnessFor(resumedDialogs)
     const filters = await roundTripRpc(resumedHarness, { _: 'messages.getDialogFilters' })
     expect(filters.filters.map((filter: tl.TypeDialogFilter) => filter._)).toEqual([
       'dialogFilter', 'dialogFilterDefault',
@@ -356,7 +362,7 @@ describe('dialog folders RPC e2e', () => {
 
     const main = await roundTripRpc(resumedHarness, getDialogs(0))
     expect(main.dialogs.map((dialog: tl.RawDialog) => dialog.peer)).toEqual([
-      { _: 'peerUser', userId: peerChannelId('alice') },
+      { _: 'peerUser', userId: resumedDialogs.peerTlId('alice') },
       { _: 'peerChannel', channelId: peerChannelId('channel-a') },
     ])
     const pinnedArchive = await roundTripRpc(resumedHarness, { _: 'messages.getPinnedDialogs', folderId: 0 })
@@ -378,7 +384,7 @@ describe('dialog folders RPC e2e', () => {
       peer: { _: 'peerChannel', channelId: peerChannelId('group-a') },
     }])
 
-    const secondRestart = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database)))
+    const secondRestart = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database), platform, new MessageStore(ctx.database)))
     await roundTripRpc(secondRestart, getDialogs(1))
     await expect(roundTripRpc(secondRestart, {
       _: 'folders.editPeerFolders',
@@ -420,6 +426,8 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs(_session, query) {
         const start = query?.afterId
           ? source.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
@@ -432,7 +440,7 @@ describe('dialog folders RPC e2e', () => {
       },
       async getHistory() { return { messages: [] } },
     }
-    const rpcHarness = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database), targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database), targetPlatform, new MessageStore(ctx.database)))
 
     const first = await roundTripRpc(rpcHarness, getDialogs())
     expect(first).toMatchObject({ _: 'messages.dialogsSlice', count: 130 })
@@ -480,6 +488,8 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() {
         return { dialogs: [
           { conversation: qqGroup, unreadCount: 0 },
@@ -492,7 +502,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     const peer = (id: string) => ({
       _: 'inputPeerChannel' as const, channelId: peerChannelId(id), accessHash: Long.ONE,
     })
@@ -545,6 +555,8 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
       async getHistory() { return { messages: [] } },
       async setConversationNotificationMask(_session, _conversationId, mask) {
@@ -557,7 +569,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('retry-group'), accessHash: Long.ONE,
     }
@@ -573,7 +585,7 @@ describe('dialog folders RPC e2e', () => {
     expect(await folders.archivedPeerIds(session.platformSessionId)).toContain('retry-group')
 
     expect(group.metadata.qqGroupMsgMask).toBe(1)
-    const resumedHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const resumedHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     await roundTripRpc(resumedHarness, getDialogs())
 
     await expect(roundTripRpc(resumedHarness, archiveRequest)).resolves.toMatchObject({
@@ -611,6 +623,8 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
       async getHistory() { return { messages: [] } },
       async setConversationNotificationMask(_session, _conversationId, mask) {
@@ -618,7 +632,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const dialogs = createDialog(folders, targetPlatform)
+    const dialogs = createDialog(folders, targetPlatform, new MessageStore(ctx.database))
     const rpcHarness = rpcHarnessFor(dialogs)
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('queue-recovery-group'), accessHash: Long.ONE,
@@ -662,7 +676,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('metadata-group'), accessHash: Long.ONE,
     }
@@ -697,6 +711,8 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
       async getHistory() { return { messages: [] } },
       async setConversationNotificationMask(_session, _conversationId, mask) {
@@ -708,7 +724,7 @@ describe('dialog folders RPC e2e', () => {
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('queued-group'), accessHash: Long.ONE,
     }
@@ -762,6 +778,7 @@ describe('dialog folders RPC e2e', () => {
     ]
     const targetPlatform: IMPlatform = {
       ...platform,
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       async getDialogs(_session, query) {
         const start = query?.afterId
           ? maskedDialogs.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
@@ -772,7 +789,7 @@ describe('dialog folders RPC e2e', () => {
       async getHistory() { return { messages: [] } },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform))
+    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
     const peer = (id: string) => ({
       _: 'inputPeerChannel' as const, channelId: peerChannelId(id), accessHash: Long.ONE,
     })
@@ -1017,10 +1034,10 @@ describe('dialog folders RPC e2e', () => {
     disposals.push(async () => {
       for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
     })
-    const dialogs = createDialog(new DialogFolderStore(ctx.database))
+    const dialogs = createDialog(new DialogFolderStore(ctx.database), platform, new MessageStore(ctx.database))
     await dialogs.getDialogs(getDialogs())
     const groupPeer = { _: 'inputPeerChannel' as const, channelId: peerChannelId('group-a'), accessHash: Long.ONE }
-    const aliceUser = { _: 'inputPeerUser' as const, userId: peerChannelId('alice'), accessHash: Long.ZERO }
+    const aliceUser = { _: 'inputPeerUser' as const, userId: dialogs.peerTlId('alice'), accessHash: Long.ZERO }
     const roundTrip = (update: tl.TypeUpdate) => new TlBinaryReader(
       __tlReaderMap, TlBinaryWriter.serializeObject(__tlWriterMap, update),
     ).object()
@@ -1039,7 +1056,7 @@ describe('dialog folders RPC e2e', () => {
     expect(roundTrip(order)).toMatchObject({
       _: 'updatePinnedDialogs',
       order: [
-        { _: 'dialogPeer', peer: { _: 'peerUser', userId: peerChannelId('alice') } },
+        { _: 'dialogPeer', peer: { _: 'peerUser', userId: dialogs.peerTlId('alice') } },
         { _: 'dialogPeer', peer: { _: 'peerChannel', channelId: peerChannelId('group-a') } },
       ],
     })

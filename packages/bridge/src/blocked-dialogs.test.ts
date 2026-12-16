@@ -5,7 +5,7 @@ import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
 import { BlockedPeerStore, type BlockedContentMode } from './blocked-peers.js'
-import { DialogRpc } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
@@ -77,7 +77,7 @@ async function createHarness(mode: BlockedContentMode) {
   const blocked = new BlockedPeerStore(ctx.database, mode)
   const rpc = new DialogRpc(platform, session, store, {
         dcId: 1,
-        reactions: new ReactionRpc(platform, session, 1, ctx.database),
+        reactions: new ReactionRpc(platform, session, ctx.database, 1),
         blockedPeers: blocked,
     }
   )

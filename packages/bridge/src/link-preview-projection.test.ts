@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { DialogRpc, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore } from './rpc/test-helper.js'
 import { LinkPreviewService } from './link-preview.js'
 import type { IMEvent, IMHistoryPage, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 
@@ -106,7 +107,9 @@ describe('link preview projection', () => {
       allowPrivateHosts: true,
       timeoutMs: 5_000,
     })
-    const rpc = new DialogRpc(platform, session, undefined, {
+    const { store, dispose } = await createTestDialogStore()
+    disposals.push(dispose)
+    const rpc = new DialogRpc(platform, session, store, {
       dcId: 1,
       linkPreviews,
       onLocalEvent: async (_session, event) => {
@@ -114,13 +117,12 @@ describe('link preview projection', () => {
         return undefined
       },
     })
-    const peerId = stableId(`peer:${session.platformSessionId}:alice`)
-    const peer = { _: 'inputPeerUser' as const, userId: peerId, accessHash: Long.ZERO }
 
     await rpc.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
     })
+    const peer = { _: 'inputPeerUser' as const, userId: rpc.peerTlId('alice'), accessHash: Long.ZERO }
     const first = await rpc.getHistory({
       _: 'messages.getHistory', peer, offsetId: 0, offsetDate: 0,
       addOffset: 0, limit: 100, maxId: 0, minId: 0, hash: Long.ZERO,

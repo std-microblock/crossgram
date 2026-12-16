@@ -1,3 +1,4 @@
+import { Context } from 'cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import type { tl } from '@mtcute/core'
@@ -8,13 +9,16 @@ import { StickerRpc } from './sticker-rpc.js'
 import {
   decodeTelegramStickerPath, telegramStickerPlaceholder,
 } from './sticker-outline.js'
-import { StickerProviderRegistry, type IMSticker, type IMStickerProvider } from './sticker-provider.js'
+import { IMStickerService, type IMSticker, type IMStickerProvider } from './sticker-provider.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
+
+const qqPlatform = { platformKind: 'qq', capabilities: { favoriteStickersAsPack: true } } as IMPlatform
+const staticPlatform = { platformKind: 'static', capabilities: {} } as IMPlatform
 
 describe('StickerRpc', () => {
   it('releases only the deactivated session revision', () => {
-    const registry = new StickerProviderRegistry()
-    registry.register('provider', { } as IMStickerProvider)
+    const registry = new IMStickerService(new Context())
+    registry.register({} as IMStickerProvider, 'provider')
     registry.touch('provider', 'first')
     registry.touch('provider', 'second')
     const second = registry.revisionFor('second')
@@ -288,20 +292,20 @@ describe('StickerRpc', () => {
     }
     const registry = {
       revisionFor: () => '0:0',
-      entries: [['qq:stickers', provider]],
+      entries: [['qq:stickers', provider] as [string, IMStickerProvider]],
       get: (id: string) => id === 'qq:stickers' ? provider : undefined,
       require: (id: string) => {
         if (id !== 'qq:stickers') throw new Error(`unknown provider ${id}`)
         return provider
       },
-    } as unknown as StickerProviderRegistry
+    }
     const database = {
       get: vi.fn(async () => []),
     }
     const rpc = new StickerRpc(
       database as never,
       registry,
-      { platformKind: 'qq' } as IMPlatform,
+      qqPlatform,
       { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     )
 
@@ -345,13 +349,13 @@ describe('StickerRpc', () => {
     }
     const registry = {
       revisionFor: () => '0:0',
-      entries: [['qq:stickers', provider]],
+      entries: [['qq:stickers', provider] as [string, IMStickerProvider]],
       get: (id: string) => id === 'qq:stickers' ? provider : undefined,
       require: (id: string) => {
         if (id !== 'qq:stickers') throw new Error(`unknown provider ${id}`)
         return provider
       },
-    } as unknown as StickerProviderRegistry
+    }
     const installed = [{
       id: 1, platformSessionId: 'session', providerId: 'qq:stickers', providerPackId: '11474',
       installedAt: new Date('2026-08-01T00:00:00Z'), sortOrder: 0,
@@ -364,7 +368,7 @@ describe('StickerRpc', () => {
           : []),
     }
     const rpc = new StickerRpc(
-      database as never, registry, { platformKind: 'qq' } as IMPlatform,
+      database as never, registry, qqPlatform,
       { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     )
 
@@ -516,8 +520,8 @@ describe('StickerRpc', () => {
       getSticker: vi.fn(async (_context, stickerId) => stickerId === sticker.stickerId ? sticker : null),
       openAsset: vi.fn(async () => ({ mimeType: sticker.mimeType, source: { async *stream() {} } })),
     }
-    const registry = new StickerProviderRegistry()
-    registry.register('importer', provider)
+    const registry = new IMStickerService(new Context())
+    registry.register(provider, 'importer')
     const query = {
       orderBy: vi.fn(() => query),
       limit: vi.fn(() => query),
@@ -529,7 +533,7 @@ describe('StickerRpc', () => {
     const rpc = new StickerRpc(
       { select: vi.fn(() => query), get: vi.fn(async () => []) } as never,
       registry,
-      { platformKind: 'static' } as IMPlatform,
+      staticPlatform,
       { platformId: 'static', platformSessionId: 'session' } as PlatformSession,
     )
 
@@ -608,13 +612,13 @@ describe('StickerRpc', () => {
     }
     const registry = {
       revisionFor: () => '0:0',
-      entries: [['qq:stickers', provider]],
+      entries: [['qq:stickers', provider] as [string, IMStickerProvider]],
       get: (id: string) => id === 'qq:stickers' ? provider : undefined,
       require: (id: string) => {
         if (id !== 'qq:stickers') throw new Error(`unknown provider ${id}`)
         return provider
       },
-    } as unknown as StickerProviderRegistry
+    }
     const installed = [...packs.keys()].map((providerPackId, index) => ({
       id: index + 1, platformSessionId: 'session', providerId: 'qq:stickers', providerPackId,
       installedAt: new Date('2026-08-02T00:00:00Z'), sortOrder: index, archived: false, uninstalled: false,
@@ -625,7 +629,7 @@ describe('StickerRpc', () => {
     const rpc = new StickerRpc(
       database as never,
       registry,
-      { platformKind: 'qq' } as IMPlatform,
+      qqPlatform,
       { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     )
 
@@ -786,6 +790,13 @@ describe('StickerRpc', () => {
         _: 'inputStickerSetID', id: all.sets[0]!.id, accessHash: all.sets[0]!.accessHash,
       },
     })).resolves.toEqual({ _: 'boolTrue' })
+    await expect(rpc.toggleStickerSets({
+      _: 'messages.toggleStickerSets',
+      uninstall: true,
+      stickersets: [{
+        _: 'inputStickerSetID', id: all.sets[0]!.id, accessHash: all.sets[0]!.accessHash,
+      }],
+    })).resolves.toEqual({ _: 'boolTrue' })
     expect(database.upsert).not.toHaveBeenCalled()
     await expect(rpc.getAllStickers({
       _: 'messages.getAllStickers', hash: Long.ZERO,
@@ -883,9 +894,9 @@ describe('StickerRpc', () => {
       getSticker: vi.fn(async () => sticker),
       openAsset: vi.fn(async () => ({ mimeType: sticker.mimeType, source: { async *stream() { yield Uint8Array.of(1) } } })),
     }
-    const registry = new StickerProviderRegistry()
-    const unregister = registry.register('temporary', provider)
-    const rpc = new StickerRpc({ get: vi.fn(async () => []) } as never, registry, { platformKind: 'static' } as never,
+    const registry = new IMStickerService(new Context())
+    const unregister = registry.register(provider, 'temporary')
+    const rpc = new StickerRpc({ get: vi.fn(async () => []) } as never, registry, staticPlatform,
       { platformId: 'static', platformSessionId: 'session' } as PlatformSession)
     const media = rpc.makeMessageMedia(sticker)
     if (!media.document || media.document._ !== 'document') throw new Error('expected document')
@@ -911,10 +922,10 @@ describe('StickerRpc', () => {
         source: { async *stream() { yield Uint8Array.of(sticker.stickerId === first.stickerId ? 1 : 2) } },
       })),
     }
-    const registry = new StickerProviderRegistry()
-    registry.register('importer', provider)
+    const registry = new IMStickerService(new Context())
+    registry.register(provider, 'importer')
     const session = { platformId: 'static', platformSessionId: 'session' } as PlatformSession
-    const rpc = new StickerRpc({ get: vi.fn(async () => []) } as never, registry, { platformKind: 'static' } as never, session)
+    const rpc = new StickerRpc({ get: vi.fn(async () => []) } as never, registry, staticPlatform, session)
     const firstMedia = rpc.makeMessageMedia(first)
     const secondMedia = rpc.makeMessageMedia(second)
     if (!firstMedia.document || firstMedia.document._ !== 'document'
@@ -977,8 +988,8 @@ describe('StickerRpc', () => {
         mimeType: canonical.mimeType, source: { async *stream() { yield Uint8Array.of(1) } },
       })),
     }
-    const registry = new StickerProviderRegistry()
-    registry.register('qq:stickers', provider)
+    const registry = new IMStickerService(new Context())
+    registry.register(provider, 'qq:stickers')
     const database = {
       get: vi.fn(async () => []),
       select: vi.fn(() => ({ orderBy: () => ({ limit: () => ({ execute: async () => [] }) }) })),
@@ -986,7 +997,7 @@ describe('StickerRpc', () => {
       remove: vi.fn(async () => undefined),
     }
     const rpc = new StickerRpc(
-      database as never, registry, { platformKind: 'qq' } as IMPlatform,
+      database as never, registry, qqPlatform,
       { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     )
     const staleDocumentId = testStickerProjectionId(
@@ -1031,13 +1042,13 @@ function stickerHarness(cacheTtlMs = 5 * 60_000) {
   let revision = 0
   const registry = {
     revisionFor: () => `0:${revision}`,
-    entries: [['qq:stickers', provider]],
+    entries: [['qq:stickers', provider] as [string, IMStickerProvider]],
     get: (id: string) => id === 'qq:stickers' ? provider : undefined,
     require: (id: string) => {
       if (id !== 'qq:stickers') throw new Error(`unknown provider ${id}`)
       return provider
     },
-  } as unknown as StickerProviderRegistry
+  }
   const query = {
     orderBy: vi.fn(() => query),
     limit: vi.fn(() => query),
@@ -1058,7 +1069,7 @@ function stickerHarness(cacheTtlMs = 5 * 60_000) {
   const rpc = new StickerRpc(
     database as never,
     registry,
-    { platformKind: 'qq' } as IMPlatform,
+    qqPlatform,
     { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     1,
     cacheTtlMs,

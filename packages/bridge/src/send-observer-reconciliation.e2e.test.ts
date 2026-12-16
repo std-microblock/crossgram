@@ -9,10 +9,15 @@ import Long from 'long'
 import type { RpcResult, ServerConnection, ServerRpcContext } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import { SendEchoes } from './send-echoes.js'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
+const platformsFor = (id: string, target: IMPlatform) => ({
+  get: (key: string) => key === id ? target : undefined,
+  require: (key: string) => { if (key !== id) throw new Error(`missing platform ${key}`); return target },
+})
 import type { IMConversation, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness } from './rpc-test-harness.js'
 import { UpdateManager } from './update-manager.js'
@@ -102,18 +107,20 @@ describe('sent-message observer reconciliation e2e', () => {
         }
       },
     }
-    const store = new MessageStore(ctx.database)
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(ctx.database, undefined, updateStore)
     const observerPushes: Array<{ authKeyId: string, payload: tl.RawUpdates }> = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[session.platformId, platform]]), store,
-      (authKeyId, update) => {
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store,
+      updateStore,
+      sendUpdate: (authKeyId, update) => {
         observerPushes.push({
           authKeyId: Buffer.from(authKeyId).toString('hex'),
           payload: update as tl.RawUpdates,
         })
         return 1
       },
-    )
+    })
     const dialogs = new DialogRpc(platform, session, store, {
         dcId: 1,
         onLocalEvent: async (localSession, event, options) => {
@@ -130,7 +137,7 @@ describe('sent-message observer reconciliation e2e', () => {
     const randomId = Long.fromNumber(80_001)
     const targetPeer = {
       _: 'inputPeerChannel' as const,
-      channelId: stableId(`peer:${conversation.id}`), accessHash: Long.ZERO,
+      channelId: stableId(peerTlSeed(session.platformSessionId, conversation.id)), accessHash: Long.ZERO,
     }
     const history = await dialogs.getHistory({
       _: 'messages.getHistory', peer: targetPeer, offsetId: 0, offsetDate: 0,
@@ -201,18 +208,17 @@ describe('sent-message observer reconciliation e2e', () => {
       async sendMessage(): Promise<IMMessage> { throw new Error('not used') },
     }
     const pushes: Array<{ authKeyId: string, payload: tl.RawUpdates }> = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[session.platformId, platform]]), store,
-      (authKeyId, update) => {
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store,
+      updateStore: new MemoryUpdateStore(), sendEchoes,
+      sendUpdate: (authKeyId, update) => {
         pushes.push({
           authKeyId: Buffer.from(authKeyId).toString('hex'),
           payload: update as tl.RawUpdates,
         })
         return 1
       },
-      1, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-      sendEchoes,
-    )
+    })
     const echo = async (id: string, text: string) => {
       const message: IMMessage = {
         id, conversationId: conversation.id, senderId: session.userId, outgoing: true,
@@ -284,12 +290,10 @@ describe('sent-message observer reconciliation e2e', () => {
       },
     }
     const boundDuringPublish: Array<string | undefined> = []
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[session.platformId, platform]]), store,
-      () => 1,
-      1, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-      sendEchoes,
-    )
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store,
+      updateStore: new MemoryUpdateStore(), sendEchoes, sendUpdate: () => 1,
+    })
     const dialogs = new DialogRpc(platform, session, store, {
         dcId: 1,
         onLocalEvent: async (localSession, event, options) => {
@@ -302,7 +306,7 @@ describe('sent-message observer reconciliation e2e', () => {
         sendEchoes: sendEchoes,
     }
     )
-    await (dialogs as any)._hydratePeers()
+    await dialogs.state.hydratePeers()
     const rpc = createCordisRpcTestHarness()
     rpc.register('messages.sendMessage', async (context, request) =>
       dialogs.sendMessage(request as tl.messages.RawSendMessageRequest, context.connection))

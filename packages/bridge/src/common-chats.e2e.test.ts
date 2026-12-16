@@ -11,10 +11,11 @@ import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import {
   ConversationMemberStore, ConversationMemberSyncWorker,
 } from './conversation-members.js'
-import { DialogRpc, peerTlSeed, stableId } from './dialogs.js'
+import { DialogRpc } from './rpc/index.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
-import { PlatformRegistry, PlatformSubscriptionManager } from './platform-manager.js'
+import { PlatformSubscriptionManager } from './platform-subscriptions.js'
 import type { IMDialog, IMEvent, IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness, type CordisRpcTestHarness } from './rpc-test-harness.js'
 
@@ -152,11 +153,13 @@ describe('groups in common MTProto e2e', () => {
       },
     }
 
-    const registry = new PlatformRegistry()
-    registry.register(session.platformId, platform)
-    const subscriptions = new PlatformSubscriptionManager(
-      ctx.database, registry, store, () => {}, undefined, undefined, ctx, 'show', memberStore,
-    )
+    const registry = {
+      get: (id: string) => id === session.platformId ? platform : undefined,
+      require: (id: string) => { if (id !== session.platformId) throw new Error(`missing platform ${id}`); return platform },
+    }
+    const subscriptions = new PlatformSubscriptionManager(ctx.database, registry, store, {
+      onCommit: () => {}, recalledMessageMode: 'show', conversationMembers: memberStore,
+    })
     await subscriptions.ensure(session)
     disposals.push(async () => { await subscriptions.stop() })
 
@@ -167,6 +170,7 @@ describe('groups in common MTProto e2e', () => {
     const bobRow = await store.upsertUser(session, { id: 'bob', firstName: 'Bob' })
 
     const worker = new ConversationMemberSyncWorker(
+      ctx,
       () => [{ platform, session }],
       store,
       memberStore,

@@ -4528,12 +4528,12 @@ describe('bridge login e2e', () => {
       }, 13)).toMatchObject({
         _: 'updates.channelDifferenceEmpty', final: true, pts: 4, timeout: 1,
       })
-      expect(await raceStore.getUpdateDelivery(raceEventKey)).toMatchObject({
+      expect(await raceStore.updateStore.get(raceEventKey)).toMatchObject({
         pts: 5, payload: null, published: false,
       })
 
       const replayMessageId = pushed.updates[0].message.id + 16
-      await raceStore.setUpdatePayload(raceEventKey, updateToJson({
+      await raceStore.updateStore.setPayload(raceEventKey, updateToJson({
         _: 'updates',
         updates: [{
           _: 'updateNewChannelMessage',
@@ -4853,28 +4853,6 @@ describe('bridge login e2e', () => {
         },
       }, 404)
       expect(file.bytes).toEqual(asset)
-
-      // A client that cached this message while the update path still keyed the
-      // document per conversation keeps rendering it through the retired id.
-      const legacyId = bridge.legacyInlineCustomEmojiDocumentId(
-        'inline-emoji-ps', conversation.id, definition,
-      )
-      const legacyDocuments = await callRpc(client, key, sid, {
-        _: 'messages.getCustomEmojiDocuments', documentId: [Long.fromNumber(legacyId)],
-      }, 405)
-      expect(legacyDocuments).toMatchObject([{
-        _: 'document', mimeType: 'image/png', size: asset.length,
-      }])
-      expect(legacyDocuments[0].id.toString()).toBe(String(legacyId))
-      const legacyFile = await callRpc(client, key, sid, {
-        _: 'upload.getFile', offset: 0, limit: 1024,
-        location: {
-          _: 'inputDocumentFileLocation',
-          id: Long.fromNumber(legacyId), accessHash: Long.fromNumber(legacyId),
-          fileReference: legacyDocuments[0].fileReference, thumbSize: '',
-        },
-      }, 406)
-      expect(legacyFile.bytes).toEqual(asset)
     } finally {
       client?.close()
       await stop()
@@ -5421,7 +5399,7 @@ describe('bridge login e2e', () => {
       for (let index = 0; index < 128; index++) {
         const key = 'backlog-' + index
         const delivery = await store.prepareUpdateDelivery(key, platformSessionId, 1, nowSec())
-        await store.setUpdatePayload(key, updateToJson({
+        await ctx.updateStore.setPayload(key, updateToJson({
           _: 'updates', users: [], chats: [], date: delivery.date, seq: delivery.seq,
           updates: [{ _: 'updateNewMessage', pts: delivery.pts, ptsCount: 1, message: {
             _: 'message', id: index + 1, peerId: { _: 'peerUser', userId: 1 },
@@ -5528,8 +5506,8 @@ describe('bridge login e2e', () => {
       for (const result of await poll(1, 6)) expect(result).toMatchObject({
         _: 'updates.channelDifferenceEmpty', final: true, pts: 1, timeout: 1,
       })
-      expect(await store.getUpdateDelivery('multi-device-pending')).toMatchObject({ payload: null, published: false })
-      await store.setUpdatePayload('multi-device-pending', updateToJson({
+      expect(await store.updateStore.get('multi-device-pending')).toMatchObject({ payload: null, published: false })
+      await store.updateStore.setPayload('multi-device-pending', updateToJson({
         _: 'updates', users: [], chats: [], date: pending.date, seq: pending.seq,
         updates: [{ _: 'updateNewChannelMessage', pts: pending.pts, ptsCount: 1, message: {
           _: 'message', id: 10, peerId: { _: 'peerChannel', channelId }, date: pending.date, message: 'all three receive this',

@@ -10,10 +10,12 @@ import {
   isBareVector, type RpcResult, type ServerRpcContext,
 } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { DialogRpc, stableId } from './dialogs.js'
+import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { DialogRpc } from './rpc/index.js'
+import { stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
-import { PlatformRegistry } from './platform-manager.js'
+import type { PlatformLookup } from './platform-service.js'
 import type { IMConversation, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 import { createCordisRpcTestHarness, type CordisRpcTestHarness } from './rpc-test-harness.js'
 import { UpdateManager } from './update-manager.js'
@@ -22,6 +24,11 @@ const RPC_RESULT_ID = 0xf35c6d01
 const VECTOR_ID = 0x1cb5c415
 const BOOL_TRUE_ID = 0x997275b5
 const BOOL_FALSE_ID = 0xbc799737
+
+const platformsFor = (id: string, target: IMPlatform): PlatformLookup => ({
+  get: (key: string) => key === id ? target : undefined,
+  require: (key: string) => { if (key !== id) throw new Error(`missing platform ${key}`); return target },
+})
 
 const session: PlatformSession = {
   platformSessionId: 'mention-e2e-session', platformId: 'mention-e2e', userId: 'self',
@@ -172,10 +179,11 @@ describe('unread mention navigation RPC e2e', () => {
       authKeyId: '0011223344556677', platformId: session.platformId,
       platformSessionId: session.platformSessionId,
     })
-    const store = new MessageStore(ctx.database)
-    const manager = new UpdateManager(
-      ctx.database, new PlatformRegistry([[session.platformId, platform]]), store, () => 1,
-    )
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(ctx.database, undefined, updateStore)
+    const manager = new UpdateManager({
+      database: ctx.database, platforms: platformsFor(session.platformId, platform), store, updateStore, sendUpdate: () => 1,
+    })
     await store.ingest(session, conversation, own)
     for (const message of [mention, reply, ordinary]) {
       const result = await store.ingest(session, conversation, message)
@@ -502,14 +510,16 @@ describe('unread mention navigation RPC e2e', () => {
       platformSessionId: multiSession.platformSessionId,
     })
 
-    const store = new MessageStore(ctx.database)
+    const updateStore = new MemoryUpdateStore()
+    const store = new MessageStore(ctx.database, undefined, updateStore)
     const sentToDeviceB: tl.TypeUpdates[] = []
     let deviceBOnline = true
-    const manager = new UpdateManager(
-      ctx.database,
-      new PlatformRegistry([[multiSession.platformId, platform]]),
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(multiSession.platformId, platform),
       store,
-      (authKeyId, update) => {
+      updateStore,
+      sendUpdate: (authKeyId, update) => {
         const hex = Buffer.from(authKeyId).toString('hex')
         if (hex === '8899aabbccddeeff') {
           if (!deviceBOnline) return 0
@@ -518,7 +528,7 @@ describe('unread mention navigation RPC e2e', () => {
         }
         return 1
       },
-    )
+    })
 
     // 1) 群 @全体成员 与私聊消息入库并推送；两台 PC 均加载会话列表，Device B 缓存了群的 unreadMentionsCount=1。
     const gIngest = await store.ingest(multiSession, group, groupMentionAll, { incrementUnread: true })

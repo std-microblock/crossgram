@@ -89,7 +89,7 @@ async function startRelay() {
   const mtproto = ctx.plugin(Mtproto, { host: '127.0.0.1', port: 0 })
   await mtproto
   const pipeline = new MessageProjectionPipeline(ctx)
-  const store = new MessageStore(ctx.database, undefined, undefined, undefined, pipeline)
+  const store = new MessageStore(ctx.database)
   const dialogs = new DialogRpc(platform, session, store, {
         dcId: 1,
         messageProjection: pipeline,

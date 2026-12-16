@@ -1,14 +1,17 @@
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   IMMediaInput, IMMediaSource, IMMediaUploadHashes, IMMediaUploadPreparation, IMMediaUploadSink,
 } from './platform.js'
+import { KeyedQueue, unixNow } from './util/async.js'
 
 const FILE_10M_BYTES = 10 * 1024 * 1024
-const MAX_PREPARED_OUT_OF_ORDER_PARTS = 32
-const MAX_PREPARED_OUT_OF_ORDER_BYTES = 16 * 1024 * 1024
+const MAX_OOO_PARTS = 32
+const MAX_OOO_BYTES = 16 * 1024 * 1024
+
+export const UPLOAD_ABANDONED_TTL_MS = 60 * 60 * 1_000
 
 export interface UploadedFile {
   platformSessionId: string
@@ -21,85 +24,54 @@ export interface UploadedFile {
 export interface StagedMedia {
   media: IMMediaInput
   upload: UploadedFile
-  /** 秒级时间戳（对应 Telegram `upload.file.mtime` 及 photo/document `date`）。 */
   timestamp: number
   updatedAt: number
 }
 
-interface PreparedUpload {
-  platformSessionId: string
-  fileId: string
-  media: IMMediaInput
-  sink: IMMediaUploadSink
-  hashes: IMMediaUploadHashes
-  parts: Map<number, Buffer>
-  bufferedBytes: number
-  nextPart: number
-  receivedBytes: number
-  md5: ReturnType<typeof createHash>
-  sha1: ReturnType<typeof createHash>
-  file10MMd5: ReturnType<typeof createHash>
-  file10MBytes: number
-  updatedAt: number
-  tail: Promise<void>
-  failed?: unknown
-}
-
-export interface UploadSweepResult {
-  staged: number
-  prepared: number
-  directories: number
-}
-
+export interface UploadSweepResult { staged: number, prepared: number, directories: number }
 export type UploadKeepPredicate = (platformSessionId: string, fileId: string) => boolean
 
-/** 上传无进展的过期清理阈值（慢速分片上传每次收到分片都会刷新 mtime）。 */
-export const UPLOAD_ABANDONED_TTL_MS = 60 * 60 * 1_000
+interface PreparedUpload {
+  platformSessionId: string; fileId: string; media: IMMediaInput; sink: IMMediaUploadSink
+  hashes: IMMediaUploadHashes; parts: Map<number, Buffer>; bufferedBytes: number; nextPart: number
+  receivedBytes: number; md5: Hash; sha1: Hash; file10MMd5: Hash; file10MBytes: number
+  updatedAt: number; failed?: unknown
+}
 
-/** 管理 Telegram 文件上传：原生直传 sink 保存在内存中，传统分片上传落盘存储。 */
 export class UploadManager {
   private readonly _staged = new Map<string, StagedMedia>()
   private readonly _prepared = new Map<string, PreparedUpload>()
+  private readonly _queue = new KeyedQueue()
 
   constructor(private readonly _root: string) {}
 
-  async savePart(
-    platformSessionId: string,
-    fileId: string,
-    part: number,
-    bytes: Uint8Array,
-  ): Promise<void> {
+  async savePart(sessionId: string, fileId: string, part: number, bytes: Uint8Array): Promise<void> {
     if (!Number.isSafeInteger(part) || part < 0) throw new RangeError('file part must be a non-negative integer')
-    const key = this._stageKey(platformSessionId, fileId)
+    const key = stageKey(sessionId, fileId)
     const prepared = this._prepared.get(key)
-    if (prepared) return this._savePreparedPart(prepared, part, bytes)
+    if (prepared) return this._savePreparedPart(key, prepared, part, bytes)
     if (this._staged.get(key)?.upload.native) return
-    const directory = this._directory(platformSessionId, fileId)
+    const directory = this._dir(sessionId, fileId)
     await mkdir(directory, { recursive: true })
     await writeFile(join(directory, partName(part)), bytes)
   }
 
   async open(platformSessionId: string, fileId: string, parts: number): Promise<UploadedFile> {
     if (!Number.isSafeInteger(parts) || parts <= 0) throw new RangeError('file parts must be a positive integer')
-    const directory = this._directory(platformSessionId, fileId)
-    const entries = await readdir(directory).catch(() => [])
-    const expected = Array.from({ length: parts }, (_, part) => partName(part))
-    const available = new Set(entries)
+    const directory = this._dir(platformSessionId, fileId)
+    const available = new Set(await readdir(directory).catch(() => []))
+    const expected = Array.from({ length: parts }, (_, i) => partName(i))
     const missing = expected.find((name) => !available.has(name))
     if (missing) throw new Error(`uploaded file part is missing: ${Number(missing)}`)
-    const sizes = await Promise.all(expected.map((name) => stat(join(directory, name)).then((item) => item.size)))
-    const size = sizes.reduce((sum, value) => sum + value, 0)
+    const sizes = await Promise.all(expected.map((name) => stat(join(directory, name)).then((s) => s.size)))
     return {
-      platformSessionId,
-      fileId,
+      platformSessionId, fileId,
       source: {
-        size,
+        size: sizes.reduce((a, b) => a + b, 0),
         async *stream(options = {}) {
           for (const name of expected) {
             if (options.signal?.aborted) throw options.signal.reason ?? new Error('upload aborted')
-            for await (const chunk of createReadStream(join(directory, name), { signal: options.signal })) {
-              yield chunk
-            }
+            yield* createReadStream(join(directory, name), { signal: options.signal })
           }
         },
       },
@@ -107,32 +79,20 @@ export class UploadManager {
     }
   }
 
-  async remove(platformSessionId: string, fileId: string): Promise<void> {
-    const key = this._stageKey(platformSessionId, fileId)
+  async remove(sessionId: string, fileId: string): Promise<void> {
+    const key = stageKey(sessionId, fileId)
     this._staged.delete(key)
-    const prepared = this._prepared.get(key)
-    if (prepared) {
-      this._prepared.delete(key)
-      await prepared.sink.abort(new Error('upload removed'))
-    }
-    await rm(this._directory(platformSessionId, fileId), { recursive: true, force: true })
+    await this._abortPrepared(key, 'upload removed')
+    await rm(this._dir(sessionId, fileId), { recursive: true, force: true })
   }
 
   stage(staged: StagedMedia): void {
-    this._staged.set(this._stageKey(staged.upload.platformSessionId, staged.upload.fileId), staged)
+    this._staged.set(stageKey(staged.upload.platformSessionId, staged.upload.fileId), staged)
   }
 
   stagePrepared(platformSessionId: string, fileId: string, media: IMMediaInput): StagedMedia {
-    const upload: UploadedFile = {
-      platformSessionId,
-      fileId,
-      source: media.source,
-      native: true,
-      cleanup: async () => {},
-    }
-    const staged: StagedMedia = {
-      media, upload, timestamp: Math.floor(Date.now() / 1000), updatedAt: Date.now(),
-    }
+    const upload: UploadedFile = { platformSessionId, fileId, source: media.source, native: true, cleanup: async () => {} }
+    const staged: StagedMedia = { media, upload, timestamp: unixNow(), updatedAt: Date.now() }
     this.stage(staged)
     return staged
   }
@@ -143,12 +103,10 @@ export class UploadManager {
     hashes: IMMediaUploadHashes,
     preparation: IMMediaUploadPreparation,
   ): Promise<'ready' | 'stream'> {
-    const key = this._stageKey(platformSessionId, fileId)
-    const previous = this._prepared.get(key)
-    if (previous) await previous.sink.abort(new Error('upload preparation replaced'))
-    this._prepared.delete(key)
+    const key = stageKey(platformSessionId, fileId)
+    await this._abortPrepared(key, 'upload preparation replaced')
     this._staged.delete(key)
-    await rm(this._directory(platformSessionId, fileId), { recursive: true, force: true })
+    await rm(this._dir(platformSessionId, fileId), { recursive: true, force: true })
     if (!preparation.sink) {
       this.stagePrepared(platformSessionId, fileId, preparation.media)
       return 'ready'
@@ -157,83 +115,51 @@ export class UploadManager {
       await preparation.sink.abort(new Error('prepared upload source size mismatch'))
       throw new Error('prepared upload source size mismatch')
     }
-    const prepared: PreparedUpload = {
-      platformSessionId,
-      fileId,
-      media: preparation.media,
-      sink: preparation.sink,
-      hashes,
-      parts: new Map(),
-      bufferedBytes: 0,
-      nextPart: 0,
-      receivedBytes: 0,
-      md5: createHash('md5'),
-      sha1: createHash('sha1'),
-      file10MMd5: createHash('md5'),
-      file10MBytes: 0,
+    this._prepared.set(key, {
+      platformSessionId, fileId, media: preparation.media, sink: preparation.sink, hashes,
+      parts: new Map(), bufferedBytes: 0, nextPart: 0, receivedBytes: 0,
+      md5: createHash('md5'), sha1: createHash('sha1'), file10MMd5: createHash('md5'), file10MBytes: 0,
       updatedAt: Date.now(),
-      tail: Promise.resolve(),
-    }
-    this._prepared.set(key, prepared)
+    })
     return 'stream'
   }
 
-  getStaged(platformSessionId: string, fileId: string): StagedMedia | undefined {
-    return this._staged.get(this._stageKey(platformSessionId, fileId))
+  getStaged(sessionId: string, fileId: string): StagedMedia | undefined {
+    return this._staged.get(stageKey(sessionId, fileId))
   }
 
   async complete(upload: UploadedFile): Promise<void> {
-    const key = this._stageKey(upload.platformSessionId, upload.fileId)
+    const key = stageKey(upload.platformSessionId, upload.fileId)
     if (this._staged.get(key)?.upload === upload) this._staged.delete(key)
     await upload.cleanup()
   }
 
-  /**
-   * 清理超时未完成的上传记录与临时分片目录。
-   * 传统分片上传进行中尚无内存记录，但每次写入分片都会刷新目录 mtime；`keep` 回调可用于豁免未发送草稿仍在引用的文件。
-   */
-  async sweep(
-    maxIdleMs: number,
-    now = Date.now(),
-    options: { keep?: UploadKeepPredicate } = {},
-  ): Promise<UploadSweepResult> {
-    if (!Number.isFinite(maxIdleMs) || maxIdleMs < 0) {
-      throw new RangeError('maxIdleMs must be a non-negative finite number')
-    }
+  async sweep(maxIdleMs: number, now = Date.now(), options: { keep?: UploadKeepPredicate } = {}): Promise<UploadSweepResult> {
+    if (!Number.isFinite(maxIdleMs) || maxIdleMs < 0) throw new RangeError('maxIdleMs must be a non-negative finite number')
     const cutoff = now - maxIdleMs
     const keep = options.keep
     let staged = 0
     let prepared = 0
     let directories = 0
-
     for (const [key, entry] of [...this._staged]) {
-      if (entry.updatedAt >= cutoff) continue
-      if (keep?.(entry.upload.platformSessionId, entry.upload.fileId)) continue
+      if (entry.updatedAt >= cutoff || keep?.(entry.upload.platformSessionId, entry.upload.fileId)) continue
       this._staged.delete(key)
       staged++
     }
     for (const [key, entry] of [...this._prepared]) {
-      if (entry.updatedAt >= cutoff) continue
-      if (keep?.(entry.platformSessionId, entry.fileId)) continue
+      if (entry.updatedAt >= cutoff || keep?.(entry.platformSessionId, entry.fileId)) continue
       this._prepared.delete(key)
-      try {
-        await entry.sink.abort(new Error('upload abandoned'))
-      } catch {
-      }
+      try { await entry.sink.abort(new Error('upload abandoned')) } catch {}
       prepared++
     }
-
-    const liveDirectories = new Set(
-      [...this._staged.keys(), ...this._prepared.keys()].map((key) => {
-        const separator = key.indexOf('\u0000')
-        return this._directory(key.slice(0, separator), key.slice(separator + 1))
-      }),
-    )
-    for (const sessionDirectory of await readdir(this._root).catch(() => [] as string[])) {
-      const sessionPath = join(this._root, sessionDirectory)
-      for (const fileDirectory of await readdir(sessionPath).catch(() => [] as string[])) {
-        const directory = join(sessionPath, fileDirectory)
-        if (liveDirectories.has(directory)) continue
+    const live = new Set([...this._staged.keys(), ...this._prepared.keys()].map((key) => {
+      const sep = key.indexOf('\u0000')
+      return this._dir(key.slice(0, sep), key.slice(sep + 1))
+    }))
+    for (const sessionDir of await readdir(this._root).catch(() => [] as string[])) {
+      for (const fileDir of await readdir(join(this._root, sessionDir)).catch(() => [] as string[])) {
+        const directory = join(this._root, sessionDir, fileDir)
+        if (live.has(directory)) continue
         const info = await stat(directory).catch(() => undefined)
         if (!info || info.mtimeMs >= cutoff) continue
         await rm(directory, { recursive: true, force: true })
@@ -243,94 +169,72 @@ export class UploadManager {
     return { staged, prepared, directories }
   }
 
-  private async _savePreparedPart(prepared: PreparedUpload, part: number, bytes: Uint8Array): Promise<void> {
+  private _savePreparedPart(key: string, prepared: PreparedUpload, part: number, bytes: Uint8Array): Promise<void> {
     prepared.updatedAt = Date.now()
-    const run = prepared.tail.then(async () => {
+    return this._queue.run(key, async () => {
       if (prepared.failed) throw prepared.failed
-      if (part < prepared.nextPart) return
-      const value = Buffer.from(bytes)
-      const duplicate = prepared.parts.get(part)
-      if (duplicate) {
-        if (!duplicate.equals(value)) throw new Error(`uploaded file part changed during retry: ${part}`)
-        return
+      try {
+        if (part < prepared.nextPart) return
+        const value = Buffer.from(bytes)
+        const dup = prepared.parts.get(part)
+        if (dup) {
+          if (!dup.equals(value)) throw new Error(`uploaded file part changed during retry: ${part}`)
+          return
+        }
+        if (part !== prepared.nextPart && (prepared.parts.size >= MAX_OOO_PARTS || prepared.bufferedBytes + value.length > MAX_OOO_BYTES)) {
+          throw new Error('prepared upload out-of-order window exceeded')
+        }
+        prepared.parts.set(part, value)
+        prepared.bufferedBytes += value.length
+        await this._drainPrepared(key, prepared)
+      } catch (error) {
+        if (!prepared.failed) {
+          prepared.failed = error
+          if (this._prepared.get(key) === prepared) this._prepared.delete(key)
+          await prepared.sink.abort(error)
+        }
+        throw error
       }
-      if (
-        part !== prepared.nextPart
-        && (prepared.parts.size >= MAX_PREPARED_OUT_OF_ORDER_PARTS
-          || prepared.bufferedBytes + value.length > MAX_PREPARED_OUT_OF_ORDER_BYTES)
-      ) {
-        throw new Error('prepared upload out-of-order window exceeded')
-      }
-      prepared.parts.set(part, value)
-      prepared.bufferedBytes += value.length
-      await this._drainPrepared(prepared)
     })
-    prepared.tail = run.catch(async (error) => {
-      if (!prepared.failed) {
-        prepared.failed = error
-        const key = this._stageKey(prepared.platformSessionId, prepared.fileId)
-        if (this._prepared.get(key) === prepared) this._prepared.delete(key)
-        await prepared.sink.abort(error)
-      }
-      throw error
-    })
-    return prepared.tail
   }
 
-  private async _drainPrepared(prepared: PreparedUpload): Promise<void> {
-    while (true) {
-      const chunk = prepared.parts.get(prepared.nextPart)
-      if (!chunk) return
-      if (prepared.receivedBytes + chunk.length > prepared.hashes.size) {
-        throw new Error(`upload exceeded declared size ${prepared.hashes.size}`)
+  private async _drainPrepared(key: string, p: PreparedUpload): Promise<void> {
+    for (let chunk = p.parts.get(p.nextPart); chunk; chunk = p.parts.get(p.nextPart)) {
+      if (p.receivedBytes + chunk.length > p.hashes.size) throw new Error(`upload exceeded declared size ${p.hashes.size}`)
+      p.parts.delete(p.nextPart++)
+      p.bufferedBytes -= chunk.length
+      p.receivedBytes += chunk.length
+      p.md5.update(chunk)
+      p.sha1.update(chunk)
+      if (p.file10MBytes < FILE_10M_BYTES) {
+        const len = Math.min(FILE_10M_BYTES - p.file10MBytes, chunk.length)
+        p.file10MMd5.update(chunk.subarray(0, len))
+        p.file10MBytes += len
       }
-      prepared.parts.delete(prepared.nextPart++)
-      prepared.bufferedBytes -= chunk.length
-      prepared.receivedBytes += chunk.length
-      prepared.md5.update(chunk)
-      prepared.sha1.update(chunk)
-      if (prepared.file10MBytes < FILE_10M_BYTES) {
-        const length = Math.min(FILE_10M_BYTES - prepared.file10MBytes, chunk.length)
-        prepared.file10MMd5.update(chunk.subarray(0, length))
-        prepared.file10MBytes += length
+      await p.sink.write(chunk)
+      if (p.receivedBytes !== p.hashes.size) continue
+      for (const name of ['md5', 'sha1', 'file10MMd5'] as const) {
+        if (p[name].digest('hex') !== p.hashes[name].toLowerCase()) throw new Error(`prepared upload ${name} mismatch`)
       }
-      await prepared.sink.write(chunk)
-      if (prepared.receivedBytes !== prepared.hashes.size) continue
-      this._verifyPreparedHashes(prepared)
-      await prepared.sink.complete()
-      const key = this._stageKey(prepared.platformSessionId, prepared.fileId)
-      if (this._prepared.get(key) === prepared) this._prepared.delete(key)
-      this.stagePrepared(prepared.platformSessionId, prepared.fileId, prepared.media)
+      await p.sink.complete()
+      if (this._prepared.get(key) === p) this._prepared.delete(key)
+      this.stagePrepared(p.platformSessionId, p.fileId, p.media)
       return
     }
   }
 
-  private _verifyPreparedHashes(prepared: PreparedUpload): void {
-    const actual = {
-      md5: prepared.md5.digest('hex'),
-      sha1: prepared.sha1.digest('hex'),
-      file10MMd5: prepared.file10MMd5.digest('hex'),
-    }
-    for (const name of ['md5', 'sha1', 'file10MMd5'] as const) {
-      if (actual[name] !== prepared.hashes[name].toLowerCase()) {
-        throw new Error(`prepared upload ${name} mismatch`)
-      }
-    }
+  private async _abortPrepared(key: string, reason: string): Promise<void> {
+    const previous = this._prepared.get(key)
+    if (!previous) return
+    this._prepared.delete(key)
+    await previous.sink.abort(new Error(reason))
   }
 
-  private _directory(platformSessionId: string, fileId: string): string {
-    return join(this._root, digest(platformSessionId), digest(fileId))
-  }
-
-  private _stageKey(platformSessionId: string, fileId: string): string {
-    return `${platformSessionId}\u0000${fileId}`
+  private _dir(sessionId: string, fileId: string): string {
+    return join(this._root, digest(sessionId), digest(fileId))
   }
 }
 
-function digest(value: string): string {
-  return createHash('sha256').update(value).digest('hex')
-}
-
-function partName(part: number): string {
-  return String(part).padStart(10, '0')
-}
+const stageKey = (sessionId: string, fileId: string): string => `${sessionId}\u0000${fileId}`
+const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
+const partName = (part: number): string => String(part).padStart(10, '0')

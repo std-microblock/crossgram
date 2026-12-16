@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { ProvisionedPlatformAccount } from './platform-account.js'
 import {
   makeCrossGramServerConfig, makePlatformAccountView, makeUnavailableAccountView,
-} from './account-dashboard.js'
+} from './dashboard.js'
 
 const provisioned: ProvisionedPlatformAccount = {
   auth: {

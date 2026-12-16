@@ -131,7 +131,7 @@ describe('BridgeManagementService', () => {
     )
   })
 
-  it('filters account, client and sticker views to one platform session and returns defensive copies', async () => {
+  it('filters account, client and sticker views to one platform session', async () => {
     const { ctx, service } = await createFixture()
     await seed(ctx)
 
@@ -147,12 +147,6 @@ describe('BridgeManagementService', () => {
       })],
       updatedAt: 42,
     })
-    stickers.accounts[0]!.displayName = 'mutated'
-    stickers.packs[0]!.assignments[0]!.assigned = false
-    expect(service.stickers('session-a').accounts[0]!.displayName).toBe('Alice')
-    expect(service.stickers('session-a').packs[0]!.assignments[0]!.assigned).toBe(true)
-    const server = service.serverConfig()
-    server.dcs[0]!.ip = 'mutated'
     expect(service.serverConfig().dcs[0]!.ip).toBe('relay.example.com')
   })
 

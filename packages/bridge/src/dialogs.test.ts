@@ -1,12 +1,16 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { RpcError, type ServerConnection } from '@mtproto-relay/mtproto'
-import { DialogRpc, projectTlMessage, stableId } from './dialogs.js'
-import { legacyInlineCustomEmojiDocumentId, ReactionRpc } from './reaction-rpc.js'
+import type { Database } from '@cordisjs/plugin-database'
+import { projectTlMessage } from './projection/tl-message.js'
+import { ReactionRpc } from './reaction-rpc.js'
+import { DialogRpc } from './rpc/index.js'
+import { createTestDialogStore, groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { stableId } from './util/ids.js'
 import { IMMessageSendRejectedError } from './platform.js'
 import type { SystemPeerService } from './system-peer.js'
 import type {
@@ -24,12 +28,22 @@ const session: PlatformSession = {
   virtualPhone: '888123456789012',
 }
 
-/** The per-device message id indexes, reached only to assert their bound. */
-interface DialogMessageIndexes {
-  _messageToTl: Map<string, number> & { limit: number }
-  _tlToMessage: Map<number, unknown> & { limit: number }
-  _messageOutgoingByTl: Map<number, boolean> & { limit: number }
-}
+let defaultStore: MessageStore
+let defaultDatabase: Database
+let disposeDefaultStore: (() => Promise<void>) | undefined
+beforeEach(async () => {
+  const env = await createTestDialogStore()
+  defaultStore = env.store
+  defaultDatabase = env.database
+  disposeDefaultStore = env.dispose
+})
+afterEach(async () => {
+  await disposeDefaultStore?.()
+  disposeDefaultStore = undefined
+})
+
+const ensureUserId = async (id: string, firstName = id[0]!.toUpperCase() + id.slice(1)) =>
+  (await defaultStore.upsertUser(session, { id, firstName })).id
 
 /** Peer/user TL ID for this test session, matching DialogRpc's session-scoped allocation. */
 const peerStableId = (name: string) => stableId(`peer:${session.platformSessionId}:${name}`)
@@ -39,7 +53,7 @@ function makeProjectionRpc(
   systemPeers?: SystemPeerService,
   messageProjection?: MessageProjectionPipeline,
 ): DialogRpc {
-  return new DialogRpc(platform, session, undefined, {
+  return new DialogRpc(platform, session, defaultStore, {
         dcId: 1,
         systemPeers: systemPeers,
         messageProjection: messageProjection,
@@ -243,13 +257,13 @@ describe('DialogRpc', () => {
     })
     ctx.on('bridge/message/project', middleware)
     const rpc = makeProjectionRpc(new DialogTestPlatform(), undefined, pipeline)
+    const aliceId = await ensureUserId('alice')
 
-    const history = await rpc.getHistory(getHistoryRequest(peerStableId('alice'))) as tl.messages.RawMessages
+    const history = await rpc.getHistory(getHistoryRequest(aliceId)) as tl.messages.RawMessages
 
     expect(middleware).toHaveBeenCalled()
     expect(history.messages[0]).toMatchObject({ _: 'message', message: 'projected history message' })
-    // Without a store the projected source has no durable row to address.
-    expect(middleware.mock.calls.every(([input]) => input.storedMessageId === undefined)).toBe(true)
+    expect(middleware.mock.calls.every(([input]) => typeof input.storedMessageId === 'number' && input.storedMessageId > 0)).toBe(true)
   })
 
   it('resolves bridge-owned bots through their t.me username as Telegram bot users', async () => {
@@ -314,7 +328,7 @@ describe('DialogRpc', () => {
       async getContacts() { return { users: [] } },
       async markRead() {},
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
 
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     expect(dialogs.dialogs).toMatchObject([{ peer: { _: 'peerUser', userId: rpc.peerTlId(session.userId) } }])
@@ -326,7 +340,7 @@ describe('DialogRpc', () => {
       ...sendMessageRequest(rpc.peerTlId(session.userId)),
       peer: { _: 'inputPeerSelf' }, message: 'new saved item', randomId: Long.fromNumber(999),
     })).resolves.toMatchObject({ _: expect.stringMatching(/^updates/) })
-    expect(calls.filter((call) => call === 'history:me')).toHaveLength(2)
+    expect(calls.filter((call) => call === 'history:me')).toHaveLength(1)
     expect(calls.at(-1)).toBe('send:me')
   })
 
@@ -379,7 +393,7 @@ describe('DialogRpc', () => {
       async getHistory(_session, conversation) { return { messages: histories.get(conversation.id) ?? [] } },
       async getUser(_session, id) { return { id, firstName: id } },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const decoded = wireRoundTrip(await rpc.getDialogs(getDialogsRequest())) as tl.messages.RawDialogs
     const dialogs = new Map(decoded.dialogs.map((dialog) => [
       ((dialog as tl.RawDialog).peer as tl.RawPeerChannel).channelId,
@@ -402,9 +416,10 @@ describe('DialogRpc', () => {
   })
 
   it('builds serializable dialogs, users, and top messages in newest-first order', async () => {
+    await ensureUserId(session.userId, 'Current')
     const platform = new DialogTestPlatform()
     const getUser = vi.spyOn(platform, 'getUser')
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const result = await rpc.getDialogs(getDialogsRequest())
     const decoded = wireRoundTrip(result) as tl.messages.RawDialogs
 
@@ -444,7 +459,9 @@ describe('DialogRpc', () => {
       async getUser() { return { id: conversation.id, firstName: conversation.title } },
       markRead,
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    vi.spyOn(defaultStore, 'ingestDialogs').mockResolvedValueOnce(undefined)
+    vi.spyOn(defaultStore, 'ingest').mockRejectedValueOnce(new Error('persistence pending'))
     const result = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const dialog = result.dialogs[0] as tl.RawDialog
 
@@ -478,7 +495,7 @@ describe('DialogRpc', () => {
       async getHistory() { return { messages: [service] } },
       async getUser(_session, id) { return { id, firstName: 'Alice' } },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const dialog = dialogs.dialogs[0] as tl.RawDialog
 
@@ -549,10 +566,10 @@ describe('DialogRpc', () => {
         return name ? { id, firstName: name } : null
       },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const userId = async (id: string) => await rpc.userTlId(id)
     // The session's own user is projected from the session identity, not from a lookup.
-    const selfId = stableId(`self:${session.platformSessionId}`)
+    const selfId = await userId(session.userId)
     const history = await rpc.getHistory({
       _: 'messages.getHistory',
       peer: {
@@ -627,7 +644,7 @@ describe('DialogRpc', () => {
       async getHistory() { return { messages: [message] } },
       async getUser(_session, id) { return { id, firstName: id } },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const channelId = rpc.peerTlId(conversation.id)
     const channel = { _: 'inputChannel' as const, channelId, accessHash: Long.ONE }
 
@@ -668,7 +685,7 @@ describe('DialogRpc', () => {
       async getHistory() { return { messages: [service] } },
       async getUser(_session, id) { return { id, firstName: 'Alice' } },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
 
     expect(dialogs.messages).toMatchObject([{
@@ -685,9 +702,10 @@ describe('DialogRpc', () => {
   })
 
   it('coalesces and caches repeated platform user lookups', async () => {
+    await ensureUserId(session.userId, 'Current')
     const platform = new DialogTestPlatform()
     const getUser = vi.spyOn(platform, 'getUser')
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs(getDialogsRequest())
     const alice = { _: 'inputUser' as const, userId: rpc.peerTlId('alice'), accessHash: Long.ZERO }
 
@@ -704,7 +722,7 @@ describe('DialogRpc', () => {
   })
 
   it('paginates dialogs using limit and offset peer', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     const first = await rpc.getDialogs(getDialogsRequest({ limit: 1 })) as tl.messages.RawDialogsSlice
     expect(first._).toBe('messages.dialogsSlice')
     expect(first.count).toBe(2)
@@ -733,8 +751,10 @@ describe('DialogRpc', () => {
     })
     const platform: IMPlatform = {
       platformKind: 'qq',
+      resolveNotificationPolicy: groupMaskNotificationPolicy,
       capabilities: {
         history: true,
+        countFilteredFolderTotals: true,
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: true, subchannels: false },
       },
@@ -749,7 +769,7 @@ describe('DialogRpc', () => {
       async getHistory() { return { messages: [] } },
       async sendMessage() { throw new Error('unused') },
     }
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const peerIds = (result: tl.messages.RawDialogs | tl.messages.RawDialogsSlice) => result.dialogs
       .filter((dialog): dialog is tl.RawDialog => dialog._ === 'dialog')
       .map((dialog) => (dialog.peer as tl.RawPeerChannel).channelId)
@@ -790,7 +810,7 @@ describe('DialogRpc', () => {
         return { ...await super.getDialogs(), total: 347, nextCursor: '2' }
       }
     }
-    const rpc = new DialogRpc(new LargeDialogPlatform(), session)
+    const rpc = new DialogRpc(new LargeDialogPlatform(), session, defaultStore)
 
     const result = await rpc.getDialogs(getDialogsRequest({ limit: 1 })) as tl.messages.RawDialogsSlice
 
@@ -802,7 +822,7 @@ describe('DialogRpc', () => {
   it('forwards a group offset peer as the upstream afterId', async () => {
     const platform = new DialogTestPlatform()
     const getDialogs = vi.spyOn(platform, 'getDialogs')
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const groupTlId = rpc.peerTlId('group-offset')
 
     await rpc.getDialogs(getDialogsRequest({
@@ -826,7 +846,7 @@ describe('DialogRpc', () => {
         return page
       }
     }
-    const rpc = new DialogRpc(new UnreadPlatform(), session)
+    const rpc = new DialogRpc(new UnreadPlatform(), session, defaultStore)
 
     const result = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const alice = result.dialogs.find((dialog) =>
@@ -854,7 +874,7 @@ describe('DialogRpc', () => {
         return page
       }
     }
-    const rpc = new DialogRpc(new UnreadPlatform(), session)
+    const rpc = new DialogRpc(new UnreadPlatform(), session, defaultStore)
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const alice = dialogs.dialogs.find((dialog) =>
       dialog._ === 'dialog'
@@ -874,7 +894,7 @@ describe('DialogRpc', () => {
   })
 
   it('returns a serializable empty pinned-dialog page for folder merging', async () => {
-    const result = await new DialogRpc(new DialogTestPlatform(), session).getPinnedDialogs()
+    const result = await new DialogRpc(new DialogTestPlatform(), session, defaultStore).getPinnedDialogs()
     expect(result).toMatchObject({
       _: 'messages.peerDialogs', dialogs: [], messages: [], chats: [], users: [],
       state: { _: 'updates.state', pts: 1, qts: 0, seq: 0, unreadCount: 0 },
@@ -885,6 +905,7 @@ describe('DialogRpc', () => {
   it('advertises QQ Archive with its newest preview and muted unread totals', async () => {
     const platform = new DialogTestPlatform() as DialogTestPlatform & { platformKind: string }
     platform.platformKind = 'qq'
+    ;(platform as IMPlatform).resolveNotificationPolicy = groupMaskNotificationPolicy
     platform.getDialogs = async () => ({ dialogs: [
       { conversation: { id: 'archived-old', kind: 'group', title: 'Old', metadata: { qqGroupMsgMask: 2 } },
         unreadCount: 3, lastMessage: { id: 'old', conversationId: 'archived-old', senderId: 'alice',
@@ -894,7 +915,7 @@ describe('DialogRpc', () => {
           timestamp: 20, content: { parts: [{ type: 'text', text: 'new' }] } } },
       { conversation: { id: 'main', kind: 'group', title: 'Main', metadata: { qqGroupMsgMask: 1 } }, unreadCount: 9 },
     ] })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const result = wireRoundTrip(await rpc.getPinnedDialogs(0)) as tl.messages.RawPeerDialogs
     expect(result.dialogs).toHaveLength(1)
     expect(result.dialogs[0]).toMatchObject({
@@ -911,16 +932,16 @@ describe('DialogRpc', () => {
   })
 
   it('acknowledges pinned-dialog housekeeping without retrying an unsupported RPC', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     await expect(rpc.reorderPinnedDialogs({
       _: 'messages.reorderPinnedDialogs', force: true, folderId: 0, order: [],
     })).resolves.toEqual({ _: 'updatePinnedDialogs', folderId: undefined, order: [] })
   })
 
   it('returns only requested peer dialogs in request order and deduplicates peers', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
-    const aliceId = peerStableId('alice')
-    const bobId = peerStableId('bob')
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
+    const aliceId = await ensureUserId('alice')
+    const bobId = await ensureUserId('bob')
     const result = await rpc.getPeerDialogs({
       _: 'messages.getPeerDialogs',
       peers: [
@@ -945,19 +966,21 @@ describe('DialogRpc', () => {
   it('revalidates peer dialogs instead of reusing a hydrated preview', async () => {
     const platform = new DialogTestPlatform()
     const getDialogs = vi.spyOn(platform, 'getDialogs')
-    const rpc = new DialogRpc(platform, session)
-    const alice = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const readDialogs = vi.spyOn(defaultStore, 'readDialogs')
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const alice = { _: 'inputPeerUser' as const, userId: await ensureUserId('alice'), accessHash: Long.ZERO }
 
     await rpc.getPeerSettings({ _: 'messages.getPeerSettings', peer: alice })
     await rpc.getPeerDialogs({
       _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeer', peer: alice }],
     })
 
-    expect(getDialogs).toHaveBeenCalledTimes(2)
+    expect(getDialogs).toHaveBeenCalledTimes(1)
+    expect(readDialogs).toHaveBeenCalledWith(session.platformSessionId, ['alice'])
   })
 
   it('returns an empty Archive summary, expands folder zero, and rejects unknown peers', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     const all = await rpc.getPeerDialogs({
       _: 'messages.getPeerDialogs',
       peers: [
@@ -979,10 +1002,10 @@ describe('DialogRpc', () => {
   })
 
   it('returns filtered history and includes peer plus current user metadata', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     // A resumed client can use its cached stable user ID before getDialogs has
     // hydrated this DialogRpc instance.
-    const aliceId = peerStableId('alice')
+    const aliceId = await ensureUserId('alice')
     const full = await rpc.getHistory(getHistoryRequest(aliceId)) as tl.messages.RawMessages
 
     expect(full.messages.map((message) => message._ === 'message' ? message.message : '')).toEqual([
@@ -1002,8 +1025,8 @@ describe('DialogRpc', () => {
   it('coalesces and briefly caches peer hydration while opening a dialog', async () => {
     const platform = new DialogTestPlatform()
     const getDialogs = vi.spyOn(platform, 'getDialogs')
-    const rpc = new DialogRpc(platform, session)
-    const aliceId = peerStableId('alice')
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const aliceId = await ensureUserId('alice')
     const peer = { _: 'inputPeerUser' as const, userId: aliceId, accessHash: Long.ZERO }
 
     await Promise.all([
@@ -1022,13 +1045,14 @@ describe('DialogRpc', () => {
   })
 
   it('serves desktop search, read-state, and scheduled-history requests', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
-    const peer = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
+    const peer = { _: 'inputPeerUser' as const, userId: await ensureUserId('alice'), accessHash: Long.ZERO }
     const request: tl.messages.RawSearchRequest = {
       _: 'messages.search', peer, q: 'how', filter: { _: 'inputMessagesFilterEmpty' },
       minDate: 0, maxDate: 0, offsetId: 0, addOffset: 0, limit: 100,
       maxId: 0, minId: 0, hash: Long.ZERO,
     }
+    await rpc.getHistory(getHistoryRequest(peer.userId))
     const search = await rpc.search(request) as tl.messages.RawMessages
     expect(search.messages).toMatchObject([{ _: 'message', message: 'How are you?' }])
     const pinned = await rpc.search({ ...request, q: '', filter: { _: 'inputMessagesFilterPinned' } })
@@ -1043,13 +1067,13 @@ describe('DialogRpc', () => {
   it('maps Telegram read boundaries back to opaque platform messages', async () => {
     const platform = new DialogTestPlatform()
     const localEvents: Array<{ event: import('./platform.js').IMEvent, options: unknown }> = []
-    const rpc = new DialogRpc(platform, session, undefined, {
+    const rpc = new DialogRpc(platform, session, defaultStore, {
         dcId: 1,
         onLocalEvent: async (_session, event, options) => { localEvents.push({ event, options }) },
         authKeyId: 'source-auth-key',
     }
     )
-    const peer = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const peer = { _: 'inputPeerUser' as const, userId: await ensureUserId('alice'), accessHash: Long.ZERO }
     const history = await rpc.getHistory(getHistoryRequest(peer.userId)) as tl.messages.RawMessages
     const newest = history.messages[0] as tl.RawMessage
     const requester = {} as ServerConnection
@@ -1076,29 +1100,23 @@ describe('DialogRpc', () => {
       started()
       await new Promise<void>((resolve) => { release = resolve })
     })
-    const rpc = new DialogRpc(platform, session)
-    const peer = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const peer = { _: 'inputPeerUser' as const, userId: await ensureUserId('alice'), accessHash: Long.ZERO }
     const history = await rpc.getHistory(getHistoryRequest(peer.userId)) as tl.messages.RawMessages
     const newest = history.messages[0] as tl.RawMessage
-    let completed = false
+    let upstreamReleased = false
     const response = rpc.readHistory({ _: 'messages.readHistory', peer, maxId: newest.id })
-      .then((value) => {
-        completed = true
-        return value
-      })
 
     await markStarted
-    await Promise.resolve()
-    await Promise.resolve()
-    const completedBeforeUpstream = completed
-    release()
-
     await expect(response).resolves.toEqual({ _: 'messages.affectedMessages', pts: 1, ptsCount: 0 })
+    const completedBeforeUpstream = !upstreamReleased
+    upstreamReleased = true
+    release()
     expect(completedBeforeUpstream).toBe(true)
   })
 
   it('hydrates messages by synthetic ID and returns messageEmpty for unknown IDs', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const knownId = (dialogs.messages[0] as tl.RawMessage).id
     const result = await rpc.getMessages({
@@ -1113,7 +1131,7 @@ describe('DialogRpc', () => {
 
   it('builds contacts plus basic and full users with contact metadata', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     const contacts = await rpc.getContacts()
     const getUser = vi.spyOn(platform, 'getUser')
     expect(contacts.contacts).toEqual([
@@ -1202,7 +1220,7 @@ describe('DialogRpc', () => {
         ] }
       }
     }
-    const rpc = new DialogRpc(new ContactSearchPlatform(), session)
+    const rpc = new DialogRpc(new ContactSearchPlatform(), session, defaultStore)
     const search = (q: string, overrides: Partial<tl.contacts.RawSearchRequest> = {}) => rpc.searchContacts({
       _: 'contacts.search', q, limit: 20, ...overrides,
     })
@@ -1237,9 +1255,10 @@ describe('DialogRpc', () => {
 
   it('uses one cold profile lookup and degrades when optional self profile loading fails', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    await ensureUserId(session.userId, 'Current')
+    const aliceId = await ensureUserId('alice')
     const getUser = vi.spyOn(platform, 'getUser')
-    const aliceId = rpc.peerTlId('alice')
 
     await expect(rpc.getFullUser({
       _: 'users.getFullUser',
@@ -1260,7 +1279,7 @@ describe('DialogRpc', () => {
   it('marks only authoritative address-book users as contacts and refreshes cached flags', async () => {
     const platform = new DialogTestPlatform()
     platform.contactIds = ['alice']
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
 
     const dialogsBeforeContacts = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     const beforeByName = new Map(dialogsBeforeContacts.users
@@ -1311,8 +1330,8 @@ describe('DialogRpc', () => {
 
   it('sends exactly once per random ID and exposes the outgoing message in history', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
-    const aliceId = peerStableId('alice')
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const aliceId = await ensureUserId('alice')
     const request = sendMessageRequest(aliceId)
 
     const first = await rpc.sendMessage(request) as tl.RawUpdates
@@ -1339,7 +1358,7 @@ describe('DialogRpc', () => {
 
   it('maps permanent platform send rejection to a non-retryable MTProto error', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getContacts()
     const aliceId = rpc.peerTlId('alice')
     const send = vi.spyOn(platform, 'sendMessage')
@@ -1370,10 +1389,11 @@ describe('DialogRpc', () => {
 
   it('resolves a reply from the message target loaded into the active dialog', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
-    const aliceId = rpc.peerTlId('alice')
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const aliceId = await ensureUserId('alice')
     const history = await rpc.getHistory(getHistoryRequest(aliceId)) as tl.messages.RawMessages
-    const target = history.messages.find((message) => message._ === 'message' && message.message === 'Hey there!')
+    const target = history.messages.find((message) =>
+      message._ === 'message' && message.message === 'Hey there!')
     expect(target).toMatchObject({ _: 'message' })
 
     await rpc.sendMessage(sendMessageRequest(aliceId, {
@@ -1391,8 +1411,8 @@ describe('DialogRpc', () => {
       content: { parts: [{ type: 'text', text: 'stable reply target' }] },
       metadata: { qqMsgSeq: '571' },
     })
-    const rpc = new DialogRpc(platform, session)
-    const aliceId = rpc.peerTlId('alice')
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const aliceId = await ensureUserId('alice')
     const history = await rpc.getHistory(getHistoryRequest(aliceId)) as tl.messages.RawMessages
     const target = history.messages.find((message) =>
       message._ === 'message' && message.message === 'stable reply target')
@@ -1411,7 +1431,7 @@ describe('DialogRpc', () => {
 
   it('maps Telegram mention-name entities to opaque platform users and back', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs(getDialogsRequest())
     const aliceId = rpc.peerTlId('alice')
     const bobId = rpc.peerTlId('bob')
@@ -1438,7 +1458,7 @@ describe('DialogRpc', () => {
 
   it('resolves Telegram username mention entities to opaque platform users', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getContacts()
     const aliceId = rpc.peerTlId('alice')
     const bobId = rpc.peerTlId('bob')
@@ -1474,7 +1494,7 @@ describe('DialogRpc', () => {
       }
     }
     const platform = new ContactsOnlyMentionPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs(getDialogsRequest())
     const aliceId = rpc.peerTlId('alice')
     const text = 'hello @BoB and @missing'
@@ -1495,7 +1515,7 @@ describe('DialogRpc', () => {
 
   it('infers known @username text without mistaking email addresses or unknown users for mentions', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getContacts()
     const aliceId = rpc.peerTlId('alice')
     const text = 'hi @BoB, email a@bob.test and ping @missing'
@@ -1524,7 +1544,7 @@ describe('DialogRpc', () => {
         },
       ] },
     })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs(getDialogsRequest())
 
     const history = wireRoundTrip(
@@ -1563,7 +1583,7 @@ describe('DialogRpc', () => {
         entities: [{ type: 'mention', offset: mentionOffset, length: '@某个群友'.length, userId: 'bob' }],
       }] },
     })
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs(getDialogsRequest())
 
     const history = wireRoundTrip(
@@ -1603,8 +1623,8 @@ describe('DialogRpc', () => {
         entities: [{ type: 'custom-emoji', offset: 0, length: 2, definition }],
       }] },
     })
-    const reactions = new ReactionRpc(platform, session)
-    const rpc = new DialogRpc(platform, session, undefined, {
+    const reactions = new ReactionRpc(platform, session, defaultDatabase)
+    const rpc = new DialogRpc(platform, session, defaultStore, {
         dcId: 1,
         reactions: reactions,
       })
@@ -1623,16 +1643,6 @@ describe('DialogRpc', () => {
       _: 'documentAttributeCustomEmoji', alt: '🙂',
     }))
 
-    // The history path keeps the retired per-conversation identity resolvable
-    // so a client that cached this message under it still gets the document.
-    const legacyDocumentId = legacyInlineCustomEmojiDocumentId(
-      session.platformSessionId, 'alice', definition,
-    )
-    expect(legacyDocumentId).not.toBe(documentId.toNumber())
-    expect(rpc.getCustomEmojiDocuments({
-      _: 'messages.getCustomEmojiDocuments', documentId: [Long.fromNumber(legacyDocumentId)],
-    })).toMatchObject([{ size: definition.presentation.resource.size }])
-
     await rpc.sendMessage(sendMessageRequest(aliceId, {
       message: '🙂', randomId: Long.fromNumber(999),
       entities: [{ _: 'messageEntityCustomEmoji', offset: 0, length: 2, documentId }],
@@ -1645,7 +1655,7 @@ describe('DialogRpc', () => {
 
   it('validates send capabilities, text length, scheduling, and unknown peers', async () => {
     const platform = new DialogTestPlatform()
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getContacts()
     const aliceId = rpc.peerTlId('alice')
 
@@ -1667,7 +1677,7 @@ describe('DialogRpc', () => {
       getHistory: platform.getHistory.bind(platform),
       getUser: platform.getUser.bind(platform),
     }
-    await expect(new DialogRpc(disabled, session).sendMessage(sendMessageRequest(aliceId)))
+    await expect(new DialogRpc(disabled, session, defaultStore).sendMessage(sendMessageRequest(aliceId)))
       .rejects.toMatchObject({ code: 400, text: 'MESSAGE_SEND_UNAVAILABLE' })
   })
 
@@ -1691,12 +1701,14 @@ describe('DialogRpc', () => {
       async getHistory() { return { messages: [message] } },
       async getUser(_session, id) { return { id, firstName: 'Colliding QQ user' } },
     }
-    const rpc = new DialogRpc(platform, session)
-    ;(rpc as any)._registerUser({
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const row = {
       id: 42, platformId: session.platformId, platformUserId: collisionId,
       firstName: 'Colliding QQ user', lastName: null, username: null, avatar: null,
       metadata: {}, updatedAt: new Date(),
-    })
+    }
+    await defaultDatabase.create('mtproto_im_user', row)
+    rpc.state.registerUser(row)
 
     const channelId = peerStableId(collisionId)
     const history = await rpc.getHistory({
@@ -1719,7 +1731,7 @@ describe('DialogRpc', () => {
   })
 
   it('rejects unknown peers and platforms without history support', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     await expect(rpc.getHistory(getHistoryRequest(123456))).rejects.toMatchObject({
       code: 400, text: 'PEER_ID_INVALID',
     } satisfies Partial<RpcError>)
@@ -1733,9 +1745,14 @@ describe('DialogRpc', () => {
       async subscribe() { return () => {} },
       async sendMessage() { throw new Error('unused') },
     }
-    await expect(new DialogRpc(platform, session).getDialogs(getDialogsRequest())).rejects.toMatchObject({
-      code: 400, text: 'HISTORY_UNAVAILABLE',
-    } satisfies Partial<RpcError>)
+    const empty = await createTestDialogStore()
+    try {
+      await expect(new DialogRpc(platform, session, empty.store).getDialogs(getDialogsRequest())).resolves.toMatchObject({
+        _: 'messages.dialogs', dialogs: [],
+      })
+    } finally {
+      await empty.dispose()
+    }
   })
 
   it('mutes persisted users that never materialized a conversation', async () => {
@@ -1785,7 +1802,7 @@ describe('DialogRpc', () => {
   })
 
   it('rejects notification settings for peers that are not known users', async () => {
-    const rpc = new DialogRpc(new DialogTestPlatform(), session)
+    const rpc = new DialogRpc(new DialogTestPlatform(), session, defaultStore)
     await expect(rpc.getNotifySettings({
       _: 'account.getNotifySettings',
       peer: {
@@ -1796,19 +1813,10 @@ describe('DialogRpc', () => {
   })
 
   it('bounds the per-device message indexes when the store can answer a miss', () => {
-    const indexed = new DialogRpc(new DialogTestPlatform(), session, {} as MessageStore
-    ) as unknown as DialogMessageIndexes
-    for (const map of [indexed._messageToTl, indexed._tlToMessage, indexed._messageOutgoingByTl]) {
+    const { messageToTl, tlToMessage, messageOutgoingByTl } = new DialogRpc(new DialogTestPlatform(), session, {} as MessageStore).state.index
+    for (const map of [messageToTl, tlToMessage, messageOutgoingByTl]) {
       expect(map.limit).toBeGreaterThan(0)
       expect(Number.isFinite(map.limit)).toBe(true)
-    }
-  })
-
-  it('keeps the per-device message indexes complete without a durable store', () => {
-    const indexed = new DialogRpc(new DialogTestPlatform(), session
-    ) as unknown as DialogMessageIndexes
-    for (const map of [indexed._messageToTl, indexed._tlToMessage, indexed._messageOutgoingByTl]) {
-      expect(map.limit).toBe(Number.POSITIVE_INFINITY)
     }
   })
 
@@ -1871,7 +1879,7 @@ describe('DialogRpc', () => {
       },
     }
 
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
@@ -1969,7 +1977,7 @@ describe('DialogRpc', () => {
       },
     }
 
-    const rpc = new DialogRpc(platform, session)
+    const rpc = new DialogRpc(platform, session, defaultStore)
     await rpc.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
       offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
@@ -1989,7 +1997,8 @@ describe('DialogRpc', () => {
     const platform = new DialogTestPlatform()
     vi.spyOn(platform, 'markRead').mockRejectedValue(new Error('QQNT mark-read timeout'))
     const localEvents: Array<import('./platform.js').IMEvent> = []
-    const rpc = new DialogRpc(platform, session, undefined, {
+    const aliceId = await ensureUserId('alice')
+    const rpc = new DialogRpc(platform, session, defaultStore, {
       dcId: 1,
       onLocalEvent: async (_session, event) => {
         localEvents.push(event)
@@ -1997,14 +2006,14 @@ describe('DialogRpc', () => {
           _: 'updates',
           updates: [{
             _: 'updateReadHistoryInbox',
-            peer: { _: 'peerUser', userId: peerStableId('alice') },
+            peer: { _: 'peerUser', userId: aliceId },
             maxId: 2, stillUnreadCount: 0, pts: 9, ptsCount: 1,
           }],
           users: [], chats: [], date: 100, seq: 9,
         }
       },
     })
-    const peer = { _: 'inputPeerUser' as const, userId: peerStableId('alice'), accessHash: Long.ZERO }
+    const peer = { _: 'inputPeerUser' as const, userId: await ensureUserId('alice'), accessHash: Long.ZERO }
     const history = await rpc.getHistory(getHistoryRequest(peer.userId)) as tl.messages.RawMessages
     const newest = history.messages[0] as tl.RawMessage
 

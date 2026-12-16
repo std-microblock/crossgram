@@ -29,7 +29,7 @@ describe('Cordis-owned bridge registrations', () => {
     await services
     const changed = vi.fn()
     const ownerPlugin = (scope: Context) => {
-      scope.systemPeer.onChanged(changed)
+      scope.on('system-peer/change', changed)
       scope.systemPeer.register(systemProvider)
     }
     ownerPlugin.inject = ['systemPeer']

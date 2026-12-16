@@ -44,13 +44,12 @@ async function start(path: string, token?: string, conversationId?: string): Pro
     credentials: {}, metadata: {}, active: true, createdAt: new Date(),
   })
   const imPlatform = new IMPlatformService(ctx)
-  const peers = new SystemPeerService(ctx)
-  imPlatform.activateSession('static', platform, session)
   const events: IMEvent[] = []
-  peers.attach(async (eventSession, event) => {
+  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
     events.push(event)
     if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
   })
+  imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'durable-test-verifier-secret' })
   await api
   let issued: IssuedBot | undefined

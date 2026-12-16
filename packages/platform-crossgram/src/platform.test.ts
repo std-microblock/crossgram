@@ -829,7 +829,8 @@ describe('QQNTPlatform mapping', () => {
     expect(requestPage).toEqual({
       requests: [{
         id: 'request/opaque:42', kind: 'group-join', state: 'pending',
-        requester: { id: 'u_opaque', firstName: 'Alice', metadata: { qq: '1234567' } },
+        requester: { id: 'u_opaque', firstName: 'Alice', displayId: '1234567', metadata: { qq: '1234567' } },
+        details: ['QQ 等级：58（☀️☀️☀️🌙🌙⭐⭐）', 'QQ 已过滤', '风险提示：QQ 风险提示'],
         group: { id: 'group/opaque', kind: 'group', title: 'Group' },
         message: 'please approve', createdAt: '1710000000', metadata: { qqRequestSource: 'doubt', qqRequestReason: 'QQ 风险提示', qqRequesterLevel: 58 },
       }],
