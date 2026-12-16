@@ -18,10 +18,10 @@ import type { MtprotoBridgeService } from './bridge-service.js'
 import type { BridgeManagementService } from './management-service.js'
 import type {
   MessageProjectionInput,
-  MessageProjectionPlan,
-  MessageProjectionPlanInput,
+  MessageProjectionPipeline,
   MessageProjectionResult,
-} from './message-projection.js'
+} from './projection/pipeline.js'
+import type { CardThumbnailService } from './card-thumbnail.js'
 import type {
   SpeechSynthesisInput,
   SpeechSynthesisResult,
@@ -38,6 +38,8 @@ declare module 'cordis' {
     systemPeer: SystemPeerService
     mtprotoBridge: MtprotoBridgeService
     bridgeManagement: BridgeManagementService
+    messageProjection: MessageProjectionPipeline
+    cardThumbnail: CardThumbnailService
     /** Cordis speech-to-text/text-to-speech provider waterfalls. */
     speech: import('./speech.js').SpeechPipeline
     /** Present on one active platform-session fiber and its descendants. */
@@ -72,10 +74,6 @@ declare module 'cordis' {
       options: PlatformEventDeliveryOptions | undefined,
       next: () => Promise<PlatformEventPublishResult>,
     ): Promise<PlatformEventPublishResult>
-    'bridge/message/project-plan'(
-      input: MessageProjectionPlanInput,
-      next: () => MessageProjectionPlan | Promise<MessageProjectionPlan>,
-    ): MessageProjectionPlan | Promise<MessageProjectionPlan>
     'bridge/message/project'(
       input: MessageProjectionInput,
       next: () => MessageProjectionResult | Promise<MessageProjectionResult>,

@@ -181,6 +181,35 @@ describe('voice worker IPC v3 codec', () => {
     expect(frame.includes(Buffer.from('1900000000:call'))).toBe(true)
     expect(frame.includes(Buffer.from('credential'))).toBe(true)
   })
+
+  it('encodes signed/high-bit endpoint ids in big-endian and reports cross-platform close/prepare diagnostics', async () => {
+    const id = Long.fromBits(0x89abcdef | 0, 0x01234567 | 0, false)
+    const frame = encodeVoiceWorkerRequest({
+      tag: 0x03, callId: 1n, gB: new Uint8Array(256).fill(1),
+      config: { ...mediaStartConfig, endpoints: [{ ...mediaStartConfig.endpoints[0]!, id }] },
+    })
+    const epOffset = 4 + 2 + 8 + 256 + 12
+    expect(frame.subarray(epOffset, epOffset + 8)).toEqual(Buffer.from('0123456789abcdef', 'hex'))
+
+    const diagnostics: Array<[string, string]> = []
+    let client: VoiceWorkerSocketClient
+    client = new VoiceWorkerSocketClient({
+      socketPath: '/unused/worker.sock',
+      onDiagnostic: (phase, code) => {
+        diagnostics.push([phase, code])
+        if (phase === 'client-close') void client.close()
+      },
+    })
+    await expect(client.prepareTelegramCaller({ ...call, callId: '' })).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
+    await client.close()
+    await client.close()
+    await expect(client.prepareTelegramCaller(call)).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
+    expect(diagnostics).toEqual([
+      ['prepare-caller', 'CALL_MEDIA_UNAVAILABLE'],
+      ['client-close', 'DISPOSED'],
+      ['prepare-caller', 'CLIENT_CLOSED'],
+    ])
+  })
 })
 
 describeUnix('VoiceWorkerSocketClient', () => {
@@ -608,22 +637,22 @@ describeUnix('VoiceWorkerSocketClient', () => {
   })
 
   it('uses the configured socket client with CallRegistry without fabricating active media', async () => {
-    const gB = new Uint8Array(256).fill(7)
+    const gAHash = new Uint8Array(32).fill(6)
     const server = await fakeServer((request, socket) => {
-      expect(tag(request)).toBe(0x02)
-      socket.end(response(Buffer.concat([Buffer.from([3, 0x82]), Buffer.from(gB)])))
+      expect(tag(request)).toBe(0x01)
+      socket.end(response(Buffer.concat([Buffer.from([3, 0x81]), Buffer.from(gAHash)])))
     })
     const registry = new CallRegistry({ worker: new VoiceWorkerSocketClient({ socketPath: server.path }) })
 
-    const result = await registry.request({
+    const result = await registry.receiveIncoming({
       session: {
         platformSessionId: 'bridge-composition', platformId: 'qqnt', userId: 'self', credentials: {}, metadata: {},
       },
-      selfId: 1, participantId: 2, randomId: 3, gAHash: new Uint8Array(32).fill(6), protocol,
+      selfId: 1, callerId: 2, correlationId: 'bridge-composition-call',
     })
 
-    expect(result.phoneCall).toMatchObject({ _: 'phoneCallRequested', gAHash: new Uint8Array(32).fill(6) })
-    expect(result.phoneCall._).not.toBe('phoneCall')
+    expect(result).toMatchObject({ _: 'phoneCallRequested', gAHash })
+    expect(result?._).not.toBe('phoneCall')
     expect(server.requests).toHaveLength(1)
   })
 

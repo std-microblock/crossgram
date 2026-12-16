@@ -138,6 +138,24 @@ describe('shared media part index', () => {
     expect(batch[7]).toHaveLength(0)
   })
 
+  it('preserves 1:1 result indexing when duplicate masks are requested', async () => {
+    const { store, counts } = await setup([
+      media('photo', BASE + 10, [image('p1')]),
+      media('video', BASE + 20, [file('v1', 'video/mp4')]),
+    ])
+    const before = counts.messageScans
+    const results = await store.searchPartIndexMany(session.platformSessionId, query, [
+      SEARCH_KIND.PHOTO, SEARCH_KIND.VIDEO, SEARCH_KIND.PHOTO, 0, 0,
+    ])
+    expect(counts.messageScans - before).toBe(2)
+    expect(results).toHaveLength(5)
+    expect(results[0]).toHaveLength(1)
+    expect(results[1]).toHaveLength(1)
+    expect(results[2]).toEqual(results[0])
+    expect(results[3]).toHaveLength(2)
+    expect(results[4]).toEqual(results[3])
+  })
+
   it('keeps the unfiltered mask correct even when it rides along with media masks', async () => {
     const { store, reference } = await setup([
       media('album', BASE + 10, [image('p1'), image('p2'), file('doc', 'application/pdf')]),

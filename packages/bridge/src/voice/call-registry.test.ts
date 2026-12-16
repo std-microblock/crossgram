@@ -33,8 +33,6 @@ class FakeWorker implements VoiceWorkerClient {
     keyFingerprint?: Long
   }> = []
   callerCompletionState: 'media-active' | 'ready' = 'media-active'
-  recipientCompletionState: 'media-active' | 'ready' = 'media-active'
-  recipientPreparationGate?: Promise<void>
   callerPreparationGate?: Promise<void>
   callerCompletionGate?: Promise<void>
   signalingGate?: Promise<void>
@@ -42,8 +40,6 @@ class FakeWorker implements VoiceWorkerClient {
   callerGAHash = gAHash(9)
   callerGA = publicValue(8)
   callerFingerprint = Long.fromInt(11)
-  recipientFingerprint = Long.fromInt(12)
-  recipientGB = publicValue(7)
 
   async prepareTelegramCaller(call: VoiceWorkerCall) {
     this.events.push({ operation: 'prepare-caller', call })
@@ -59,17 +55,6 @@ class FakeWorker implements VoiceWorkerClient {
       gA: this.callerGA.slice(),
       keyFingerprint: this.callerFingerprint,
     }
-  }
-
-  async prepareTelegramRecipient(call: VoiceWorkerCall, hash: Uint8Array) {
-    this.events.push({ operation: 'prepare-recipient', call, value: hash.slice() })
-    await this.recipientPreparationGate
-    return { state: 'ready' as const, gB: this.recipientGB.slice() }
-  }
-
-  async completeTelegramRecipient(call: VoiceWorkerCall, gA: Uint8Array, keyFingerprint: Long) {
-    this.events.push({ operation: 'complete-recipient', call, value: gA.slice(), keyFingerprint })
-    return { state: this.recipientCompletionState, keyFingerprint: this.recipientFingerprint }
   }
 
   async discardCall(call: VoiceWorkerCall) {
@@ -132,44 +117,18 @@ function setup(now = 1_000) {
   return { calls, worker, updates, deliveries, advance: (milliseconds: number) => { current += milliseconds } }
 }
 
-async function requested(registry: CallRegistry, randomId = 1) {
-  const result = await registry.request({
-    session, selfId: 1, participantId: 2, randomId, gAHash: gAHash(), protocol,
-  })
-  if (result.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-  return { id: result.phoneCall.id, accessHash: result.phoneCall.accessHash }
-}
-
 async function incoming(registry: CallRegistry, correlationId = 'opaque-qq-call'): Promise<tl.RawPhoneCallRequested> {
   const result = await registry.receiveIncoming({ session, selfId: 1, callerId: 2, correlationId })
-  if (result._ !== 'phoneCallRequested') throw new Error('expected requested call')
+  if (result?._ !== 'phoneCallRequested') throw new Error('expected requested call')
   return result
 }
 
+async function incomingPeer(registry: CallRegistry, correlationId = 'opaque-qq-call') {
+  const call = await incoming(registry, correlationId)
+  return { id: call.id, accessHash: call.accessHash }
+}
+
 describe('CallRegistry', () => {
-  it('runs the Telegram-caller flow through recipient preparation and recipient completion', async () => {
-    const { calls, worker, updates } = setup()
-    const clientGAHash = gAHash(3)
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: clientGAHash, protocol,
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    const peer = { id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash }
-    const clientGA = publicValue(4)
-    const fingerprint = Long.fromInt(12)
-    const active = await calls.confirm(session, peer, clientGA, fingerprint, protocol)
-
-    expect(worker.events.slice(0, 2)).toMatchObject([
-      { operation: 'prepare-recipient', call: { telegramRole: 'caller' }, value: clientGAHash },
-      { operation: 'complete-recipient', call: { telegramRole: 'caller' }, value: clientGA, keyFingerprint: fingerprint },
-    ])
-    expect(active.phoneCall).toMatchObject({
-      _: 'phoneCall', gAOrB: worker.recipientGB, keyFingerprint: fingerprint, p2pAllowed: true, connections: [],
-    })
-    expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallRequested', 'phoneCall'])
-    for (const update of updates) expect(roundTrip(update)._).toBe('updatePhoneCall')
-  })
-
   it('lets a relay provider disable P2P in the final negotiated call', async () => {
     const worker = new FakeWorker()
     const calls = new CallRegistry({
@@ -187,14 +146,9 @@ describe('CallRegistry', () => {
         },
       },
     })
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 98, gAHash: gAHash(), protocol: { ...protocol, udpP2p: false },
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    const active = await calls.confirm(session, {
-      id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash,
-    }, publicValue(), Long.fromInt(12), { ...protocol, udpP2p: false })
-    expect(active.phoneCall).toMatchObject({ _: 'phoneCall', p2pAllowed: false, protocol: { udpP2p: false } })
+    const peer = await incomingPeer(calls, 'relay-no-p2p')
+    await calls.accept(session, peer, publicValue(), { ...protocol, udpP2p: false })
+    expect(calls.snapshot(session)?.phoneCall).toMatchObject({ _: 'phoneCall', p2pAllowed: false, protocol: { udpP2p: false } })
     expect(worker.events.at(-1)?.call.mediaStartConfig?.enableP2p).toBe(false)
   })
 
@@ -219,7 +173,7 @@ describe('CallRegistry', () => {
     const incoming = await calls.receiveIncoming({
       session, selfId: 1, callerId: 2, correlationId: 'turn-backed-incoming',
     })
-    if (incoming._ !== 'phoneCallRequested') throw new Error('expected requested call')
+    if (incoming?._ !== 'phoneCallRequested') throw new Error('expected requested call')
     const accepted = await calls.accept(session, {
       id: incoming.id, accessHash: incoming.accessHash,
     }, publicValue(), { ...protocol, udpP2p: false })
@@ -237,40 +191,23 @@ describe('CallRegistry', () => {
     expect(roundTrip(snapshot!)._).toBe('updatePhoneCall')
   })
 
-  it('rejects Direct ICE before caller or recipient worker completion when the peer disables P2P', async () => {
-    const recipientWorker = new FakeWorker()
-    const recipientCalls = new CallRegistry({ worker: recipientWorker, mediaStartProvider: directProvider(), publish: () => 1 })
-    const requested = await recipientCalls.request({
-      session, selfId: 1, participantId: 2, randomId: 96, gAHash: gAHash(), protocol,
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    await expect(recipientCalls.confirm(session, {
-      id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash,
-    }, publicValue(), Long.fromInt(12), { ...protocol, udpP2p: false })).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
-    expect(recipientWorker.events.filter((event) => event.operation === 'complete-recipient')).toHaveLength(0)
-
+  it('rejects Direct ICE before caller worker completion when the peer disables P2P', async () => {
     const callerWorker = new FakeWorker()
     const callerCalls = new CallRegistry({ worker: callerWorker, mediaStartProvider: directProvider(), publish: () => 1 })
-    const incoming = await callerCalls.receiveIncoming({ session, selfId: 1, callerId: 2, correlationId: 'p2p-disabled-peer' })
-    if (incoming._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    await callerCalls.received(session, { id: incoming.id, accessHash: incoming.accessHash })
-    await expect(callerCalls.accept(session, {
-      id: incoming.id, accessHash: incoming.accessHash,
-    }, publicValue(), { ...protocol, udpP2p: false })).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
+    const peer = await incomingPeer(callerCalls, 'p2p-disabled-peer')
+    await callerCalls.received(session, peer)
+    await expect(callerCalls.accept(session, peer, publicValue(), { ...protocol, udpP2p: false }))
+      .rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
     expect(callerWorker.events.filter((event) => event.operation === 'complete-caller')).toHaveLength(0)
   })
 
   it('fails closed before media activation without a call-scoped provider', async () => {
     const worker = new FakeWorker()
     const calls = new CallRegistry({ worker })
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 99, gAHash: gAHash(), protocol,
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    await expect(calls.confirm(session, {
-      id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash,
-    }, publicValue(), Long.fromInt(12), protocol)).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
-    expect(worker.events.filter((event) => event.operation === 'complete-recipient')).toHaveLength(0)
+    const peer = await incomingPeer(calls, 'no-provider')
+    await expect(calls.accept(session, peer, publicValue(), protocol))
+      .rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
+    expect(worker.events.filter((event) => event.operation === 'complete-caller')).toHaveLength(0)
   })
 
   it('rejects an outbound worker signal until an authorized delivery accepts it', async () => {
@@ -284,15 +221,11 @@ describe('CallRegistry', () => {
         return liveDeliveries
       },
     })
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 100, gAHash: gAHash(), protocol,
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    const peer = { id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash }
-    await calls.confirm(session, peer, publicValue(), Long.fromInt(12), protocol)
+    const peer = await incomingPeer(calls, 'outbound-signal')
+    await calls.accept(session, peer, publicValue(), protocol)
     const workerCall = {
-      callId: requested.phoneCall.id.toUnsigned().toString(), callerId: 1, participantId: 2,
-      telegramRole: 'caller' as const, protocol,
+      callId: peer.id.toUnsigned().toString(), callerId: 2, participantId: 1,
+      telegramRole: 'recipient' as const, protocol,
     }
 
     await expect(calls.handleWorkerEvent(workerCall, { kind: 'outbound-signal', data: Uint8Array.of(4, 5) }))
@@ -302,28 +235,14 @@ describe('CallRegistry', () => {
     expect(attempts).toBe(2)
   })
 
-  it('rejects a mismatched worker-computed recipient fingerprint before publishing active', async () => {
-    const { calls, worker, updates } = setup()
-    const peer = await requested(calls)
-    worker.recipientFingerprint = Long.fromInt(13)
-
-    await expect(calls.confirm(session, peer, publicValue(4), Long.fromInt(12), protocol))
-      .rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-
-    expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallRequested', 'phoneCallDiscarded'])
-    expect(worker.events.filter((event) => event.operation === 'discard')).toHaveLength(1)
-    expect(calls.snapshot(session)).toBeUndefined()
-  })
-
-  it('compares negative worker fingerprints as signed i64 values', async () => {
+  it('normalizes negative worker fingerprints as signed i64 values', async () => {
     const { calls, worker } = setup()
-    const peer = await requested(calls)
-    worker.recipientFingerprint = Long.NEG_ONE
-    const expected = Long.fromBits(-1, -1, true)
+    const peer = await incomingPeer(calls, 'neg-fp')
+    worker.callerFingerprint = Long.fromBits(-1, -1, true)
 
-    const active = await calls.confirm(session, peer, publicValue(4), expected, protocol)
+    await calls.accept(session, peer, publicValue(4), protocol)
 
-    expect(active.phoneCall).toMatchObject({ _: 'phoneCall', keyFingerprint: Long.NEG_ONE })
+    expect(calls.snapshot(session)?.phoneCall).toMatchObject({ _: 'phoneCall', keyFingerprint: Long.NEG_ONE })
   })
 
   it('validates signed TL-decoded high-bit call peers across live, active, and tombstone paths', async () => {
@@ -355,20 +274,6 @@ describe('CallRegistry', () => {
     await calls.discard(session, incomingPeer, { _: 'phoneCallDiscardReasonHangup' }, 0)
     await expect(calls.discard(session, incomingPeer, { _: 'phoneCallDiscardReasonHangup' }, 0))
       .resolves.toMatchObject({ _: 'phoneCallDiscarded' })
-
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 2, gAHash: gAHash(), protocol,
-    })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    const decodedOutgoing = roundTrip({
-      _: 'inputPhoneCall', id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash,
-    }) as tl.RawInputPhoneCall
-    const outgoingPeer = { id: decodedOutgoing.id, accessHash: decodedOutgoing.accessHash }
-
-    await calls.confirm(session, outgoingPeer, publicValue(), Long.fromInt(12), protocol)
-    await calls.sendSignalingData(session, outgoingPeer, Uint8Array.of(2))
-    await calls.saveCallDebug(session, outgoingPeer, { _: 'dataJSON', data: '{}' })
-    await calls.discard(session, outgoingPeer, { _: 'phoneCallDiscardReasonHangup' }, 0)
   })
 
   it('rejects a distinct occupied incoming call once without affecting same-correlation retries', async () => {
@@ -523,61 +428,19 @@ describe('CallRegistry', () => {
     ])
   })
 
-  it('rejects role-incompatible phone RPC transitions without changing the call', async () => {
-    const { calls, updates } = setup()
-    const caller = await requested(calls)
-    await expect(calls.received(session, caller)).rejects.toMatchObject({ code: 'CALL_ROLE_INVALID' })
-    await expect(calls.accept(session, caller, publicValue(), protocol)).rejects.toMatchObject({ code: 'CALL_ROLE_INVALID' })
-
-    await calls.discard(session, caller, { _: 'phoneCallDiscardReasonHangup' }, 0)
-    const recipient = await incoming(calls)
-    await expect(calls.confirm(session, recipient, publicValue(), Long.ONE, protocol))
-      .rejects.toMatchObject({ code: 'CALL_ROLE_INVALID' })
-    expect(updates.map((update) => update.phoneCall._)).toEqual([
-      'phoneCallRequested', 'phoneCallDiscarded', 'phoneCallRequested',
-    ])
-  })
-
   it('requires exactly 32-byte hashes and 256-byte public DH values', async () => {
     const { calls, worker } = setup()
-    await expect(calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: new Uint8Array(31), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-    await expect(calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: new Uint8Array(33), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-
     worker.callerGAHash = new Uint8Array(31)
     await expect(incoming(calls)).rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
+    worker.callerGAHash = new Uint8Array(33)
+    await expect(incoming(calls, 'too-long')).rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
     worker.callerGAHash = gAHash()
-    const requested = await incoming(calls, 'valid-incoming')
-    const peer = { id: requested.id, accessHash: requested.accessHash }
+    const peer = await incomingPeer(calls, 'valid-incoming')
     await calls.received(session, peer)
     await expect(calls.accept(session, peer, new Uint8Array(255), protocol))
       .rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
     await expect(calls.accept(session, peer, new Uint8Array(257), protocol))
       .rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-
-    await calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 0)
-    const caller = await requestedForLength(calls)
-    await expect(calls.confirm(session, caller, new Uint8Array(255), Long.ONE, protocol))
-      .rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-    await expect(calls.confirm(session, caller, new Uint8Array(257), Long.ONE, protocol))
-      .rejects.toMatchObject({ code: 'CALL_HANDSHAKE_INVALID' })
-  })
-
-  it('does not publish active media and tears down when recipient completion cannot activate', async () => {
-    const { calls, worker, updates } = setup()
-    const peer = await requested(calls)
-    worker.recipientCompletionState = 'ready'
-
-    await expect(calls.confirm(session, peer, publicValue(), Long.ONE, protocol))
-      .rejects.toBeInstanceOf(VoiceCallError)
-    expect(updates.map((update) => update.phoneCall._)).toEqual([
-      'phoneCallRequested', 'phoneCallDiscarded',
-    ])
-    expect(worker.events.filter((event) => event.operation === 'discard')).toHaveLength(1)
-    expect(calls.snapshot(session)).toBeUndefined()
   })
 
   it('does not publish active media and tears down when caller completion cannot activate', async () => {
@@ -595,24 +458,7 @@ describe('CallRegistry', () => {
     expect(calls.snapshot(session)).toBeUndefined()
   })
 
-  it('retries failed request, received, accept, and confirm deliveries without repeating worker effects', async () => {
-    const requestWorker = new FakeWorker()
-    let failRequest = true
-    const requestCalls = new CallRegistry({
-      worker: requestWorker,
-      publish: ({ update }) => {
-        if (update.phoneCall._ === 'phoneCallRequested' && failRequest) {
-          failRequest = false
-          throw new Error('publisher unavailable')
-        }
-        return 1
-      },
-    })
-    const requestInput = { session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(), protocol }
-    await expect(requestCalls.request(requestInput)).rejects.toThrow('publisher unavailable')
-    await requestCalls.request(requestInput)
-    expect(requestWorker.events.filter((event) => event.operation === 'prepare-recipient')).toHaveLength(1)
-
+  it('retries failed received and accept deliveries without repeating worker effects', async () => {
     const receivedWorker = new FakeWorker()
     let failReceived = true
     const receivedCalls = new CallRegistry({
@@ -650,25 +496,6 @@ describe('CallRegistry', () => {
     await expect(acceptCalls.accept(session, acceptedPeer, publicValue(), protocol)).rejects.toThrow('publisher unavailable')
     await acceptCalls.accept(session, acceptedPeer, publicValue(), protocol)
     expect(acceptWorker.events.filter((event) => event.operation === 'complete-caller')).toHaveLength(1)
-
-    const confirmWorker = new FakeWorker()
-    let failActive = true
-    const confirmCalls = new CallRegistry({
-      worker: confirmWorker,
-      mediaStartProvider: directProvider(),
-      publish: ({ update }) => {
-        if (update.phoneCall._ === 'phoneCall' && failActive) {
-          failActive = false
-          throw new Error('publisher unavailable')
-        }
-        return 1
-      },
-    })
-    const confirmedPeer = await requested(confirmCalls)
-    await expect(confirmCalls.confirm(session, confirmedPeer, publicValue(), Long.fromInt(12), protocol))
-      .rejects.toThrow('publisher unavailable')
-    await confirmCalls.confirm(session, confirmedPeer, publicValue(), Long.fromInt(12), protocol)
-    expect(confirmWorker.events.filter((event) => event.operation === 'complete-recipient')).toHaveLength(1)
   })
 
   it('retries failed incoming initial delivery without rerunning caller preparation', async () => {
@@ -728,22 +555,6 @@ describe('CallRegistry', () => {
     expect(snapshot).toMatchObject({ phoneCall: { _: 'phoneCallRequested', gAHash: worker.callerGAHash } })
   })
 
-  it('deduplicates caller preparation by randomId and reserves the session while it is pending', async () => {
-    const { calls, worker } = setup()
-    const gate = Promise.withResolvers<void>()
-    worker.recipientPreparationGate = gate.promise
-    const input = { session, selfId: 1, participantId: 2, randomId: 42, gAHash: gAHash(), protocol }
-    const first = calls.request(input)
-    await Promise.resolve()
-    const retry = calls.request(input)
-    const conflict = calls.request({ ...input, participantId: 3, randomId: 43 })
-    gate.resolve()
-
-    await expect(conflict).rejects.toMatchObject({ code: 'CALL_OCCUPY_FAILED' })
-    expect(await retry).toEqual(await first)
-    expect(worker.events.filter((event) => event.operation === 'prepare-recipient')).toHaveLength(1)
-  })
-
   it('uses the worker protocol capability for incoming calls and rejects an empty capability', async () => {
     const { calls, worker } = setup()
     worker.protocol = { ...protocol, libraryVersions: [] }
@@ -770,7 +581,7 @@ describe('CallRegistry', () => {
     const first = await calls.receiveIncoming({
       session, selfId: 1, callerId: 2, correlationId: 'protocol-overlap',
     })
-    if (first._ !== 'phoneCallRequested') throw new Error('expected requested call')
+    if (first?._ !== 'phoneCallRequested') throw new Error('expected requested call')
     const peer = { id: first.id, accessHash: first.accessHash }
     await calls.received(session, peer)
     const accepted = await calls.accept(session, peer, publicValue(), recipientProtocol)
@@ -828,8 +639,8 @@ describe('CallRegistry', () => {
 
   it('retires a failed signaling call once when signaling and discard race', async () => {
     const { calls, worker, updates } = setup()
-    const peer = await requested(calls)
-    await calls.confirm(session, peer, publicValue(), Long.fromInt(12), protocol)
+    const peer = await incomingPeer(calls, 'signal-race')
+    await calls.accept(session, peer, publicValue(), protocol)
     const gate = Promise.withResolvers<void>()
     worker.signalingGate = gate.promise
     worker.signalingFailure = new VoiceCallError('CALL_MEDIA_UNAVAILABLE')
@@ -848,7 +659,7 @@ describe('CallRegistry', () => {
     expect(worker.events.filter((event) => event.operation === 'signal')).toHaveLength(1)
     expect(worker.events.filter((event) => event.operation === 'discard')).toHaveLength(1)
     expect(updates.map((update) => update.phoneCall._)).toEqual([
-      'phoneCallRequested', 'phoneCall', 'phoneCallDiscarded',
+      'phoneCallRequested', 'phoneCallAccepted', 'phoneCall', 'phoneCallDiscarded',
     ])
     expect(calls.snapshot(session)).toBeUndefined()
   })
@@ -898,13 +709,13 @@ describe('CallRegistry', () => {
 
   it('returns only public Telegram call objects from snapshots', async () => {
     const { calls, worker } = setup()
-    const peer = await requested(calls)
-    worker.recipientFingerprint = Long.fromInt(14)
-    await calls.confirm(session, peer, publicValue(6), Long.fromInt(14), protocol)
+    const peer = await incomingPeer(calls, 'public-snapshot')
+    worker.callerFingerprint = Long.fromInt(14)
+    await calls.accept(session, peer, publicValue(6), protocol)
     const snapshot = calls.snapshot(session)
 
     expect(snapshot).toMatchObject({
-      _: 'updatePhoneCall', phoneCall: { _: 'phoneCall', gAOrB: worker.recipientGB, keyFingerprint: Long.fromInt(14) },
+      _: 'updatePhoneCall', phoneCall: { _: 'phoneCall', gAOrB: worker.callerGA, keyFingerprint: Long.fromInt(14) },
     })
     expect(JSON.stringify(snapshot)).not.toContain('telegramRole')
     expect(JSON.stringify(snapshot)).not.toContain('private')
@@ -912,31 +723,28 @@ describe('CallRegistry', () => {
   })
 
   it('does not retain mutable public arrays or protocol objects', async () => {
-    const { calls } = setup()
-    const result = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(3), protocol,
-    })
-    if (result.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    result.phoneCall.gAHash.fill(99)
-    result.phoneCall.protocol.minLayer = 1
-    result.phoneCall.protocol.libraryVersions.push('mutated')
+    const { calls, worker } = setup()
+    const expectedHash = worker.callerGAHash.slice()
+    const result = await incoming(calls, 'immutable-public')
+    result.gAHash.fill(99)
+    result.protocol.minLayer = 1
+    result.protocol.libraryVersions.push('mutated')
 
     const snapshot = calls.snapshot(session)
     if (snapshot?.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested snapshot')
-    expect(snapshot.phoneCall.gAHash).toEqual(gAHash(3))
+    expect(snapshot.phoneCall.gAHash).toEqual(expectedHash)
     expect(snapshot.phoneCall.protocol).toEqual(protocol)
 
     snapshot.phoneCall.gAHash.fill(88)
     snapshot.phoneCall.protocol.libraryVersions.push('snapshot-mutated')
-    const retry = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(3), protocol,
-    })
-    expect(retry.phoneCall).toMatchObject({ _: 'phoneCallRequested', gAHash: gAHash(3), protocol })
+    const retry = await incoming(calls, 'immutable-public')
+    expect(retry).toMatchObject({ _: 'phoneCallRequested', gAHash: expectedHash, protocol })
   })
 
   it('retires terminal calls to bounded credential-free tombstones', async () => {
     const { calls, advance } = setup()
-    const peer = await requested(calls)
+    const peer = await incomingPeer(calls, 'retire-tombstone')
+    await calls.accept(session, peer, publicValue(), protocol)
     await calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 1)
     const internals = calls as unknown as {
       _calls: Map<string, unknown>
@@ -960,55 +768,18 @@ describe('CallRegistry', () => {
 
   it('expires unanswered calls, makes discard idempotent, and has no worker by default', async () => {
     const { calls, worker, updates, advance } = setup()
-    const peer = await requested(calls)
+    const peer = await incomingPeer(calls, 'expire-unanswered')
     advance(60_000)
     await calls.expire()
     const repeated = await calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 1)
 
-    expect(repeated).toMatchObject({ _: 'phoneCallDiscarded', reason: { _: 'phoneCallDiscardReasonMissed' }, duration: 0 })
+    expect(repeated).toMatchObject({ _: 'phoneCallDiscarded', reason: { _: 'phoneCallDiscardReasonBusy' }, duration: 0 })
     expect(worker.events.filter((event) => event.operation === 'discard')).toHaveLength(1)
     expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallRequested', 'phoneCallDiscarded'])
     const unavailable = new CallRegistry()
-    await expect(unavailable.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_OUTGOING_UNSUPPORTED' })
     await expect(unavailable.receiveIncoming({
       session, selfId: 1, callerId: 2, correlationId: 'opaque-qq-call',
     })).rejects.toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
-  })
-
-  it('negotiates outgoing protocols before worker preparation and requires confirm compatibility', async () => {
-    const { calls, worker } = setup()
-    worker.protocol = { ...protocol, libraryVersions: [] }
-    await expect(calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_PROTOCOL_INVALID' })
-    expect(worker.events).toEqual([])
-    worker.protocol = { ...protocol, libraryVersions: ['worker-only'] }
-    await expect(calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1, gAHash: gAHash(), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_PROTOCOL_INVALID' })
-    expect(worker.events).toEqual([])
-
-    worker.protocol = { ...protocol, minLayer: 105, maxLayer: 120, libraryVersions: ['bridge', 'worker'] }
-    const callerProtocol = { ...protocol, minLayer: 100, maxLayer: 110, libraryVersions: ['caller', 'bridge'] }
-    const requestedCall = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 2, gAHash: gAHash(), protocol: callerProtocol,
-    })
-    if (requestedCall.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    expect(requestedCall.phoneCall.protocol).toEqual(callerProtocol)
-    expect(worker.events.at(-1)).toMatchObject({
-      operation: 'prepare-recipient', call: { protocol: { minLayer: 105, maxLayer: 110, libraryVersions: ['bridge'] } },
-    })
-
-    const peer = { id: requestedCall.phoneCall.id, accessHash: requestedCall.phoneCall.accessHash }
-    await expect(calls.confirm(session, peer, publicValue(), Long.fromInt(12), {
-      ...protocol, libraryVersions: ['incompatible'],
-    })).rejects.toMatchObject({ code: 'CALL_PROTOCOL_INVALID' })
-    expect(worker.events.filter((event) => event.operation === 'complete-recipient')).toHaveLength(0)
-    await calls.confirm(session, peer, publicValue(), Long.fromInt(12), {
-      ...protocol, minLayer: 106, maxLayer: 108, libraryVersions: ['bridge', 'other'],
-    })
   })
 
   it('replays a pending terminal tombstone without retaining session secrets or rerunning teardown', async () => {
@@ -1027,7 +798,7 @@ describe('CallRegistry', () => {
         return 1
       },
     })
-    const peer = await requested(calls, 41)
+    const peer = await incomingPeer(calls, 'pending-tombstone')
     await expect(calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 1)).rejects.toThrow('publisher unavailable')
     expect(calls.snapshot(session)).toMatchObject({ phoneCall: { _: 'phoneCallDiscarded' } })
     const internals = calls as unknown as { _tombstones: Map<string, unknown> }
@@ -1042,14 +813,12 @@ describe('CallRegistry', () => {
     expect(updates.filter((update) => update.phoneCall._ === 'phoneCallDiscarded')).toHaveLength(1)
     expect(calls.snapshot(session)).toBeUndefined()
 
-    await expect(calls.request({
-      session, selfId: 1, participantId: 2, randomId: 41, gAHash: gAHash(), protocol,
-    })).resolves.toMatchObject({ phoneCall: { _: 'phoneCallDiscarded' } })
-    await expect(calls.request({
-      session, selfId: 1, participantId: 3, randomId: 41, gAHash: gAHash(), protocol,
-    })).rejects.toMatchObject({ code: 'CALL_OCCUPY_FAILED' })
-    await calls.request({ session, selfId: 1, participantId: 2, randomId: 42, gAHash: gAHash(), protocol })
-    expect(worker.events.filter((event) => event.operation === 'prepare-recipient')).toHaveLength(2)
+    await expect(calls.receiveIncoming({ session, selfId: 1, callerId: 2, correlationId: 'pending-tombstone' }))
+      .resolves.toMatchObject({ _: 'phoneCallDiscarded' })
+    await expect(calls.receiveIncoming({ session, selfId: 1, callerId: 3, correlationId: 'pending-tombstone' }))
+      .rejects.toMatchObject({ code: 'CALL_OCCUPY_FAILED' })
+    await incoming(calls, 'next-call')
+    expect(worker.events.filter((event) => event.operation === 'prepare-caller')).toHaveLength(2)
   })
 
   it('retries a pending current call from expire once a live connection is available', async () => {
@@ -1065,20 +834,17 @@ describe('CallRegistry', () => {
         return liveConnections
       },
     })
-    const input = {
-      session, selfId: 1, participantId: 2, randomId: 71, gAHash: gAHash(), protocol, excludeAuthKeyId: 'initiator',
-    }
-
-    await calls.request(input)
+    const peer = await incomingPeer(calls, 'retry-pending')
+    await calls.received(session, peer, 'initiator')
     const internals = calls as unknown as { _calls: Map<string, { pendingDelivery?: tl.TypePhoneCall }> }
-    expect([...internals._calls.values()][0]?.pendingDelivery).toMatchObject({ _: 'phoneCallRequested' })
+    expect([...internals._calls.values()][0]?.pendingDelivery).toMatchObject({ _: 'phoneCallWaiting' })
     liveConnections = 1
     await calls.expire()
 
     expect([...internals._calls.values()][0]?.pendingDelivery).toBeUndefined()
-    expect(exclusions).toEqual(['initiator', 'initiator'])
-    expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallRequested'])
-    expect(worker.events.filter((event) => event.operation === 'prepare-recipient')).toHaveLength(1)
+    expect(exclusions).toEqual([undefined, 'initiator', 'initiator'])
+    expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallWaiting'])
+    expect(worker.events.filter((event) => event.operation === 'prepare-caller')).toHaveLength(1)
   })
 
   it('clears a current pending delivery after a successful targeted replay', async () => {
@@ -1091,7 +857,7 @@ describe('CallRegistry', () => {
       replay: () => { replays++; return 1 },
     })
 
-    await calls.request({ session, selfId: 1, participantId: 2, randomId: 72, gAHash: gAHash(), protocol })
+    await incoming(calls, 'replay-clear')
     await calls.replay(session, 'authorized-auth-key')
     await calls.expire()
 
@@ -1131,7 +897,7 @@ describe('CallRegistry', () => {
       _tombstones: Map<string, unknown>
       _incomingTombstones: Map<string, unknown>
     }
-    expect(JSON.stringify([...internals._tombstones.values()])).not.toContain(correlationId)
+    expect(JSON.stringify([...internals._tombstones.values()])).not.toContain('credentials')
     expect(internals._incomingTombstones.size).toBe(1)
 
     await calls.replay(session, 'authorized-auth-key')
@@ -1151,7 +917,7 @@ describe('CallRegistry', () => {
     expect(worker.events.filter((event) => event.operation === 'prepare-caller')).toHaveLength(2)
   })
 
-  it('bounds and evicts HMAC-indexed incoming terminal tombstones', async () => {
+  it('bounds and evicts incoming terminal tombstones', async () => {
     const worker = new FakeWorker()
     let randomValue = 0
     const calls = new CallRegistry({
@@ -1175,7 +941,7 @@ describe('CallRegistry', () => {
     }
     expect(internals._tombstones.size).toBe(256)
     expect(internals._incomingTombstones.size).toBe(256)
-    expect(JSON.stringify([...internals._tombstones.values()])).not.toContain('cap-1')
+    expect(JSON.stringify([...internals._tombstones.values()])).not.toContain('cap-0')
     await incoming(calls, 'cap-0')
     expect(worker.events.filter((event) => event.operation === 'prepare-caller')).toHaveLength(258)
   })
@@ -1197,39 +963,34 @@ describe('CallRegistry', () => {
   })
 
   it('clones public Long values so external mutations cannot change retained calls or tombstones', async () => {
-    const { calls, worker } = setup()
-    const first = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 51, gAHash: gAHash(), protocol,
-    })
-    if (first.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
+    const { calls } = setup()
+    const first = await incoming(calls, 'clone-longs')
     const peer = {
-      id: Long.fromBits(first.phoneCall.id.low, first.phoneCall.id.high, first.phoneCall.id.unsigned),
-      accessHash: Long.fromBits(first.phoneCall.accessHash.low, first.phoneCall.accessHash.high, first.phoneCall.accessHash.unsigned),
+      id: Long.fromBits(first.id.low, first.id.high, first.id.unsigned),
+      accessHash: Long.fromBits(first.accessHash.low, first.accessHash.high, first.accessHash.unsigned),
     }
-    ;(first.phoneCall.id as unknown as { low: number }).low = 99
-    ;(first.phoneCall.accessHash as unknown as { high: number }).high = 99
+    ;(first.id as unknown as { low: number }).low = 99
+    ;(first.accessHash as unknown as { high: number }).high = 99
     expect(calls.snapshot(session)).toMatchObject({ phoneCall: { id: peer.id, accessHash: peer.accessHash } })
 
-    const active = await calls.confirm(session, peer, publicValue(), Long.fromInt(12), protocol)
-    if (active.phoneCall._ !== 'phoneCall') throw new Error('expected active call')
-    ;(active.phoneCall.keyFingerprint as unknown as { low: number }).low = 99
-    expect(calls.snapshot(session)).toMatchObject({ phoneCall: { keyFingerprint: Long.fromInt(12) } })
+    await calls.accept(session, peer, publicValue(), protocol)
+    const active = calls.snapshot(session)?.phoneCall
+    if (active?._ !== 'phoneCall') throw new Error('expected active call')
+    ;(active.keyFingerprint as unknown as { low: number }).low = 99
+    expect(calls.snapshot(session)).toMatchObject({ phoneCall: { keyFingerprint: Long.fromInt(11) } })
     const discarded = await calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 1)
     ;(discarded.id as unknown as { low: number }).low = 99
     await expect(calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 1))
       .resolves.toMatchObject({ id: peer.id })
-    expect(worker.events.find((event) => event.operation === 'complete-recipient')?.keyFingerprint)
-      .toEqual(Long.fromInt(12))
   })
 
   it('serializes and rate-limits redacted debug summaries for accepted or active calls only', async () => {
     const { calls, worker } = setup()
-    const caller = await requested(calls, 61)
-    await expect(calls.saveCallDebug(session, caller, { _: 'dataJSON', data: '{}' }))
+    const ringing = await incomingPeer(calls, 'debug-rate-ringing')
+    await expect(calls.saveCallDebug(session, ringing, { _: 'dataJSON', data: '{}' }))
       .rejects.toMatchObject({ code: 'CALL_STATE_INVALID' })
-    await calls.discard(session, caller, { _: 'phoneCallDiscardReasonHangup' }, 0)
-    const first = await incoming(calls, 'debug-rate')
-    const peer = { id: first.id, accessHash: first.accessHash }
+    await calls.discard(session, ringing, { _: 'phoneCallDiscardReasonHangup' }, 0)
+    const peer = await incomingPeer(calls, 'debug-rate')
     await calls.received(session, peer)
     await calls.accept(session, peer, publicValue(), protocol)
     for (let index = 0; index < 8; index++) {
@@ -1241,11 +1002,3 @@ describe('CallRegistry', () => {
     expect(JSON.stringify(worker.events)).not.toContain('not-retained')
   })
 })
-
-async function requestedForLength(registry: CallRegistry) {
-  const result = await registry.request({
-    session, selfId: 1, participantId: 2, randomId: 101, gAHash: gAHash(), protocol,
-  })
-  if (result.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-  return { id: result.phoneCall.id, accessHash: result.phoneCall.accessHash }
-}

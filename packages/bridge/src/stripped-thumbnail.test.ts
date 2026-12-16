@@ -20,5 +20,7 @@ describe('Telegram stripped thumbnails', () => {
     const unknown = new Uint8Array([2, 3, 4, 5])
     expect(expandTelegramStrippedThumbnail(unknown)).toEqual(unknown)
     expect(() => stripTelegramJpegThumbnail(new Uint8Array([1, 2, 3]))).toThrow(/not a JPEG/)
+    const progressive = new Uint8Array([0xff, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 8, 0, 10, 0, 10, 3, 1, 0x11, 0, 0xff, 0xd9])
+    expect(() => stripTelegramJpegThumbnail(progressive)).toThrow(/baseline JPEG/)
   })
 })

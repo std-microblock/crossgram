@@ -1,7 +1,8 @@
 import { createHmac } from 'node:crypto'
+import { isDirectIceHost } from '../util/net.js'
 import type { PlatformSession } from '../platform.js'
 import type { VoiceWorkerCall } from './call-registry.js'
-import { createBuiltInVoiceMediaProvider, isDirectIceHost } from './media-config.js'
+import { createBuiltInVoiceMediaProvider } from './media-config.js'
 import { describe, expect, it } from 'vitest'
 
 const session: PlatformSession = {
@@ -49,6 +50,11 @@ describe('createBuiltInVoiceMediaProvider', () => {
       enableP2p: true,
       endpoints: [],
       rtcServers: [],
+    })
+    const defaulted = createBuiltInVoiceMediaProvider({ serverHost: '127.0.0.1', directIce: true })
+    await expect(defaulted!.get(call, session)).resolves.toMatchObject({
+      initializationTimeoutMs: 5_000,
+      receiveTimeoutMs: 5_000,
     })
   })
 

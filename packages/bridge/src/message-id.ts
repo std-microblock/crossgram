@@ -7,6 +7,18 @@ export const TIMESTAMP_MESSAGE_ID_MAX_SECOND = Math.floor(
 )
 export const TIMESTAMP_MESSAGE_ID_INITIAL_SECOND = 0x40000000 / TIMESTAMP_MESSAGE_ID_SLOTS
 
+export function messageNativeSequence(
+  message: { nativeSequence?: string | number, metadata?: JsonObject },
+): number | undefined {
+  return positiveSequence(message.nativeSequence) ?? qqMessageSequenceFromMetadata(message.metadata)
+}
+
+export function messageReplyNativeSequence(
+  message: { replyToNativeSequence?: string | number, metadata?: JsonObject },
+): number | undefined {
+  return positiveSequence(message.replyToNativeSequence) ?? qqReplySequenceFromMetadata(message.metadata)
+}
+
 export function qqMessageSequenceFromMetadata(metadata?: JsonObject): number | undefined {
   return positiveSequence(metadata?.qqMsgSeq)
 }
@@ -20,17 +32,6 @@ export function qqReplySequenceFromMetadata(metadata?: JsonObject): number | und
 export function initialTimestampMessageIdEpoch(timestamp: number): number {
   assertTimestamp(timestamp)
   return timestamp - TIMESTAMP_MESSAGE_ID_INITIAL_SECOND
-}
-
-/** 相对于作用域 epoch，每秒预留 16 个 Telegram 消息 ID 槽位。 */
-export function timestampMessageIdBucket(epoch: number, timestamp: number): number {
-  assertTimestamp(epoch)
-  assertTimestamp(timestamp)
-  const relativeSecond = timestamp - epoch
-  if (relativeSecond <= 0 || relativeSecond > TIMESTAMP_MESSAGE_ID_MAX_SECOND) {
-    throw new RangeError('message timestamp is outside the Telegram message ID time window')
-  }
-  return relativeSecond * TIMESTAMP_MESSAGE_ID_SLOTS
 }
 
 /** 返回最接近的合法时间桶；超出约 4.25 年的 int32 窗口边界时钳制到边界，避免长周期会话读取失败。 */

@@ -1,4 +1,7 @@
-const TELEGRAM_JPEG_HEADER = hexBytes([
+import { findJpegSofDimensions } from './image-dimensions.js'
+import { hexToBytes } from './util/bytes.js'
+
+const TELEGRAM_JPEG_HEADER = hexToBytes([
   'ffd8ffe000104a46494600010100000100010000ffdb004300281c1e231e19282321232d2b28303c64413c37373c7b585d49',
   '64918099968f808c8aa0b4e6c3a0aadaad8a8cc8ffcbdaeef5ffffff9bc1fffffffaffe6fdfff8ffdb0043012b2d2d3c353c',
   '76414176f8a58ca5f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8',
@@ -21,46 +24,22 @@ const JPEG_END = new Uint8Array([0xff, 0xd9])
  * 输入需使用标准 quality-20 量化/哈夫曼表、4:2:0 采样且宽高不超过 255 像素。
  */
 export function stripTelegramJpegThumbnail(jpeg: Uint8Array): Uint8Array {
-  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
-    throw new Error('Telegram stripped thumbnail source is not a JPEG')
+  let sof: ReturnType<typeof findJpegSofDimensions>
+  try {
+    sof = findJpegSofDimensions(jpeg, { strict: true, findScan: true })
+  } catch (error) {
+    throw new Error(`Telegram stripped thumbnail ${error instanceof Error ? error.message : String(error)}`)
   }
-  let width = 0
-  let height = 0
-  let scanOffset = -1
-  for (let offset = 2; offset < jpeg.length;) {
-    if (jpeg[offset++] !== 0xff) throw new Error('Telegram stripped thumbnail has an invalid JPEG marker')
-    while (jpeg[offset] === 0xff) offset++
-    const marker = jpeg[offset++]
-    if (marker === 0xd9) break
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue
-    if (offset + 2 > jpeg.length) throw new Error('Telegram stripped thumbnail has a truncated JPEG segment')
-    const length = (jpeg[offset] << 8) | jpeg[offset + 1]
-    if (length < 2 || offset + length > jpeg.length) {
-      throw new Error('Telegram stripped thumbnail has an invalid JPEG segment')
-    }
-    if (marker === 0xc0) {
-      if (length < 8) throw new Error('Telegram stripped thumbnail has an invalid JPEG frame')
-      height = (jpeg[offset + 3] << 8) | jpeg[offset + 4]
-      width = (jpeg[offset + 5] << 8) | jpeg[offset + 6]
-    } else if (marker >= 0xc1 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      throw new Error('Telegram stripped thumbnail source must be a baseline JPEG')
-    }
-    if (marker === 0xda) {
-      scanOffset = offset + length
-      break
-    }
-    offset += length
-  }
-  if (!width || !height || width > 255 || height > 255 || scanOffset < 0) {
+  if (!sof || !sof.width || !sof.height || sof.width > 255 || sof.height > 255 || sof.scanOffset < 0) {
     throw new Error('Telegram stripped thumbnail source has unsupported dimensions or no scan data')
   }
-  if (jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9 || scanOffset > jpeg.length - 2) {
+  if (jpeg.at(-2) !== 0xff || jpeg.at(-1) !== 0xd9 || sof.scanOffset > jpeg.length - 2) {
     throw new Error('Telegram stripped thumbnail source has no JPEG end marker')
   }
-  const output = new Uint8Array(3 + jpeg.length - 2 - scanOffset)
+  const output = new Uint8Array(3 + jpeg.length - 2 - sof.scanOffset)
   // 按 SOF 顺序存放单字节尺寸：先高后宽。
-  output.set([1, height, width])
-  output.set(jpeg.subarray(scanOffset, jpeg.length - 2), 3)
+  output.set([1, sof.height, sof.width])
+  output.set(jpeg.subarray(sof.scanOffset, jpeg.length - 2), 3)
   return output
 }
 
@@ -69,17 +48,9 @@ export function expandTelegramStrippedThumbnail(stripped: Uint8Array): Uint8Arra
   if (stripped.length < 3 || stripped[0] !== 1) return stripped.slice()
   const output = new Uint8Array(TELEGRAM_JPEG_HEADER.length + stripped.length - 3 + JPEG_END.length)
   output.set(TELEGRAM_JPEG_HEADER)
-  output[164] = stripped[1]
-  output[166] = stripped[2]
+  output[164] = stripped[1]!
+  output[166] = stripped[2]!
   output.set(stripped.subarray(3), TELEGRAM_JPEG_HEADER.length)
   output.set(JPEG_END, output.length - JPEG_END.length)
-  return output
-}
-
-function hexBytes(value: string): Uint8Array {
-  const output = new Uint8Array(value.length / 2)
-  for (let index = 0; index < output.length; index++) {
-    output[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
-  }
   return output
 }

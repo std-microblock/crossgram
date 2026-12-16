@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { tl } from '@mtcute/core'
-import { withAutoLinkEntities } from './message-entities.js'
+import { findTextUrls, withAutoLinkEntities } from './message-entities.js'
 
 describe('withAutoLinkEntities', () => {
   it('recognizes URL schemes, www hosts, bare domains, ports, and Unicode domains', () => {
@@ -124,6 +124,14 @@ describe('withAutoLinkEntities', () => {
       '例子.中国/路径',
       '例子.com/路径',
     ])
+  })
+
+  it('keeps findTextUrls consistent with filename rejection and entity boundaries', () => {
+    expect(findTextUrls('photo.jpg | report.zip | video.mov | archive.tar.gz | example.com/path | https://a.test/x.zip'))
+      .toEqual(['http://example.com/path', 'https://a.test/x.zip'])
+    const text = 'http://aaa.com@某个群友'
+    expect(findTextUrls(text, [{ offset: text.indexOf('@'), length: '@某个群友'.length }]))
+      .toEqual(['http://aaa.com'])
   })
 })
 

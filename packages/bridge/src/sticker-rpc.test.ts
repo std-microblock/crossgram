@@ -6,7 +6,7 @@ import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { StickerRpc } from './sticker-rpc.js'
 import {
-  decodeTelegramStickerPath, encodeTelegramStickerPath, telegramStickerPlaceholder,
+  decodeTelegramStickerPath, telegramStickerPlaceholder,
 } from './sticker-outline.js'
 import { StickerProviderRegistry, type IMSticker, type IMStickerProvider } from './sticker-provider.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
@@ -218,8 +218,10 @@ describe('StickerRpc', () => {
     sticker.height = 512
     // Quadratic curves are valid SVG, but Telegram Desktop's sticker-path
     // parser rejects the whole path and leaves the sticker blank while loading.
-    const quadratic = encodeTelegramStickerPath(
+    const chars = 'AACAAAAHAAALMAAAQASTAVAAAZaacaaaahaaalmaaaqastava.az0123456789-,'
+    const quadratic = Uint8Array.from(
       '61,0H451Q512,0,512,61V451Q512,512,451,512H61Q0,512,0,451V61Q0,0,61,0',
+      (ch) => 192 + chars.lastIndexOf(ch),
     )
     expect(decodeTelegramStickerPath(quadratic)).toBeUndefined()
 

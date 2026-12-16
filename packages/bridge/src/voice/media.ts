@@ -1,4 +1,5 @@
 import type { PlatformSession } from '../platform.js'
+import { abortable } from '../util/async.js'
 import type { VoiceWorkerCall } from './call-registry.js'
 
 /** 20ms、48kHz、单声道 s16le PCM 音频帧。 */
@@ -35,6 +36,8 @@ export interface VoiceCallMediaProvider {
   ): Promise<VoiceMediaSession>
 }
 
+export type VoiceMediaTerminalPhase = 'attach' | 'platform-finished' | 'worker-receive' | 'worker-send'
+
 /** 双向桥接 worker PCM 端点与平台音频会话，任一侧结束时自动关闭双端。 */
 export class VoiceMediaAttachment {
   private readonly controller = new AbortController()
@@ -64,26 +67,28 @@ export class VoiceMediaAttachment {
   }
 
   private async copyWorkerToMedia(): Promise<void> {
+    const { signal } = this.controller
     try {
-      for await (const frame of this.worker.receive({ signal: this.controller.signal })) {
-        if (this.controller.signal.aborted) return
-        this.media.send(copyFrame(frame), { signal: this.controller.signal })
+      for await (const frame of this.worker.receive({ signal })) {
+        if (signal.aborted) return
+        this.media.send(frame, { signal })
       }
     } catch (error) {
-      if (!this.controller.signal.aborted) this.reportTerminal('worker-receive', terminalCode(error))
+      if (!signal.aborted) this.reportTerminal('worker-receive', terminalCode(error))
     } finally {
       void this.close()
     }
   }
 
   private async copyMediaToWorker(): Promise<void> {
+    const { signal } = this.controller
     try {
-      while (!this.controller.signal.aborted) {
-        const frame = await this.media.receive({ signal: this.controller.signal })
-        await abortable(this.worker.send(copyFrame(frame), { signal: this.controller.signal }), this.controller.signal)
+      while (!signal.aborted) {
+        const frame = await this.media.receive({ signal })
+        await abortable(this.worker.send(frame, { signal }), signal)
       }
     } catch (error) {
-      if (!this.controller.signal.aborted) this.reportTerminal('worker-send', terminalCode(error))
+      if (!signal.aborted) this.reportTerminal('worker-send', terminalCode(error))
     } finally {
       void this.close()
     }
@@ -99,28 +104,9 @@ export class VoiceMediaAttachment {
   private reportTerminal(phase: VoiceMediaTerminalPhase, code: string): void {
     if (this.terminalReported) return
     this.terminalReported = true
-    try {
-      this.onTerminal?.(phase, code)
-    } catch {
-    }
+    try { this.onTerminal?.(phase, code) } catch {}
   }
 }
 
-export type VoiceMediaTerminalPhase = 'platform-finished' | 'worker-receive' | 'worker-send'
-
-function terminalCode(error: unknown): string {
-  return error instanceof Error && error.name ? error.name : 'UNKNOWN'
-}
-
-function copyFrame(frame: VoicePcmFrame): VoicePcmFrame {
-  return { format: frame.format, data: new Uint8Array(frame.data) }
-}
-
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason)
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason)
-    signal.addEventListener('abort', abort, { once: true })
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
-  })
-}
+const terminalCode = (error: unknown): string =>
+  error instanceof Error && error.name ? error.name : 'UNKNOWN'

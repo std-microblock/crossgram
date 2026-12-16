@@ -3100,12 +3100,6 @@ describe('QQNTPlatform mapping', () => {
       async completeTelegramCaller() {
         return { state: 'media-active' as const, gA: new Uint8Array(256).fill(2), keyFingerprint: Long.ONE }
       },
-      async prepareTelegramRecipient() {
-        return { state: 'ready' as const, gB: new Uint8Array(256).fill(3) }
-      },
-      async completeTelegramRecipient() {
-        return { state: 'media-active' as const, keyFingerprint: Long.ONE }
-      },
       async discardCall() {},
       async sendSignalingData() {},
     } satisfies VoiceWorkerClient

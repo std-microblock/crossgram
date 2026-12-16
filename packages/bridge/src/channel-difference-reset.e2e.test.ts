@@ -11,7 +11,7 @@ import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import { PlatformRegistry } from './platform-manager.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
-import { MessageProjectionPipeline } from './message-projection.js'
+import { MessageProjectionPipeline } from './projection/pipeline.js'
 import { UpdateManager } from './update-manager.js'
 
 /**

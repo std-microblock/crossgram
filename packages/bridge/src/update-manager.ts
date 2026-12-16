@@ -23,8 +23,9 @@ import type { RecalledMessageMode } from './platform-manager.js'
 import { makeUser } from './synthetic.js'
 import type { BlockedPeerStore } from './blocked-peers.js'
 import { customReactionDocumentId } from './reaction-rpc.js'
-import { updateFromJson, updateToJson } from './update-json.js'
-import type { MessageProjectionPipeline } from './message-projection.js'
+import { updateFromJson, updateToJson } from './util/json.js'
+import type { MessageProjectionPipeline } from './projection/pipeline.js'
+import type { CardThumbnailCache } from './card-thumbnail.js'
 import type { LinkPreviewService } from './link-preview.js'
 import type { SendEchoes } from './send-echoes.js'
 
@@ -87,6 +88,7 @@ export class UpdateManager {
       conversation: IMConversation,
       message: IMMessage,
     ) => void,
+    private readonly _cardThumbnails?: CardThumbnailCache,
   ) {}
 
   /** 注册行内自定义表情的 document，使渲染消息的客户端能解析对应资源。 */
@@ -834,7 +836,7 @@ export class UpdateManager {
           true,
         )
       }
-      const draft: import('./message-projection.js').MessageProjectionDraft = {
+      const draft: import('./projection/pipeline.js').MessageProjectionDraft = {
         source: projected.source,
         chats: [] as tl.TypeChat[],
       }
@@ -870,7 +872,7 @@ export class UpdateManager {
               session, projectedSource.conversationId, definition,
             ),
           },
-        ) ?? makeTlMarkdownArticle(projectedSource, this._dcId)
+        ) ?? makeTlMarkdownArticle(projectedSource, this._dcId, this._cardThumbnails)
         return {
           message: projectTlMessage({
             platformSessionId: session.platformSessionId,
@@ -892,7 +894,7 @@ export class UpdateManager {
                       )
                     : this._projectSticker?.(session, projectedSticker.sticker))
                 : projectedCard?.type === 'card'
-                  ? makeTlCardPreview(projectedCard.card, this._dcId)
+                  ? makeTlCardPreview(projectedCard.card, this._dcId, this._cardThumbnails)
                   : linkPreview)),
             entities: draft.entities ?? makeMessageEntities(
               projectedSource, userIds,

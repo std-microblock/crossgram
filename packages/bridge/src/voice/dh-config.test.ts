@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { tl } from '@mtcute/core'
 import { describe, expect, it } from 'vitest'
-import { getDhConfig } from './dh-config.js'
+import { getDhConfig } from './voice-rpc.js'
 
 function request(version: number, randomLength = 256): tl.messages.RawGetDhConfigRequest {
   return { _: 'messages.getDhConfig', version, randomLength }
@@ -30,12 +30,6 @@ describe('voice DH configuration', () => {
   it.each([-1, 1.5, 1_025])('rejects unsafe random length %s', (randomLength) => {
     expect(() => getDhConfig(request(0, randomLength))).toThrowError(
       expect.objectContaining({ code: 400, text: 'RANDOM_LENGTH_INVALID' }),
-    )
-  })
-
-  it('rejects a random source that does not honor the requested length', () => {
-    expect(() => getDhConfig(request(0, 32), () => new Uint8Array(31))).toThrowError(
-      expect.objectContaining({ code: 500, text: 'DH_RANDOM_FAILED' }),
     )
   })
 })

@@ -72,7 +72,6 @@ describe('projection index schema', () => {
       tlMessageId: 100,
       nativeSequence: null,
       nativeOrderKey: null,
-      allocationVersion: null,
       groupedId: null,
     }
     await ctx.database.create('mtproto_tl_message_part', { ...base, ordinal: 0 })

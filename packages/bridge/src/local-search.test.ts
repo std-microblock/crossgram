@@ -467,16 +467,6 @@ describe('local message search', () => {
     expect(() => roundTrip(result)).not.toThrow()
   })
 
-  it('makes legacy rows searchable after the background rebuild', async () => {
-    const { ctx, store, rpc, peers } = await setup([[alice, [text('legacy', alice, BASE, 'legacy needle')]]])
-    await ctx.database.set('mtproto_im_message', {}, { searchText: '', searchKinds: null })
-    expect(texts(await rpc.search(searchRequest(peers.alice, { q: 'needle' })))).toEqual([])
-
-    expect(await store.rebuildSearchFields(10)).toBe(1)
-    expect(await store.rebuildSearchFields(10)).toBe(0)
-    expect(texts(await rpc.search(searchRequest(peers.alice, { q: 'needle' })))).toEqual(['legacy needle'])
-  })
-
   it('returns empty results for pinned and unsupported filters', async () => {
     const { rpc, peers } = await setup([[alice, [text('x', alice, BASE, 'anything')]]])
     for (const filter of [

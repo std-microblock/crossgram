@@ -24,7 +24,7 @@ import * as bridge from '@mtproto-relay/bridge'
 import * as staticPlatformPlugin from '@mtproto-relay/platform-static'
 import * as telegramBotApi from '@mtproto-relay/telegram-bot-api'
 import { openE2eClient, runE2eProbe, type E2eClientEvent } from '@mtproto-relay/mtproto-e2e-client'
-import { updateToJson } from '../../bridge/src/update-json.js'
+import { updateToJson } from '../../bridge/src/util/json.js'
 import { MessageStore } from '../../bridge/src/message-store.js'
 import { getApiLayerReaderMap, getApiLayerWriterMap } from '@mtproto-relay/mtproto'
 import {

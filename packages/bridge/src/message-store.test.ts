@@ -9,7 +9,6 @@ import Long from 'long'
 import { getApiLayerWriterMap } from '@mtproto-relay/mtproto'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
-import { MessageProjectionPipeline } from './message-projection.js'
 import type { IMConversation, IMMessage, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {
@@ -26,7 +25,7 @@ afterEach(async () => {
   await Promise.all(disposals.splice(0).map((dispose) => dispose()))
 })
 
-async function createStore(messageProjection?: MessageProjectionPipeline) {
+async function createStore(messageProjection?: unknown) {
   const ctx = new Context()
   const fibers = [
     ctx.plugin(Database),
@@ -91,47 +90,46 @@ describe('MessageStore', () => {
       platformSessionId: session.platformSessionId,
       platformConversationId: conversation.id,
     })
-    await ctx.database.set('mtproto_im_conversation', { id: stored.id }, {
-      metadata: { qqSelfRole: 'administrator', marker: 'legacy' },
+    expect(stored.selfRole).toBe('administrator')
+    expect(stored.selfPermissions).toEqual(selfPermissions)
+    expect(stored.metadata).toEqual({ marker: 'updated' })
+
+    // Changing selfRole without passing selfPermissions clears stale permissions.
+    await store.upsertConversation(session, {
+      id: conversation.id,
+      kind: conversation.kind,
+      title: conversation.title,
+      selfRole: 'member',
+      metadata: { marker: 'demoted' },
     })
     await expect(store.getConversation(session.platformSessionId, conversation.id)).resolves.toEqual({
       id: conversation.id,
       kind: conversation.kind,
       title: conversation.title,
-      selfRole: 'administrator',
-      selfPermissions,
-      metadata: { qqSelfRole: 'administrator', marker: 'legacy' },
+      selfRole: 'member',
+      metadata: { marker: 'demoted' },
     })
   })
 
-  it('persists a custom Cordis projection plan and keeps allocated Telegram IDs stable', async () => {
-    const projectionCtx = new Context()
-    const pipeline = new MessageProjectionPipeline(projectionCtx)
-    const planned = vi.fn(async (input, next) => {
-      expect(input).toMatchObject({
-        session, target: { conversation: { id: 'custom-plan' } },
-        source: { id: 'custom-plan-message' }, allocation: 'history',
-      })
-      const fallback = await next()
-      expect(fallback).toEqual({ parts: [{}], grouped: false })
-      return { parts: [{}, {}], grouped: false }
-    })
-    projectionCtx.on('bridge/message/project-plan', planned)
-    const { store } = await createStore(pipeline)
-    const conversation: IMConversation = { id: 'custom-plan', kind: 'group', title: 'Custom plan' }
-    const message: IMMessage = {
-      id: 'custom-plan-message', conversationId: conversation.id, senderId: 'alice', timestamp: 100,
-      content: { parts: [{ type: 'text', text: 'split me' }] },
+  it('uses the default projection plan for single, album, and mixed media and keeps Telegram IDs stable', async () => {
+    const { store } = await createStore({})
+    const conversation: IMConversation = { id: 'default-plan', kind: 'group', title: 'Default plan' }
+    const album: IMMessage = {
+      id: 'album-msg', conversationId: conversation.id, senderId: 'alice', timestamp: 100,
+      content: { parts: [
+        { type: 'media', media: { id: 'p1', kind: 'image', locator: { id: 'p1' } } },
+        { type: 'media', media: { id: 'p2', kind: 'image', locator: { id: 'p2' } } },
+      ] },
     }
-
-    const first = await store.ingest(session, conversation, message, { allocation: 'history' })
-    const second = await store.ingest(session, conversation, message, { allocation: 'history' })
+    const first = await store.ingest(session, conversation, album, { allocation: 'history' })
+    const second = await store.ingest(session, conversation, album, { allocation: 'history' })
 
     expect(first.projection).toHaveLength(2)
     expect(first.projection.map((part) => part.ordinal)).toEqual([0, 1])
+    expect(first.projection[0].groupedId).toBeTruthy()
+    expect(first.projection[1].groupedId).toBe(first.projection[0].groupedId)
     expect(second.projection.map((part) => part.tlMessageId))
       .toEqual(first.projection.map((part) => part.tlMessageId))
-    expect(planned).toHaveBeenCalledOnce()
   })
 
   it('persists unread mention navigation state and never re-unreads an acknowledged message', async () => {
@@ -557,8 +555,8 @@ describe('MessageStore', () => {
       username: '1715311957',
       avatar: { id: 'avatar:user:sender', locator: { avatarUin: '1715311957' } },
     })
-    expect((await store.findByExternalId(session.platformSessionId, conversationId, physicalIds[1]))?.id)
-      .toBe(first.message.id)
+    expect((await store.findProjectedByPlatformId(session.platformSessionId, conversationId, physicalIds[1]))?.source.id)
+      .toBe(logicalId)
     await expect(store.listConversations(session.platformSessionId)).resolves.toMatchObject([conversation])
     const hydrated = await store.readHistory(session.platformSessionId, conversationId)
     expect(hydrated).toMatchObject([{
@@ -615,9 +613,13 @@ describe('MessageStore', () => {
     await expect(store.readHistory(session.platformSessionId, conversation.id)).resolves.toMatchObject([{
       content: { parts: [{ type: 'media', media: { voice: true, size: 42, duration: 7 } }] },
     }])
+    await expect(store.getMedia(session.platformSessionId, ingested.projection[0].mediaId!)).resolves.toMatchObject({
+      media: { id: 'voice-media', voice: true, mimeType: 'audio/ogg', size: 42, duration: 7 },
+      timestamp: 1,
+    })
   })
 
-  it('round-trips the recalled message marker without a schema migration', async () => {
+  it('round-trips the recalled message marker in its typed column', async () => {
     const { ctx, store } = await createStore()
     const conversation: IMConversation = { id: 'recalled-room', kind: 'group', title: 'Recalled room' }
     const message: IMMessage = {
@@ -626,13 +628,14 @@ describe('MessageStore', () => {
     }
     const ingested = await store.ingest(session, conversation, message)
     const [row] = await ctx.database.get('mtproto_im_message', { id: ingested.message.id })
-    expect(row.metadata).toMatchObject({ __mtprotoRelayRecalled: true })
+    expect(row.recalled).toBe(true)
+    expect(row.metadata).toEqual({})
     await expect(store.readHistory(session.platformSessionId, conversation.id)).resolves.toMatchObject([{
       id: message.id, recalled: true, metadata: {},
     }])
   })
 
-  it('rehydrates media stripped thumbnails before a stored message is ingested again', async () => {
+  it('rehydrates canonical base64 stripped thumbnails before a stored message is ingested again', async () => {
     const { ctx, store } = await createStore()
     const conversation: IMConversation = { id: 'thumbnail-room', kind: 'group', title: 'Thumbnail room' }
     const strippedThumbnail = new Uint8Array([1, 23, 40, 172, 11, 240, 55])
@@ -648,7 +651,7 @@ describe('MessageStore', () => {
     const [stored] = await ctx.database.get('mtproto_im_message', { id: ingested.message.id })
     const storedPart = (stored.content as unknown as IMMessage['content']).parts[0]
     if (storedPart?.type !== 'media') throw new Error('stored media missing')
-    expect(storedPart.media.strippedThumbnail).toEqual([...strippedThumbnail])
+    expect(storedPart.media.strippedThumbnail).toBe(Buffer.from(strippedThumbnail).toString('base64'))
 
     const [hydrated] = await store.readHistory(session.platformSessionId, conversation.id)
     const hydratedPart = hydrated.content.parts[0]
@@ -656,23 +659,6 @@ describe('MessageStore', () => {
     expect(hydratedPart.media.strippedThumbnail).toBeInstanceOf(Uint8Array)
     expect(hydratedPart.media.strippedThumbnail).toEqual(strippedThumbnail)
     await expect(store.ingest(session, conversation, hydrated)).resolves.toMatchObject({ changed: false })
-
-    await ctx.database.set('mtproto_im_message', { id: ingested.message.id }, {
-      content: {
-        parts: [{
-          ...storedPart,
-          media: {
-            ...storedPart.media,
-            strippedThumbnail: Object.fromEntries(strippedThumbnail.entries()),
-          },
-        }, { type: 'text', text: 'caption' }],
-      } as never,
-    })
-    const [legacyHydrated] = await store.readHistory(session.platformSessionId, conversation.id)
-    const legacyPart = legacyHydrated.content.parts[0]
-    if (legacyPart?.type !== 'media') throw new Error('legacy hydrated media missing')
-    expect(legacyPart.media.strippedThumbnail).toEqual(strippedThumbnail)
-    await expect(store.ingest(session, conversation, legacyHydrated)).resolves.toBeDefined()
   })
 
   it('uses one auto-increment Telegram user ID across sessions of the same platform entry', async () => {
@@ -853,7 +839,6 @@ describe('MessageStore', () => {
     expect(groupResult.projection[0]).toMatchObject({
       tlMessageId: 0x40000007,
       nativeSequence: 1_000_000,
-      allocationVersion: 1,
       scope: `channel:${session.platformSessionId}:${group.id}`,
     })
     expect(directResult.projection[0]).toMatchObject({
@@ -1034,7 +1019,7 @@ describe('MessageStore', () => {
     const middle = await store.ingest(session, conversation, make(101))
 
     expect(middle.projection).toMatchObject([{
-      tlMessageId: 0x40000008, nativeSequence: 101, allocationVersion: 1,
+      tlMessageId: 0x40000008, nativeSequence: 101,
     }])
     expect(await ctx.database.get('mtproto_im_message', { conversationId: middle.message.conversationId }))
       .toHaveLength(3)
@@ -1060,30 +1045,6 @@ describe('MessageStore', () => {
       ...Array.from({ length: 7 }, (_, index) => 0x40000000 + index),
       ...Array.from({ length: 9 }, (_, index) => 0x40000008 + index),
     ])
-  })
-
-  it('migrates a legacy projection into the timestamp allocation version', async () => {
-    const { ctx, store } = await createStore()
-    const conversation = { id: 'migration', kind: 'group' as const, title: 'Migration' }
-    const source: IMMessage = {
-      id: 'message', conversationId: conversation.id, senderId: 'sender', timestamp: 1,
-      metadata: { telegramMessageId: 100 },
-      content: { parts: [{ type: 'text', text: 'message' }] },
-    }
-    const initial = await store.ingest(session, conversation, source)
-    await ctx.database.set('mtproto_tl_message_part', { id: initial.projection[0].id }, {
-      tlMessageId: 100,
-      allocationVersion: null,
-    })
-    const migrated = await store.ingest(session, conversation, {
-      ...source, metadata: { telegramMessageId: 100, qqMsgSeq: '100' },
-    })
-    expect(migrated.projection[0]).toMatchObject({
-      tlMessageId: 0x40000007, nativeSequence: 100, allocationVersion: 1,
-    })
-    await expect(store.findProjectedByTlId(session.platformSessionId, 100, conversation.id)).resolves.toBeUndefined()
-    await expect(store.findProjectedByNativeSequence(session.platformSessionId, conversation.id, 100))
-      .resolves.toMatchObject({ source: { id: source.id } })
   })
 
   it('keeps a published Telegram ID when QQ replaces an optimistic msgSeq with the final sequence', async () => {
@@ -1186,7 +1147,7 @@ describe('MessageStore', () => {
     })
     // QQ still names the sidecar in the reply element, so the redirect happens
     // at resolution time and the stored row keeps QQ's own value.
-    expect(replyResult.message.metadata).toMatchObject({ __mtprotoRelayReplyToId: grayTip.id })
+    expect(replyResult.message.replyToId).toBe(grayTip.id)
     expect(grayTipResult.projection[0].tlMessageId).not.toBe(targetResult.projection[0].tlMessageId)
   })
 
@@ -1401,17 +1362,15 @@ describe('MessageStore', () => {
     expect(repeated.every((result) => !result.created && !result.changed)).toBe(true)
     expect(get.mock.calls.map(([table]) => table)).toEqual([
       'mtproto_im_conversation',
-      'mtproto_im_conversation',
-      'mtproto_im_user',
       'mtproto_im_user',
       'mtproto_im_user',
       'mtproto_im_message_alias',
       'mtproto_im_message',
       'mtproto_tl_message_part',
     ])
-    expect(get).toHaveBeenCalledTimes(8)
+    expect(get).toHaveBeenCalledTimes(6)
     expect(upsert).toHaveBeenCalledTimes(1)
-    expect(set).toHaveBeenCalledTimes(1)
+    expect(set).toHaveBeenCalledTimes(0)
   })
 
   it('re-ingests jsonb-reordered payloads without rewriting rows or projections', async () => {
@@ -1450,7 +1409,7 @@ describe('MessageStore', () => {
     expect(await ctx.database.get('mtproto_tl_message_part', {})).toHaveLength(messages.length)
   })
 
-  it('keeps store-owned metadata across a re-ingest of the same message', async () => {
+  it('keeps store-owned reactionMaxSelected across a re-ingest of the same message', async () => {
     const { ctx, store } = await createStore()
     const conversation = { id: 'durable-metadata', kind: 'group' as const, title: 'Durable metadata' }
     const message: IMMessage = {
@@ -1462,9 +1421,8 @@ describe('MessageStore', () => {
       metadata: { qqMsgSeq: '10' },
     }
     const [first] = await store.ingestMany(session, conversation, [message], { allocation: 'history' })
-    // Reaction persistence and relay display enrichment own extra durable fields.
     await ctx.database.set('mtproto_im_message', { id: first.message.id }, {
-      metadata: { ...first.message.metadata, reactionMaxSelected: 20 },
+      reactionMaxSelected: 20,
     })
     const upsert = vi.spyOn(ctx.database, 'upsert')
     const set = vi.spyOn(ctx.database, 'set')
@@ -1475,7 +1433,8 @@ describe('MessageStore', () => {
     expect(upsert.mock.calls.filter(([table]) => table === 'mtproto_im_message')).toEqual([])
     expect(set.mock.calls.filter(([table]) => table === 'mtproto_im_message')).toEqual([])
     const [row] = await ctx.database.get('mtproto_im_message', { id: first.message.id })
-    expect(row.metadata).toMatchObject({ qqMsgSeq: '10', reactionMaxSelected: 20 })
+    expect(row.reactionMaxSelected).toBe(20)
+    expect(row.metadata).toEqual({ qqMsgSeq: '10' })
   })
 
   it('still rewrites a message whose platform metadata changed', async () => {
@@ -1536,7 +1495,7 @@ describe('MessageStore', () => {
     expect(hydrated).toMatchObject({ id: message.id, content: message.content, metadata: { source: 'qq' } })
   })
 
-  it('rehydrates legacy sticker outlines for Layer 228 dialog serialization', async () => {
+  it('rehydrates canonical base64 sticker outlines for Layer 228 dialog serialization', async () => {
     const { ctx, store } = await createStore()
     const conversation: IMConversation = { id: 'stickers', kind: 'group', title: 'Stickers' }
     const outline = new Uint8Array([4, 255, 17, 128, 0, 63])
@@ -1552,15 +1511,7 @@ describe('MessageStore', () => {
     const storedContent = stored.content as unknown as IMMessage['content']
     const storedPart = storedContent.parts[0]
     if (storedPart?.type !== 'sticker') throw new Error('stored sticker missing')
-    expect(storedPart.sticker.outline).toEqual([...outline])
-    await ctx.database.set('mtproto_im_message', { id: stored.id }, {
-      content: {
-        parts: [{
-          ...storedPart,
-          sticker: { ...storedPart.sticker, outline: Object.fromEntries(outline.entries()) },
-        }],
-      } as never,
-    })
+    expect(storedPart.sticker.outline).toBe(Buffer.from(outline).toString('base64'))
 
     const [hydrated] = await store.readHistory(session.platformSessionId, conversation.id)
     const hydratedPart = hydrated.content.parts[0]
@@ -1655,5 +1606,145 @@ describe('MessageStore', () => {
     // Reading an older message does not regress readInboxMaxMessageId.
     await store.markRead(session, conversation.id, 'm1')
     expect((await store.readDialogs(session.platformSessionId, [conversation.id]))[0]?.readInboxMaxMessage?.id).toBe('m4')
+  })
+
+  it('hydrates markRead inside the transaction handle without touching the outer database', async () => {
+    const { ctx, store } = await createStore()
+    const conversation: IMConversation = { id: 'tx-read', kind: 'direct', title: 'Tx Read' }
+    await store.ingest(session, conversation, {
+      id: 'm1', conversationId: conversation.id, senderId: 'alice', timestamp: 10,
+      content: { parts: [{ type: 'text', text: 'hello' }] },
+    })
+    const outerGets: string[] = []
+    const txGets: string[] = []
+    const wrap = (db: Database, log: string[], interceptTx: boolean): Database => new Proxy(db, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver)
+        if (typeof value !== 'function') return value
+        if (prop === 'get') return (table: string, ...args: unknown[]) => { log.push(table); return value.call(target, table, ...args) }
+        if (interceptTx && prop === 'withTransaction') {
+          return (cb: (tx: Database) => Promise<unknown>) => value.call(target, (tx: Database) => cb(wrap(tx, txGets, false)))
+        }
+        return value.bind(target)
+      },
+    })
+    const trackedStore = new MessageStore(wrap(ctx.database, outerGets, true))
+
+    const result = await trackedStore.markRead(session, conversation.id, 'm1')
+    expect(result?.message.id).toBe('m1')
+    expect(outerGets).toEqual([])
+    expect(txGets).toContain('mtproto_im_message_alias')
+    expect(txGets).toContain('mtproto_im_user')
+  })
+
+  it('caches searches, invalidates on write/delete, and preserves 1:1 indices on duplicate searchPartIndexMany masks', async () => {
+    const { store } = await createStore()
+    const conversation: IMConversation = { id: 'search-cache', kind: 'direct', title: 'Search Cache' }
+    await store.ingestMany(session, conversation, [
+      { id: 's1', conversationId: conversation.id, senderId: 'alice', timestamp: 10, content: { parts: [{ type: 'media', media: { id: 'p1', kind: 'image', mimeType: 'image/png', locator: { id: 'p1' } } }] } },
+      { id: 's2', conversationId: conversation.id, senderId: 'alice', timestamp: 20, content: { parts: [{ type: 'media', media: { id: 'v1', kind: 'file', mimeType: 'video/mp4', locator: { id: 'v1' } } }] } },
+      { id: 's3', conversationId: conversation.id, senderId: 'alice', timestamp: 30, content: { parts: [{ type: 'text', text: 'hello relay' }] } },
+    ], { allocation: 'history' })
+    const q = { platformConversationIds: [conversation.id], terms: [] as string[] }
+    const [photos, videos, photosDup, all, allDup] = await store.searchPartIndexMany(session.platformSessionId, q, [1, 2, 1, 0, 0])
+    expect([photos.length, videos.length, all.length]).toEqual([1, 1, 3])
+    expect(photosDup).toEqual(photos)
+    expect(allDup).toEqual(all)
+    expect(await store.countSearchPartsMany(session.platformSessionId, q, [1, 2, 1, 0])).toEqual([1, 1, 1, 3])
+    expect((await store.searchMessages(session.platformSessionId, { ...q, terms: ['relay'], limit: 10 })).messages).toHaveLength(1)
+    expect(await store.countSearchMessages(session.platformSessionId, { ...q, terms: ['relay'] })).toBe(1)
+
+    await store.ingest(session, conversation, {
+      id: 's4', conversationId: conversation.id, senderId: 'alice', timestamp: 40, content: { parts: [{ type: 'text', text: 'relay 2' }] },
+    })
+    expect(await store.countSearchMessages(session.platformSessionId, { ...q, terms: ['relay'] })).toBe(2)
+    await store.deleteMessages(session, conversation, ['s3'])
+    expect(await store.countSearchMessages(session.platformSessionId, { ...q, terms: ['relay'] })).toBe(1)
+  })
+
+  it('sanitizes NUL and lone surrogates on ingress while preserving entity offsets and valid emoji', async () => {
+    const { ctx, store } = await createStore()
+    const conversation: IMConversation = { id: 'san', kind: 'group', title: 'Gr\uD800oup\u0000' }
+    const text = '@u\u0000 hi\uDC00😀'
+    await store.ingest(session, conversation, {
+      id: 'san-1',
+      conversationId: conversation.id,
+      senderId: 'u',
+      sender: { id: 'u', firstName: 'A\u0000B😀', username: 'u\uD800name' },
+      senderTitle: 'T\u00001',
+      timestamp: 10,
+      content: { parts: [{ type: 'text', text, entities: [{ type: 'mention', offset: 0, length: 2, userId: 'u' }] }] },
+      metadata: { note: 'x\u0000y' },
+    })
+    const [convRow] = await ctx.database.get('mtproto_im_conversation', { platformConversationId: 'san' })
+    const [userRow] = await ctx.database.get('mtproto_im_user', { platformUserId: 'u' })
+    const [msgRow] = await ctx.database.get('mtproto_im_message', { primaryPlatformMessageId: 'san-1' })
+    expect(convRow.title).toBe('Gr.oup.')
+    expect(userRow).toMatchObject({ firstName: 'A.B😀', username: 'u.name' })
+    expect(msgRow.text).toBe('@u. hi.😀')
+    expect(msgRow.text).toHaveLength(text.length)
+    expect(msgRow.senderTitle).toBe('T.1')
+    expect(msgRow.metadata).toEqual({ note: 'x.y' })
+    const part = (msgRow.content as unknown as IMMessage['content']).parts[0]
+    expect(part?.type === 'text' ? part.text.slice(0, part.entities![0]!.length) : '').toBe('@u')
+
+    await store.ingestRequest(session, {
+      id: 'req-1', kind: 'friend', state: 'pending',
+      requester: { id: 'r', firstName: 'F\u0000' }, message: 'hi\uD800', createdAt: 100,
+    })
+    const [reqRow] = await ctx.database.get('mtproto_im_request', { platformRequestId: 'req-1' })
+    expect(reqRow.request).toMatchObject({ requester: { firstName: 'F.' }, message: 'hi.' })
+  })
+
+  it('provides lastSpokeBySender, latestJoinedByUser, and spokeSince query seams', async () => {
+    const { store } = await createStore()
+    const conversation: IMConversation = { id: 'activity', kind: 'group', title: 'Activity' }
+    await store.ingestMany(session, conversation, [
+      { id: 'a1', conversationId: conversation.id, senderId: 'alice', timestamp: 10, content: { parts: [{ type: 'text', text: '1' }] } },
+      { id: 'b1', conversationId: conversation.id, senderId: 'bob', timestamp: 20, content: { parts: [{ type: 'text', text: '2' }] } },
+      { id: 'a2', conversationId: conversation.id, senderId: 'alice', timestamp: 30, content: { parts: [{ type: 'text', text: '3' }] } },
+      { id: 'b2', conversationId: conversation.id, senderId: 'bob', timestamp: 40, content: { parts: [{ type: 'text', text: '4' }] } },
+      {
+        id: 'j1', conversationId: conversation.id, senderId: 'system', timestamp: 15,
+        content: { parts: [], serviceAction: { type: 'members-joined', text: 'joined', members: [{ id: 'carol' }] } },
+      },
+      {
+        id: 'j2', conversationId: conversation.id, senderId: 'system', timestamp: 25,
+        content: { parts: [], serviceAction: { type: 'members-joined', text: 'joined', members: [{ id: 'carol' }, { id: 'dave' }] } },
+      },
+    ])
+    await store.deleteMessages(session, conversation, ['b2'])
+
+    expect(await store.lastSpokeBySender(session.platformSessionId, conversation.id))
+      .toEqual(new Map([['alice', 30], ['bob', 20], ['system', 25]]))
+    expect(await store.latestJoinedByUser(session.platformSessionId, conversation.id))
+      .toEqual(new Map([['carol', 25], ['dave', 25]]))
+    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20))
+      .toEqual(new Map([['alice', 30], ['system', 25]]))
+    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20, { platformId: session.platformId, userId: 'alice' }))
+      .toEqual(new Map([['alice', 30]]))
+    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20, { platformId: session.platformId, userId: 'bob' }))
+      .toEqual(new Map())
+    expect(await store.spokeSince(session.platformSessionId, conversation.id, 0, { platformId: session.platformId, userId: 'missing' }))
+      .toEqual(new Map())
+  })
+
+  it('does not globally serialize concurrent writes on PostgreSQL drivers', async () => {
+    const bothEntered = Promise.withResolvers<void>()
+    let active = 0
+    const pgDriver = { constructor: { name: 'postgres' }, postgres: { unsafe: async () => [] } }
+    const fakeDb = {
+      getDriver: () => pgDriver,
+      withTransaction: async <T>(fn: (db: unknown) => Promise<T>) => {
+        active++
+        if (active === 2) bothEntered.resolve()
+        await bothEntered.promise
+        return fn({ get: async () => [], upsert: async () => {} })
+      },
+    } as unknown as Database
+    const store = new MessageStore(fakeDb)
+    const [first, second] = await Promise.all([store.allocateIds('a', 1), store.allocateIds('b', 1)])
+    expect(first).toEqual([1])
+    expect(second).toEqual([1])
   })
 })

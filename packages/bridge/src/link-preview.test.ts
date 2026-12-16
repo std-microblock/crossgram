@@ -6,9 +6,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { tl } from '@mtcute/core'
 import {
-  LinkPreviewService, assertPublicUrl, displayUrlOf, getLinkPreviewPhotoFile, makeLinkPreviewMedia,
+  LinkPreviewService, displayUrlOf, makeLinkPreviewMedia,
   messageLinkPreviewUrl, parsePreviewMetadata,
 } from './link-preview.js'
+import { assertPublicUrl, fetchPublic } from './util/net.js'
 import type { IMMessage } from './platform.js'
 
 /** A 1×1 transparent PNG, enough for the thumbnail probe to read its size. */
@@ -71,8 +72,10 @@ describe('messageLinkPreviewUrl', () => {
     ]))).toBeUndefined()
   })
 
-  it('ignores schemes Telegram does not preview', () => {
+  it('ignores schemes Telegram does not preview and bare filenames', () => {
     expect(messageLinkPreviewUrl(message([{ type: 'text', text: '通过 tg://resolve?domain=x 或者邮件 mailto:a@b.c' }])))
+      .toBeUndefined()
+    expect(messageLinkPreviewUrl(message([{ type: 'text', text: 'photo.zip archive.tar.gz photo.jpg' }])))
       .toBeUndefined()
   })
 })
@@ -141,11 +144,15 @@ describe('assertPublicUrl', () => {
   })
 
   it('accepts a public address', async () => {
-    await expect(assertPublicUrl(new URL('https://93.184.216.34/page'))).resolves.toBeUndefined()
+    await expect(assertPublicUrl(new URL('https://93.184.216.34/page'))).resolves.toBeInstanceOf(URL)
   })
 
-  it('honours the explicit private-host escape hatch', async () => {
-    await expect(assertPublicUrl(new URL('http://127.0.0.1:8080/'), true)).resolves.toBeUndefined()
+  it('honours the explicit private-host escape hatch in fetchPublic', async () => {
+    const { response } = await fetchPublic('http://127.0.0.1:8080/', {
+      allowPrivateHosts: true,
+      fetch: async () => new Response('ok'),
+    })
+    expect(await response.text()).toBe('ok')
   })
 })
 
@@ -194,19 +201,23 @@ describe('LinkPreviewService', () => {
 
     const page = webPageOf(service.media(source, 1))
     const photo = page.photo as tl.RawPhoto
-    const file = await getLinkPreviewPhotoFile({
-      _: 'inputPhotoFileLocation',
+    const location = {
+      _: 'inputPhotoFileLocation' as const,
       id: photo.id,
       accessHash: photo.accessHash,
       fileReference: photo.fileReference,
       thumbSize: 'x',
-    }, 0, 1_024)
+    }
+    const file = await service.getPhotoFile(location, 0, 1_024)
     expect(file?.mimeType).toBe('image/png')
     expect(Buffer.from(file!.bytes).equals(PNG_1X1)).toBe(true)
 
-    // The thumbnail is on disk, and a fresh process reloads it from there.
+    // The thumbnail is on disk, and a fresh instance reloads it via index.json even before previewFor.
     expect((await readdir(dir)).some((name) => name.endsWith('.png'))).toBe(true)
     const restarted = new LinkPreviewService({ cachePath: dir, allowPrivateHosts: true })
+    const reloaded = await restarted.getPhotoFile(location, 0, 1_024)
+    expect(reloaded?.mimeType).toBe('image/png')
+    expect(Buffer.from(reloaded!.bytes).equals(PNG_1X1)).toBe(true)
     expect(await restarted.previewFor(source, 1)).toMatchObject({
       _: 'messageMediaWebPage', webpage: { title: 'Hello preview' },
     })
@@ -252,6 +263,49 @@ describe('LinkPreviewService', () => {
     const source = message([{ type: 'text', text: `${base}/empty` }])
     await service.previewFor(source, 1)
     await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(service.media(source, 1)).toBeUndefined()
+  })
+
+  it('serves thumbnails in memory when cachePath is empty', async () => {
+    const base = await serve((url, response) => {
+      if (url === '/cover.png') {
+        response.setHeader('content-type', 'image/png')
+        response.end(PNG_1X1)
+        return
+      }
+      response.setHeader('content-type', 'text/html')
+      response.end('<html><head><meta property="og:title" content="Mem"><meta property="og:image" content="/cover.png"></head></html>')
+    })
+    const service = new LinkPreviewService({ cachePath: '', allowPrivateHosts: true })
+    const source = message([{ type: 'text', text: `${base}/mem` }])
+    await service.previewFor(source, 1)
+    const media = await waitFor(() => service.media(source, 1))
+    const photo = webPageOf(media).photo as tl.RawPhoto
+    expect(photo._).toBe('photo')
+    const file = await service.getPhotoFile({
+      _: 'inputPhotoFileLocation', id: photo.id, accessHash: photo.accessHash,
+      fileReference: photo.fileReference, thumbSize: 'x',
+    }, 0, 1_024)
+    expect(Buffer.from(file!.bytes).equals(PNG_1X1)).toBe(true)
+  })
+
+  it('aborts in-flight fetches on stop()', async () => {
+    let aborted = false
+    const service = new LinkPreviewService({
+      cachePath: '',
+      allowPrivateHosts: true,
+      fetch: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          aborted = true
+          reject(init.signal?.reason)
+        })
+      }),
+    })
+    const source = message([{ type: 'text', text: 'http://127.0.0.1/slow' }])
+    await service.previewFor(source, 1)
+    await Promise.resolve()
+    service.stop()
+    expect(aborted).toBe(true)
     expect(service.media(source, 1)).toBeUndefined()
   })
 

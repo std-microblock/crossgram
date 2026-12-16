@@ -1,64 +1,40 @@
 import { createConnection, type Socket } from 'node:net'
-import Long from 'long'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { tl } from '@mtcute/core'
-import type { VoicePcmFrame, VoiceWorkerMediaEndpoint } from './media.js'
+import type Long from 'long'
+import { nextBackoffMs } from '../util/async.js'
 import {
   VoiceCallError,
   type VoiceWorkerCall,
   type VoiceWorkerCallerCompletion,
   type VoiceWorkerCallerPreparation,
   type VoiceWorkerClient,
-  type VoiceWorkerRecipientCompletion,
-  type VoiceWorkerRecipientPreparation,
 } from './call-registry.js'
+import {
+  VOICE_WORKER_MAX_FRAME_BYTES,
+  VOICE_WORKER_PCM_FRAME_BYTES,
+  decodeVoiceWorkerResponse,
+  encodeVoiceWorkerRequest,
+  unavailable,
+  workerError,
+  type VoiceWorkerEvent,
+  type VoiceWorkerIpcRequest,
+  type VoiceWorkerIpcResponse,
+} from './ipc-codec.js'
+import type { VoicePcmFrame, VoiceWorkerMediaEndpoint } from './media.js'
 
-export const VOICE_WORKER_PROTOCOL_VERSION = 3
-export const VOICE_WORKER_MAX_FRAME_BYTES = 65_536
-export const VOICE_WORKER_MAX_SIGNAL_BYTES = 32_768
-export const VOICE_WORKER_PCM_FRAME_BYTES = 1_920
+export * from './ipc-codec.js'
 
-const DH_PUBLIC_BYTES = 256
-const GA_HASH_BYTES = 32
-const PCM_CAPABILITY_BYTES = 32
 const PCM_POLL_INTERVAL_MS = 10
-const MAX_U64 = (1n << 64n) - 1n
+const MAX_EVENT_BACKOFF_MS = 250
 const DEFAULT_TIMEOUT_MS = 5_000
+const PCM_FORMAT: VoicePcmFrame['format'] = Object.freeze({
+  encoding: 's16le', sampleRate: 48_000, channels: 1, durationMs: 20,
+  samplesPerFrame: 960, bytesPerFrame: VOICE_WORKER_PCM_FRAME_BYTES,
+})
 
-export interface VoiceWorkerEndpoint {
-  readonly id: Long
-  readonly ipv4: string
-  readonly ipv6: string
-  readonly port: number
-  readonly kind: 'inet' | 'lan' | 'udp-relay' | 'tcp-relay'
-  readonly peerTag: Uint8Array
-}
-
-export interface VoiceWorkerRtcServer {
-  readonly id: number
-  readonly host: string
-  readonly port: number
-  readonly username: string
-  readonly password: string
-  readonly turn: boolean
-  readonly tcp: boolean
-}
-
-export interface VoiceWorkerMediaStartConfig {
-  readonly initializationTimeoutMs: number
-  readonly receiveTimeoutMs: number
-  readonly enableP2p: boolean
-  readonly allowTcp: boolean
-  readonly protocolV1: boolean
-  readonly enableAec: boolean
-  readonly enableNs: boolean
-  readonly enableAgc: boolean
-  readonly endpoints: readonly VoiceWorkerEndpoint[]
-  readonly rtcServers?: readonly VoiceWorkerRtcServer[]
-}
-
-export type VoiceWorkerEvent =
-  | { readonly kind: 'outbound-signal', readonly data: Uint8Array }
-  | { readonly kind: 'native-error' }
+export type VoiceWorkerDiagnosticPhase =
+  | 'prepare-caller' | 'client-close' | 'pcm-send' | 'pcm-receive' | 'pcm-close' | 'native-error'
 
 export interface VoiceWorkerSocketClientOptions {
   readonly socketPath: string
@@ -67,124 +43,11 @@ export interface VoiceWorkerSocketClientOptions {
   readonly onDiagnostic?: (phase: VoiceWorkerDiagnosticPhase, code: string) => void
 }
 
-export type VoiceWorkerDiagnosticPhase = 'prepare-caller' | 'client-close' | 'pcm-send' | 'pcm-receive' | 'pcm-close' | 'native-error'
-
-export type VoiceWorkerIpcRequest =
-  | { readonly tag: 0x01, readonly callId: bigint }
-  | { readonly tag: 0x02, readonly callId: bigint, readonly gAHash: Uint8Array }
-  | { readonly tag: 0x03, readonly callId: bigint, readonly gB: Uint8Array, readonly config: VoiceWorkerMediaStartConfig }
-  | { readonly tag: 0x04, readonly callId: bigint, readonly gA: Uint8Array, readonly expectedFingerprint: Long, readonly config: VoiceWorkerMediaStartConfig }
-  | { readonly tag: 0x05, readonly callId: bigint, readonly requestId: bigint, readonly signal: Uint8Array }
-  | { readonly tag: 0x06, readonly callId: bigint }
-  | { readonly tag: 0x07, readonly callId: bigint, readonly requestId: bigint }
-  | { readonly tag: 0x08, readonly callId: bigint, readonly capability: Uint8Array, readonly frame: Uint8Array }
-  | { readonly tag: 0x09, readonly callId: bigint, readonly capability: Uint8Array }
-  | { readonly tag: 0x0a, readonly callId: bigint, readonly capability: Uint8Array }
-  | { readonly tag: 0x0b, readonly callId: bigint }
-  | { readonly tag: 0x0c, readonly callId: bigint, readonly eventId: bigint }
-
-type VoiceWorkerIpcResponse =
-  | { readonly tag: 0x81, readonly gAHash: Uint8Array }
-  | { readonly tag: 0x82, readonly gB: Uint8Array }
-  | { readonly tag: 0x83, readonly gA: Uint8Array, readonly fingerprint: Long }
-  | { readonly tag: 0x84, readonly fingerprint: Long }
-  | { readonly tag: 0x85, readonly requestId: bigint }
-  | { readonly tag: 0x86 }
-  | { readonly tag: 0x87, readonly requestId: bigint, readonly capability: Uint8Array }
-  | { readonly tag: 0x88 }
-  | { readonly tag: 0x89, readonly frame: Uint8Array }
-  | { readonly tag: 0x8a }
-  | { readonly tag: 0x8b }
-  | { readonly tag: 0x8c, readonly eventId: bigint, readonly event: VoiceWorkerEvent }
-  | { readonly tag: 0x8d }
-  | { readonly tag: 0x8e, readonly eventId: bigint }
-  | { readonly tag: 0xff, readonly errorCode: number }
-
 class VoiceWorkerTransportError extends Error {
-  constructor(readonly retryable: boolean) {
-    super()
+  constructor(readonly retryable: boolean, message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'VoiceWorkerTransportError'
   }
-}
-
-export function encodeVoiceWorkerRequest(request: VoiceWorkerIpcRequest): Buffer {
-  const payload: Buffer[] = [Buffer.from([VOICE_WORKER_PROTOCOL_VERSION, request.tag])]
-  payload.push(u64(request.callId))
-  switch (request.tag) {
-    case 0x02:
-      payload.push(fixedBytes(request.gAHash, GA_HASH_BYTES))
-      break
-    case 0x03:
-      payload.push(fixedBytes(request.gB, DH_PUBLIC_BYTES), mediaStartConfig(request.config, true))
-      break
-    case 0x04:
-      payload.push(fixedBytes(request.gA, DH_PUBLIC_BYTES), i64le(request.expectedFingerprint), mediaStartConfig(request.config, false))
-      break
-    case 0x05:
-      if (request.signal.length > VOICE_WORKER_MAX_SIGNAL_BYTES) throw unavailable()
-      payload.push(u64(request.requestId), u16(request.signal.length), Buffer.from(request.signal))
-      break
-    case 0x07:
-      payload.push(u64(request.requestId))
-      break
-    case 0x08:
-      payload.push(fixedBytes(request.capability, PCM_CAPABILITY_BYTES), fixedBytes(request.frame, VOICE_WORKER_PCM_FRAME_BYTES))
-      break
-    case 0x09:
-    case 0x0a:
-      payload.push(fixedBytes(request.capability, PCM_CAPABILITY_BYTES))
-      break
-    case 0x0c:
-      payload.push(u64(request.eventId))
-      break
-  }
-  return frame(Buffer.concat(payload))
-}
-
-export function decodeVoiceWorkerResponse(payload: Uint8Array): VoiceWorkerIpcResponse {
-  if (payload.length < 2 || payload.length > VOICE_WORKER_MAX_FRAME_BYTES
-    || payload[0] !== VOICE_WORKER_PROTOCOL_VERSION) throw unavailable()
-  const input = Buffer.from(payload)
-  const tag = input[1]
-  let offset = 2
-  const take = (length: number): Buffer => {
-    const end = offset + length
-    if (end > input.length) throw unavailable()
-    const value = input.subarray(offset, end)
-    offset = end
-    return value
-  }
-  const response: VoiceWorkerIpcResponse = (() => {
-    switch (tag) {
-      case 0x81: return { tag, gAHash: new Uint8Array(take(GA_HASH_BYTES)) }
-      case 0x82: return { tag, gB: new Uint8Array(take(DH_PUBLIC_BYTES)) }
-      case 0x83: return { tag, gA: new Uint8Array(take(DH_PUBLIC_BYTES)), fingerprint: readI64le(take(8)) }
-      case 0x84: return { tag, fingerprint: readI64le(take(8)) }
-      case 0x85: return { tag, requestId: readU64(take(8)) }
-      case 0x86: return { tag }
-      case 0x87: return { tag, requestId: readU64(take(8)), capability: new Uint8Array(take(PCM_CAPABILITY_BYTES)) }
-      case 0x88: return { tag }
-      case 0x89: return { tag, frame: new Uint8Array(take(VOICE_WORKER_PCM_FRAME_BYTES)) }
-      case 0x8a: return { tag }
-      case 0x8b: return { tag }
-      case 0x8c: {
-        const eventId = readU64(take(8))
-        const kind = take(1)[0]
-        if (kind === 1) return { tag, eventId, event: { kind: 'outbound-signal', data: new Uint8Array(takeU16Bytes(take)) } }
-        if (kind === 2) return { tag, eventId, event: { kind: 'native-error' } }
-        throw unavailable()
-      }
-      case 0x8d: return { tag }
-      case 0x8e: return { tag, eventId: readU64(take(8)) }
-      case 0xff: {
-        const errorCode = take(1)[0]!
-        if (errorCode < 1 || errorCode > 5) throw unavailable()
-        return { tag, errorCode }
-      }
-      default: throw unavailable()
-    }
-  })()
-  if (offset !== input.length) throw unavailable()
-  return response
 }
 
 /** Rust 语音 worker 的本地 IPC v3 客户端（每次请求建立独立短连接，兼容 worker 重启）。 */
@@ -207,11 +70,12 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
   private _nextCallId = 0n
   private _nextRequestId = 0n
   private _closed = false
+  private _closing?: Promise<void>
 
   constructor(private readonly _options: VoiceWorkerSocketClientOptions) {
-    if (!_options.socketPath || !Number.isSafeInteger(_options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-      || (_options.timeoutMs ?? DEFAULT_TIMEOUT_MS) <= 0) throw unavailable()
-    this._timeoutMs = _options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const timeoutMs = _options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    if (!_options.socketPath || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw unavailable()
+    this._timeoutMs = timeoutMs
     this._onEvent = _options.onEvent
   }
 
@@ -224,48 +88,42 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
       this._diagnose('prepare-caller', 'CLIENT_CLOSED')
       throw unavailable()
     }
-    let callId: bigint
     try {
-      callId = this._callId(call)
-    } catch (error) {
-      if (error instanceof VoiceCallError) this._diagnose('prepare-caller', error)
-      throw error
-    }
-    const response = await this._request({ tag: 0x01, callId }, true, undefined, 'prepare-caller')
-    try {
+      const response = await this._request({ tag: 0x01, callId: this._callId(call) }, true, undefined, 'prepare-caller')
       if (response.tag !== 0x81) throw unavailable()
       return { state: 'ready', gAHash: response.gAHash }
     } catch (error) {
-      this._diagnose('prepare-caller', error)
-      throw error
+      if (!(error instanceof ReportedError)) this._diagnose('prepare-caller', error)
+      throw error instanceof ReportedError ? error.wrapped : error
     }
   }
 
-  async prepareTelegramRecipient(
-    call: VoiceWorkerCall,
-    gAHash: Uint8Array,
-  ): Promise<VoiceWorkerRecipientPreparation> {
-    const response = await this._request({ tag: 0x02, callId: this._callId(call), gAHash: gAHash.slice() })
-    if (response.tag !== 0x82) throw unavailable()
-    return { state: 'ready', gB: response.gB }
-  }
-
   async completeTelegramCaller(call: VoiceWorkerCall, gB: Uint8Array): Promise<VoiceWorkerCallerCompletion> {
+    if (!call.mediaStartConfig) throw unavailable()
     const callId = this._callId(call)
-    const response = await this._request({ tag: 0x03, callId, gB: gB.slice(), config: this._mediaConfig(call) })
+    const response = await this._request({ tag: 0x03, callId, gB, config: call.mediaStartConfig })
     if (response.tag !== 0x83) throw unavailable()
     this._startEventPump(call, callId)
     return { state: 'media-active', gA: response.gA, keyFingerprint: response.fingerprint }
   }
 
+  /** Used by dual-worker IPC/integration tests to simulate a Telegram recipient against a real worker. */
+  async prepareTelegramRecipient(call: VoiceWorkerCall, gAHash: Uint8Array): Promise<{ state: 'ready', gB: Uint8Array }> {
+    const response = await this._request({ tag: 0x02, callId: this._callId(call), gAHash })
+    if (response.tag !== 0x82) throw unavailable()
+    return { state: 'ready', gB: response.gB }
+  }
+
+  /** Used by dual-worker IPC/integration tests to simulate a Telegram recipient against a real worker. */
   async completeTelegramRecipient(
     call: VoiceWorkerCall,
     gA: Uint8Array,
     keyFingerprint: Long,
-  ): Promise<VoiceWorkerRecipientCompletion> {
+  ): Promise<{ state: 'media-active', keyFingerprint: Long }> {
+    if (!call.mediaStartConfig) throw unavailable()
     const callId = this._callId(call)
     const response = await this._request({
-      tag: 0x04, callId, gA: gA.slice(), expectedFingerprint: keyFingerprint, config: this._mediaConfig(call),
+      tag: 0x04, callId, gA, expectedFingerprint: keyFingerprint, config: call.mediaStartConfig,
     })
     if (response.tag !== 0x84) throw unavailable()
     this._startEventPump(call, callId)
@@ -273,16 +131,14 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
   }
 
   async sendSignalingData(call: VoiceWorkerCall, data: Uint8Array): Promise<void> {
-    const requestId = this._nextId('_nextRequestId')
-    const response = await this._request({
-      tag: 0x05, callId: this._callId(call), requestId, signal: data.slice(),
-    }, true)
+    const requestId = ++this._nextRequestId
+    const response = await this._request({ tag: 0x05, callId: this._callId(call), requestId, signal: data }, true)
     if (response.tag !== 0x85 || response.requestId !== requestId) throw unavailable()
   }
 
   async attachMedia(call: VoiceWorkerCall): Promise<VoiceWorkerMediaEndpoint> {
     const callId = this._callId(call)
-    const requestId = this._nextId('_nextRequestId')
+    const requestId = ++this._nextRequestId
     const response = await this._request({ tag: 0x07, callId, requestId }, true)
     if (response.tag !== 0x87 || response.requestId !== requestId) throw unavailable()
     const endpoint = new VoiceWorkerPcmEndpoint(this, callId, response.capability)
@@ -301,16 +157,19 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
       const response = await this._request({ tag: 0x06, callId })
       if (response.tag !== 0x86) throw unavailable()
     } finally {
-      this._invalidateCallEndpoints(callId)
+      for (const endpoint of this._endpoints) {
+        if (endpoint.belongsTo(callId)) endpoint.invalidate()
+      }
       this._eventAborts.delete(callId)
       this._deliveredEvents.delete(callId)
       this._callIds.delete(call.callId)
     }
   }
 
-  close(): void {
-    if (this._closed) return
+  close(): Promise<void> {
+    if (this._closed) return this._closing ?? Promise.resolve()
     this._closed = true
+    const settlements = [...this._eventPumpSettlements.values()]
     this._diagnose('client-close', 'DISPOSED')
     for (const socket of this._sockets) socket.destroy()
     this._sockets.clear()
@@ -320,11 +179,7 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
     this._endpoints.clear()
     this._deliveredEvents.clear()
     this._callIds.clear()
-  }
-
-  private _mediaConfig(call: VoiceWorkerCall): VoiceWorkerMediaStartConfig {
-    if (!call.mediaStartConfig) throw unavailable()
-    return cloneMediaStartConfig(call.mediaStartConfig)
+    return this._closing = Promise.allSettled(settlements).then(() => {})
   }
 
   private _startEventPump(call: VoiceWorkerCall, callId: bigint): void {
@@ -336,23 +191,26 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
     this._eventPumpSettlements.set(callId, pump)
     void pump.finally(() => {
       if (this._eventPumpSettlements.get(callId) === pump) this._eventPumpSettlements.delete(callId)
-    }).catch(() => {})
+    })
   }
 
   private async _drainEvents(call: VoiceWorkerCall, callId: bigint, signal: AbortSignal): Promise<void> {
     let failures = 0
     try {
-      while (!this._closed && this._callIds.get(call.callId) === callId) {
+      while (!this._closed && !signal.aborted && this._callIds.get(call.callId) === callId) {
         try {
           const response = await this._request({ tag: 0x0b, callId }, true, signal)
           if (response.tag === 0x8d) {
             failures = 0
-            await delay(PCM_POLL_INTERVAL_MS, signal)
+            await sleep(PCM_POLL_INTERVAL_MS, undefined, { signal, ref: false })
             continue
           }
           if (response.tag !== 0x8c) throw unavailable()
-          const delivered = this._deliveredEvents.get(callId) ?? new Set<bigint>()
-          this._deliveredEvents.set(callId, delivered)
+          let delivered = this._deliveredEvents.get(callId)
+          if (!delivered) {
+            delivered = new Set<bigint>()
+            this._deliveredEvents.set(callId, delivered)
+          }
           if (!delivered.has(response.eventId)) {
             this._deliveringEvents.add(callId)
             try {
@@ -374,9 +232,8 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
         } catch {
           if (signal.aborted || this._closed) return
           failures++
-          const delayMs = Math.min(PCM_POLL_INTERVAL_MS * (2 ** Math.min(failures, 6)), 250)
           try {
-            await delay(delayMs, signal)
+            await sleep(nextBackoffMs(failures, PCM_POLL_INTERVAL_MS, MAX_EVENT_BACKOFF_MS), undefined, { signal, ref: false })
           } catch {
             return
           }
@@ -388,18 +245,8 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
     }
   }
 
-  async _requestPcm(request: VoiceWorkerIpcRequest): Promise<VoiceWorkerIpcResponse> {
-    return this._request(request)
-  }
-
   _releaseEndpoint(endpoint: VoiceWorkerPcmEndpoint): void {
     this._endpoints.delete(endpoint)
-  }
-
-  private _invalidateCallEndpoints(callId: bigint): void {
-    for (const endpoint of this._endpoints) {
-      if (endpoint.belongsTo(callId)) endpoint.invalidate()
-    }
   }
 
   _diagnose(phase: VoiceWorkerDiagnosticPhase, error: unknown): void {
@@ -410,29 +257,20 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
         : error instanceof VoiceWorkerTransportError
           ? error.retryable ? 'TRANSPORT_RETRYABLE' : 'TRANSPORT_TERMINAL'
           : error instanceof Error && error.name ? error.name : 'UNKNOWN'
-    try {
-      this._options.onDiagnostic?.(phase, code)
-    } catch {
-    }
+    try { this._options.onDiagnostic?.(phase, code) } catch {}
   }
 
   private _callId(call: VoiceWorkerCall): bigint {
     if (!call.callId || call.callId.length > 128) throw unavailable()
     let callId = this._callIds.get(call.callId)
     if (!callId) {
-      callId = this._nextId('_nextCallId')
+      callId = ++this._nextCallId
       this._callIds.set(call.callId, callId)
     }
     return callId
   }
 
-  private _nextId(field: '_nextCallId' | '_nextRequestId'): bigint {
-    if (this[field] >= MAX_U64) throw unavailable()
-    this[field]++
-    return this[field]
-  }
-
-  private async _request(
+  async _request(
     request: VoiceWorkerIpcRequest,
     retryTransport = false,
     signal?: AbortSignal,
@@ -441,50 +279,41 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
     if (this._closed || signal?.aborted) throw unavailable()
     const encoded = encodeVoiceWorkerRequest(request)
     try {
-      return await this._requestEncoded(encoded, retryTransport, signal)
+      return await this._sendAndDecode(encoded, retryTransport, signal)
     } catch (error) {
       if (diagnosticPhase) this._diagnose(diagnosticPhase, error)
-      if (error instanceof VoiceCallError) throw error
-      throw unavailable()
+      const wrapped = error instanceof VoiceCallError ? error : unavailable()
+      throw diagnosticPhase ? new ReportedError(wrapped) : wrapped
     } finally {
       encoded.fill(0)
     }
   }
 
-  private async _requestEncoded(
-    request: Buffer,
-    retryTransport: boolean,
-    signal?: AbortSignal,
-  ): Promise<VoiceWorkerIpcResponse> {
+  private async _sendAndDecode(request: Buffer, retryTransport: boolean, signal?: AbortSignal): Promise<VoiceWorkerIpcResponse> {
+    const run = async (): Promise<VoiceWorkerIpcResponse> => {
+      const payload = await this._exchange(request, signal)
+      try {
+        const response = decodeVoiceWorkerResponse(payload)
+        if (response.tag === 0xff) throw workerError(response.errorCode)
+        return response
+      } finally {
+        payload.fill(0)
+      }
+    }
     try {
-      return await this._decodeExchange(request, signal)
+      return await run()
     } catch (error) {
       if (!retryTransport || this._closed || signal?.aborted
         || !(error instanceof VoiceWorkerTransportError) || !error.retryable) throw error
-      return this._decodeExchange(request, signal)
+      return run()
     }
-  }
-
-  private async _decodeExchange(request: Buffer, signal?: AbortSignal): Promise<VoiceWorkerIpcResponse> {
-    const payload = await this._exchange(request, signal)
-    try {
-      return this._decodeResponse(payload)
-    } finally {
-      payload.fill(0)
-    }
-  }
-
-  private _decodeResponse(payload: Buffer): VoiceWorkerIpcResponse {
-    const response = decodeVoiceWorkerResponse(payload)
-    if (response.tag === 0xff) throw workerError(response.errorCode)
-    return response
   }
 
   private _exchange(request: Buffer, signal?: AbortSignal): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       let settled = false
       let connected = false
-      let received = Buffer.alloc(0)
+      let received: Buffer = Buffer.alloc(0)
       let expectedLength: number | undefined
       const socket = createConnection({ path: this._options.socketPath })
       const finish = (error?: Error, response?: Buffer) => {
@@ -500,47 +329,58 @@ export class VoiceWorkerSocketClient implements VoiceWorkerClient {
         if (error) reject(error)
         else resolve(response!)
       }
-      const transportFailure = (retryable = connected) => new VoiceWorkerTransportError(retryable)
-      const abort = () => finish(new VoiceWorkerTransportError(false))
-      const timer = setTimeout(() => finish(transportFailure(connected && received.length === 0)), this._timeoutMs)
+      const fail = (retryable: boolean, message: string, cause?: unknown) =>
+        finish(new VoiceWorkerTransportError(retryable, message, cause === undefined ? undefined : { cause }))
+      const abort = () => fail(false, 'voice worker IPC aborted', signal?.reason)
+      const timer = setTimeout(
+        () => fail(connected && !received.length, `voice worker IPC timed out after ${this._timeoutMs}ms`, 'ETIMEDOUT'),
+        this._timeoutMs,
+      )
       timer.unref()
       this._sockets.add(socket)
       if (signal?.aborted) abort()
       else signal?.addEventListener('abort', abort, { once: true })
-      socket.once('error', () => finish(transportFailure(connected && received.length === 0)))
+      socket.once('error', (error) =>
+        fail(connected && !received.length, `voice worker IPC socket error: ${error.message}`, error))
       socket.once('connect', () => {
         connected = true
         try {
           socket.write(request, (error) => {
-            if (error) finish(transportFailure())
+            if (error) fail(connected, `voice worker IPC write failed: ${error.message}`, error)
           })
-        } catch {
-          finish(transportFailure())
+        } catch (error) {
+          fail(connected, 'voice worker IPC write threw', error)
         }
       })
       socket.on('data', (chunk: Buffer) => {
         if (settled || received.length + chunk.length > VOICE_WORKER_MAX_FRAME_BYTES + 4) {
-          finish(transportFailure(false))
+          fail(false, 'voice worker IPC frame exceeds limit')
           return
         }
-        received = Buffer.concat([received, chunk])
+        received = received.length ? Buffer.concat([received, chunk]) : chunk
         if (expectedLength === undefined && received.length >= 4) {
           expectedLength = received.readUInt32BE(0)
           if (expectedLength < 2 || expectedLength > VOICE_WORKER_MAX_FRAME_BYTES) {
-            finish(transportFailure(false))
+            fail(false, `voice worker IPC invalid frame length: ${expectedLength}`)
             return
           }
         }
-        if (expectedLength !== undefined && received.length > expectedLength + 4) finish(transportFailure(false))
+        if (expectedLength !== undefined && received.length > expectedLength + 4) {
+          fail(false, 'voice worker IPC trailing frame bytes')
+        }
       })
       socket.once('end', () => {
         if (expectedLength === undefined || received.length !== expectedLength + 4) {
-          finish(transportFailure(connected && received.length === 0))
+          fail(connected && !received.length, 'voice worker IPC ended before complete frame')
         } else finish(undefined, received.subarray(4))
       })
-      socket.once('close', () => finish(transportFailure(connected && received.length === 0)))
+      socket.once('close', () => fail(connected && !received.length, 'voice worker IPC closed unexpectedly'))
     })
   }
+}
+
+class ReportedError {
+  constructor(readonly wrapped: Error) {}
 }
 
 class VoiceWorkerPcmEndpoint implements VoiceWorkerMediaEndpoint {
@@ -557,34 +397,32 @@ class VoiceWorkerPcmEndpoint implements VoiceWorkerMediaEndpoint {
   }
 
   async send(frame: VoicePcmFrame, options: { signal: AbortSignal }): Promise<void> {
-    this._requireOpen(options.signal)
-    const data = pcmData(frame)
+    if (this._closed || options.signal.aborted || frame.data.length !== VOICE_WORKER_PCM_FRAME_BYTES) throw unavailable()
     try {
-      const response = await abortable(this._client._requestPcm({
-        tag: 0x08, callId: this._callId, capability: this._capability, frame: data,
-      }), options.signal)
+      const response = await this._client._request({
+        tag: 0x08, callId: this._callId, capability: this._capability, frame: frame.data,
+      }, false, options.signal)
       if (response.tag !== 0x88) throw unavailable()
     } catch (error) {
       this._client._diagnose('pcm-send', error)
       this.invalidate()
       throw unavailable()
-    } finally {
-      data.fill(0)
     }
   }
 
   async *receive(options: { signal: AbortSignal }): AsyncIterable<VoicePcmFrame> {
+    const { signal } = options
     try {
-      while (!options.signal.aborted) {
-        const response = await abortable(this._client._requestPcm({
+      while (!this._closed && !signal.aborted) {
+        const response = await this._client._request({
           tag: 0x09, callId: this._callId, capability: this._capability,
-        }), options.signal)
+        }, false, signal)
         if (response.tag === 0x89) {
-          yield pcmFrame(response.frame)
+          yield { format: PCM_FORMAT, data: response.frame }
           continue
         }
         if (response.tag !== 0x8a) throw unavailable()
-        await delay(PCM_POLL_INTERVAL_MS, options.signal)
+        await sleep(PCM_POLL_INTERVAL_MS, undefined, { signal, ref: false })
       }
     } catch (error) {
       this._client._diagnose('pcm-receive', error)
@@ -596,7 +434,7 @@ class VoiceWorkerPcmEndpoint implements VoiceWorkerMediaEndpoint {
   async close(): Promise<void> {
     if (this._closed) return
     try {
-      const response = await this._client._requestPcm({
+      const response = await this._client._request({
         tag: 0x0a, callId: this._callId, capability: this._capability,
       })
       if (response.tag !== 0x8b) throw unavailable()
@@ -614,212 +452,4 @@ class VoiceWorkerPcmEndpoint implements VoiceWorkerMediaEndpoint {
     this._capability.fill(0)
     this._client._releaseEndpoint(this)
   }
-
-  private _requireOpen(signal: AbortSignal): void {
-    if (this._closed || signal.aborted) throw unavailable()
-  }
-}
-
-function pcmData(frame: VoicePcmFrame): Uint8Array {
-  if (
-    frame.format.encoding !== 's16le'
-    || frame.format.sampleRate !== 48_000
-    || frame.format.channels !== 1
-    || frame.format.durationMs !== 20
-    || frame.format.samplesPerFrame !== 960
-    || frame.format.bytesPerFrame !== VOICE_WORKER_PCM_FRAME_BYTES
-    || frame.data.length !== VOICE_WORKER_PCM_FRAME_BYTES
-  ) throw unavailable()
-  return new Uint8Array(frame.data)
-}
-
-function pcmFrame(data: Uint8Array): VoicePcmFrame {
-  if (data.length !== VOICE_WORKER_PCM_FRAME_BYTES) throw unavailable()
-  return {
-    format: {
-      encoding: 's16le', sampleRate: 48_000, channels: 1, durationMs: 20,
-      samplesPerFrame: 960, bytesPerFrame: VOICE_WORKER_PCM_FRAME_BYTES,
-    },
-    data: new Uint8Array(data),
-  }
-}
-
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(unavailable())
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(unavailable())
-    signal.addEventListener('abort', abort, { once: true })
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
-  })
-}
-
-function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort)
-      resolve()
-    }, milliseconds)
-    timer.unref()
-    const abort = () => {
-      clearTimeout(timer)
-      reject(unavailable())
-    }
-    signal.addEventListener('abort', abort, { once: true })
-  })
-}
-
-function takeU16Bytes(take: (length: number) => Buffer): Buffer {
-  const length = take(2).readUInt16BE(0)
-  if (length > VOICE_WORKER_MAX_SIGNAL_BYTES) throw unavailable()
-  return take(length)
-}
-
-function mediaStartConfig(config: VoiceWorkerMediaStartConfig, isOutgoing: boolean): Buffer {
-  const normalized = cloneMediaStartConfig(config)
-  const flags = Number(normalized.enableP2p)
-    | (Number(normalized.allowTcp) << 1)
-    | (Number(normalized.protocolV1) << 2)
-    | (Number(normalized.enableAec) << 3)
-    | (Number(normalized.enableNs) << 4)
-    | (Number(normalized.enableAgc) << 5)
-  const header = Buffer.allocUnsafe(12)
-  header[0] = Number(isOutgoing)
-  header.writeUInt32BE(normalized.initializationTimeoutMs, 1)
-  header.writeUInt32BE(normalized.receiveTimeoutMs, 5)
-  header[9] = flags
-  header[10] = normalized.endpoints.length
-  header[11] = normalized.rtcServers?.length ?? 0
-  const endpoints = normalized.endpoints.map((endpoint) => {
-    const kind = { inet: 0, lan: 1, 'udp-relay': 2, 'tcp-relay': 3 }[endpoint.kind]
-    const prefix = Buffer.allocUnsafe(27)
-    i64(endpoint.id).copy(prefix, 0)
-    prefix.writeUInt16BE(endpoint.port, 8)
-    prefix[10] = kind
-    fixedBytes(endpoint.peerTag, 16).copy(prefix, 11)
-    return Buffer.concat([prefix, boundedString(endpoint.ipv4), boundedString(endpoint.ipv6)])
-  })
-  const rtcServers = (normalized.rtcServers ?? []).map((server) => {
-    const prefix = Buffer.allocUnsafe(4)
-    prefix[0] = server.id
-    prefix.writeUInt16BE(server.port, 1)
-    prefix[3] = Number(server.turn) | (Number(server.tcp) << 1)
-    return Buffer.concat([
-      prefix,
-      boundedString(server.host),
-      boundedString(server.username),
-      boundedString(server.password),
-    ])
-  })
-  return Buffer.concat([header, ...endpoints, ...rtcServers])
-}
-
-function cloneMediaStartConfig(config: VoiceWorkerMediaStartConfig): VoiceWorkerMediaStartConfig {
-  if (!Number.isSafeInteger(config.initializationTimeoutMs) || config.initializationTimeoutMs < 1 || config.initializationTimeoutMs > 0xffff_ffff
-    || !Number.isSafeInteger(config.receiveTimeoutMs) || config.receiveTimeoutMs < 1 || config.receiveTimeoutMs > 0xffff_ffff
-    || typeof config.enableP2p !== 'boolean' || typeof config.allowTcp !== 'boolean' || typeof config.protocolV1 !== 'boolean'
-    || typeof config.enableAec !== 'boolean' || typeof config.enableNs !== 'boolean' || typeof config.enableAgc !== 'boolean'
-    || !Array.isArray(config.endpoints) || config.endpoints.length > 16
-    || config.rtcServers !== undefined && (!Array.isArray(config.rtcServers) || config.rtcServers.length > 16)
-    || !config.endpoints.length && !(config.rtcServers?.length) && !config.enableP2p) throw unavailable()
-  return {
-    initializationTimeoutMs: config.initializationTimeoutMs,
-    receiveTimeoutMs: config.receiveTimeoutMs,
-    enableP2p: config.enableP2p, allowTcp: config.allowTcp, protocolV1: config.protocolV1,
-    enableAec: config.enableAec, enableNs: config.enableNs, enableAgc: config.enableAgc,
-    endpoints: config.endpoints.map((endpoint) => {
-      if (!endpoint || !Long.isLong(endpoint.id) || typeof endpoint.ipv4 !== 'string' || typeof endpoint.ipv6 !== 'string'
-        || !Number.isSafeInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65_535
-        || !['inet', 'lan', 'udp-relay', 'tcp-relay'].includes(endpoint.kind)
-        || !(endpoint.peerTag instanceof Uint8Array) || !endpoint.ipv4.length && !endpoint.ipv6.length
-        || endpoint.ipv4.includes('\0') || endpoint.ipv6.includes('\0')
-        || Buffer.byteLength(endpoint.ipv4, 'utf8') > 255 || Buffer.byteLength(endpoint.ipv6, 'utf8') > 255
-        || endpoint.peerTag.length !== 16) throw unavailable()
-      return { ...endpoint, id: Long.fromBits(endpoint.id.low, endpoint.id.high, false), peerTag: endpoint.peerTag.slice() }
-    }),
-    rtcServers: (config.rtcServers ?? []).map((server) => {
-      if (!server || !Number.isSafeInteger(server.id) || server.id < 1 || server.id > 255
-        || typeof server.host !== 'string' || !server.host.length || server.host.includes('\0')
-        || !Number.isSafeInteger(server.port) || server.port < 1 || server.port > 65_535
-        || typeof server.username !== 'string' || server.username.includes('\0')
-        || typeof server.password !== 'string' || server.password.includes('\0')
-        || typeof server.turn !== 'boolean' || typeof server.tcp !== 'boolean'
-        || Buffer.byteLength(server.host, 'utf8') > 255
-        || Buffer.byteLength(server.username, 'utf8') > 255
-        || Buffer.byteLength(server.password, 'utf8') > 255
-        || server.turn && (!server.username.length || !server.password.length)
-        || !server.turn && (server.username.length > 0 || server.password.length > 0)) throw unavailable()
-      return { ...server }
-    }),
-  }
-}
-
-function boundedString(value: string): Buffer {
-  const bytes = Buffer.from(value, 'utf8')
-  if (bytes.length > 255) throw unavailable()
-  const length = Buffer.allocUnsafe(2)
-  length.writeUInt16BE(bytes.length)
-  return Buffer.concat([length, bytes])
-}
-
-function frame(payload: Buffer): Buffer {
-  if (payload.length < 2 || payload.length > VOICE_WORKER_MAX_FRAME_BYTES) throw unavailable()
-  const output = Buffer.allocUnsafe(4 + payload.length)
-  output.writeUInt32BE(payload.length, 0)
-  payload.copy(output, 4)
-  return output
-}
-
-function fixedBytes(value: Uint8Array, length: number): Buffer {
-  if (value.length !== length) throw unavailable()
-  return Buffer.from(value)
-}
-
-function u16(value: number): Buffer {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffff) throw unavailable()
-  const output = Buffer.allocUnsafe(2)
-  output.writeUInt16BE(value)
-  return output
-}
-
-function u64(value: bigint): Buffer {
-  if (value < 1n || value > MAX_U64) throw unavailable()
-  const output = Buffer.allocUnsafe(8)
-  output.writeBigUInt64BE(value)
-  return output
-}
-
-function readU64(value: Buffer): bigint {
-  return value.readBigUInt64BE()
-}
-
-function i64le(value: Long): Buffer {
-  const output = Buffer.allocUnsafe(8)
-  output.writeInt32LE(value.low, 0)
-  output.writeInt32LE(value.high, 4)
-  return output
-}
-
-function i64(value: Long): Buffer {
-  const output = Buffer.allocUnsafe(8)
-  output.writeBigInt64BE(BigInt.asIntN(64, BigInt(value.toString())))
-  return output
-}
-
-function readI64le(value: Buffer): Long {
-  return Long.fromBits(value.readInt32LE(0), value.readInt32LE(4), false)
-}
-
-function workerError(errorCode: number): VoiceCallError {
-  switch (errorCode) {
-    case 1: return new VoiceCallError('CALL_WORKER_FAILED')
-    case 2: return new VoiceCallError('CALL_OCCUPY_FAILED')
-    case 3: return new VoiceCallError('CALL_STATE_INVALID')
-    case 4: return new VoiceCallError('CALL_HANDSHAKE_INVALID')
-    case 5: return unavailable()
-    default: return unavailable()
-  }
-}
-
-function unavailable(): VoiceCallError {
-  return new VoiceCallError('CALL_MEDIA_UNAVAILABLE')
 }

@@ -1,7 +1,7 @@
 import type { tl } from '@mtcute/core'
 import Long from 'long'
 import { describe, expect, it } from 'vitest'
-import { updateFromJson, updateToJson } from './update-json.js'
+import { updateFromJson, updateToJson } from './util/json.js'
 
 describe('Telegram update JSON codec', () => {
   it('stores the update object as readable JSON and restores Long and bytes values', () => {

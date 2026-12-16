@@ -470,7 +470,7 @@ describe('PlatformSubscriptionManager', () => {
     await qq.emit({ type: 'message-delete', eventId: 'qq-hide', conversation, messageIds: [message.id], timestamp: 2 })
     expect((sent.at(-1) as tl.RawUpdates).updates[0]?._).toBe('updateDeleteChannelMessages')
     await expect(database.get('mtproto_im_message', {})).resolves.toMatchObject([{
-      deleted: true, metadata: { __mtprotoRelayRecalled: true },
+      deleted: true, recalled: true,
     }])
     await manager.stop()
   })
@@ -1039,7 +1039,7 @@ describe('PlatformDataService', () => {
     const [stored] = await database.get('mtproto_im_message', { primaryPlatformMessageId: preview.id })
     // Reaction persistence stores its own selection on the same row.
     await database.set('mtproto_im_message', { id: stored.id }, {
-      metadata: { ...stored.metadata, reactionMaxSelected: 20 },
+      reactionMaxSelected: 20,
     })
     const ingestDialogs = vi.spyOn(store, 'ingestDialogs')
 

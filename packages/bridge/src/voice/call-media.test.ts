@@ -100,16 +100,8 @@ class FakeWorker implements VoiceWorkerClient {
     return { state: 'ready' as const, gAHash: new Uint8Array(32).fill(9) }
   }
 
-  async prepareTelegramRecipient() {
-    return { state: 'ready' as const, gB: new Uint8Array(256).fill(7) }
-  }
-
   async completeTelegramCaller() {
     return { state: 'media-active' as const, gA: new Uint8Array(256).fill(8), keyFingerprint: Long.fromInt(12) }
-  }
-
-  async completeTelegramRecipient() {
-    return { state: 'media-active' as const, keyFingerprint: Long.fromInt(12) }
   }
 
   async sendSignalingData() {}
@@ -120,6 +112,7 @@ function setup(options: {
   deliveries?: () => number
   now?: () => number
   replay?: (update: tl.RawUpdatePhoneCall) => number
+  onMediaDiagnostic?: (phase: string, code: string) => void
 } = {}) {
   let random = 0
   const worker = new FakeWorker()
@@ -158,16 +151,9 @@ function setup(options: {
       return options.deliveries?.() ?? 1
     },
     replay: (_session, update) => options.replay?.(update) ?? options.deliveries?.() ?? 1,
+    onMediaDiagnostic: options.onMediaDiagnostic,
   })
   return { calls, worker, media, starts, updates }
-}
-
-async function request(calls: CallRegistry) {
-  const result = await calls.request({
-    session, selfId: 1, participantId: 2, randomId: 1, gAHash: new Uint8Array(32).fill(1), protocol,
-  })
-  if (result.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-  return { id: result.phoneCall.id, accessHash: result.phoneCall.accessHash }
 }
 
 async function incoming(
@@ -183,14 +169,14 @@ async function incoming(
 }
 
 describe('CallRegistry QQ media composition', () => {
-  it('obtains one media session only after the caller worker confirms active and relays both PCM directions', async () => {
+  it('obtains one media session only after the caller worker completes active and relays both PCM directions', async () => {
     const { calls, worker, media, starts } = setup()
-    const peer = await request(calls)
+    const peer = await incoming(calls)
 
     expect(starts).not.toHaveBeenCalled()
-    const active = await calls.confirm(session, peer, new Uint8Array(256).fill(4), Long.fromInt(12), protocol)
+    await calls.accept(session, peer, new Uint8Array(256).fill(4), protocol)
 
-    expect(active.phoneCall._).toBe('phoneCall')
+    expect(calls.snapshot(session)?.phoneCall._).toBe('phoneCall')
     expect(starts).toHaveBeenCalledOnce()
     expect(worker.attachMedia).toHaveBeenCalledOnce()
     expect(starts.mock.calls[0]?.[2]).toBe(worker.endpoints[0])
@@ -379,12 +365,12 @@ describe('CallRegistry QQ media composition', () => {
     expect(calls.snapshot(session)).toBeUndefined()
   })
 
-  it('fails closed before acquiring a platform lease when the confirmed endpoint is invalid', async () => {
+  it('fails closed before acquiring a platform lease when the worker returns no endpoint', async () => {
     const { calls, worker, starts, updates } = setup()
-    worker.attachMedia.mockResolvedValueOnce({} as unknown as FakeEndpoint)
-    const peer = await request(calls)
+    worker.attachMedia.mockResolvedValueOnce(undefined as unknown as FakeEndpoint)
+    const peer = await incoming(calls)
 
-    const error = await calls.confirm(session, peer, new Uint8Array(256).fill(4), Long.fromInt(12), protocol)
+    const error = await calls.accept(session, peer, new Uint8Array(256).fill(4), protocol)
       .catch((value: unknown) => value)
 
     expect(error).toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
@@ -393,16 +379,21 @@ describe('CallRegistry QQ media composition', () => {
     expect(worker.discardCall).toHaveBeenCalledOnce()
   })
 
-  it('sanitizes lease failures, closes the worker endpoint, and never publishes active media', async () => {
+  it('sanitizes lease failures, reports attach diagnostic, closes the worker endpoint, and never publishes active media', async () => {
     const secret = 'lease-token=/private/media.sock'
-    const { calls, worker, updates } = setup({ mediaFailure: new Error(secret) })
-    const peer = await request(calls)
+    const diagnostics: Array<[string, string]> = []
+    const { calls, worker, updates } = setup({
+      mediaFailure: new Error(secret),
+      onMediaDiagnostic: (phase, code) => diagnostics.push([phase, code]),
+    })
+    const peer = await incoming(calls)
 
-    const error = await calls.confirm(session, peer, new Uint8Array(256).fill(4), Long.fromInt(12), protocol)
+    const error = await calls.accept(session, peer, new Uint8Array(256).fill(4), protocol)
       .catch((value: unknown) => value)
 
     expect(error).toMatchObject({ code: 'CALL_MEDIA_UNAVAILABLE' })
     expect((error as Error).message).not.toContain(secret)
+    expect(diagnostics).toEqual([['attach', `Error: ${secret}`]])
     expect(updates.map((update) => update.phoneCall._)).toEqual(['phoneCallRequested', 'phoneCallDiscarded'])
     expect(worker.endpoints[0]?.closeCount).toBe(1)
     expect(worker.discardCall).toHaveBeenCalledOnce()
@@ -411,8 +402,8 @@ describe('CallRegistry QQ media composition', () => {
   it('handles terminal-media and local-discard races once, then replays the terminal state on reconnect', async () => {
     let delivered = 0
     const { calls, worker, media, updates } = setup({ deliveries: () => delivered })
-    const peer = await request(calls)
-    await calls.confirm(session, peer, new Uint8Array(256).fill(4), Long.fromInt(12), protocol)
+    const peer = await incoming(calls)
+    await calls.accept(session, peer, new Uint8Array(256).fill(4), protocol)
 
     media[0]!.finish()
     const localDiscard = calls.discard(session, peer, { _: 'phoneCallDiscardReasonHangup' }, 0)

@@ -1,6 +1,6 @@
 import type { Context } from 'cordis'
 import type {
-  IMConversationKind, IMMediaKind, JsonObject, JsonValue,
+  IMConversationKind, IMConversationPermissions, IMConversationRole, IMMediaKind, JsonObject, JsonValue,
 } from './platform.js'
 import type { SrpVerifier } from './login-srp.js'
 
@@ -62,6 +62,8 @@ export interface IMConversationRow {
   parentPlatformConversationId: string | null
   spacePlatformId: string | null
   avatar: JsonValue | null
+  selfRole: IMConversationRole | null
+  selfPermissions: IMConversationPermissions | null
   metadata: JsonObject
   unreadCount: number
   /** 上游报告的已读边界消息（本地消息行 ID）。缺少上游数据时保留旧值，避免把「已读到哪」退化成「一条都没读」。 */
@@ -93,11 +95,15 @@ export interface IMMessageRow {
   outgoing: boolean
   deleted: boolean
   platformGroupId: string | null
+  replyToId: string | null
+  senderTitle: string | null
+  recalled: boolean
+  reactionMaxSelected: number | null
   metadata: JsonObject
   /** 归一化后的可搜索文本（正文、卡片、文件名、链接），PostgreSQL 侧建 bigram GIN 索引加速子串搜索。 */
   searchText: string
-  /** 媒体类别位掩码（见 `SEARCH_KIND`）；`null` 表示旧数据尚未建立搜索字段。 */
-  searchKinds: number | null
+  /** 媒体类别位掩码（见 `SEARCH_KIND`）。 */
+  searchKinds: number
   createdAt: Date
   updatedAt: Date
 }
@@ -166,7 +172,6 @@ export interface TlMessagePartRow {
   tlMessageId: number
   nativeSequence: number | null
   nativeOrderKey: string | null
-  allocationVersion: number | null
   groupedId: string | null
   ordinal: number
 }
@@ -393,6 +398,7 @@ export function defineModels(ctx: Context): void {
     id: 'unsigned', platformSessionId: 'string', platformConversationId: 'text', kind: 'string', title: 'text',
     parentPlatformConversationId: { type: 'text', nullable: true },
     spacePlatformId: { type: 'text', nullable: true }, avatar: { type: 'json', nullable: true },
+    selfRole: { type: 'string', nullable: true }, selfPermissions: { type: 'json', nullable: true },
     metadata: 'json', updatedAt: 'timestamp',
     unreadCount: 'unsigned',
     readInboxMaxMessageId: { type: 'unsigned', nullable: true },
@@ -415,8 +421,11 @@ export function defineModels(ctx: Context): void {
   ctx.model.extend('mtproto_im_message', {
     id: 'unsigned', platformSessionId: 'string', conversationId: 'unsigned',
     primaryPlatformMessageId: 'text', senderUserId: 'unsigned', text: 'text', content: 'json', timestamp: 'integer',
-    outgoing: 'boolean', deleted: 'boolean', platformGroupId: { type: 'text', nullable: true }, metadata: 'json',
-    searchText: 'text', searchKinds: { type: 'unsigned', nullable: true },
+    outgoing: 'boolean', deleted: 'boolean', platformGroupId: { type: 'text', nullable: true },
+    replyToId: { type: 'text', nullable: true }, senderTitle: { type: 'text', nullable: true },
+    recalled: { type: 'boolean', initial: false }, reactionMaxSelected: { type: 'integer', nullable: true },
+    metadata: 'json', searchText: { type: 'text', initial: '' },
+    searchKinds: { type: 'unsigned', initial: 0, nullable: false },
     createdAt: 'timestamp', updatedAt: 'timestamp',
   }, {
     primary: 'id', autoInc: true,
@@ -486,7 +495,6 @@ export function defineModels(ctx: Context): void {
     messageId: 'unsigned', mediaId: { type: 'unsigned', nullable: true }, scope: 'string',
     tlMessageId: 'unsigned', nativeSequence: { type: 'unsigned', nullable: true },
     nativeOrderKey: { type: 'string', nullable: true },
-    allocationVersion: { type: 'unsigned', nullable: true },
     groupedId: { type: 'string', nullable: true }, ordinal: 'unsigned',
   }, {
     primary: 'id', autoInc: true,

@@ -63,6 +63,7 @@ function setup(onAuthorizedSession: (session: PlatformSession, authKey: string, 
     1,
     undefined,
     onAuthorizedSession,
+    {} as never,
   )
   return { resolve, subscriptions }
 }

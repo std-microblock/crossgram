@@ -28,16 +28,6 @@ class FakeWorker implements VoiceWorkerClient {
     return { state: 'media-active' as const, gA: new Uint8Array(256).fill(8), keyFingerprint: Long.ONE }
   }
 
-  async prepareTelegramRecipient(call: VoiceWorkerCall) {
-    this.calls.push(call)
-    return { state: 'ready' as const, gB: new Uint8Array(256).fill(7) }
-  }
-
-  async completeTelegramRecipient(call: VoiceWorkerCall) {
-    this.calls.push(call)
-    return { state: 'media-active' as const, keyFingerprint: Long.fromInt(12) }
-  }
-
   async discardCall(call: VoiceWorkerCall) {
     this.calls.push(call)
     this.discarded++
@@ -49,7 +39,7 @@ class FakeWorker implements VoiceWorkerClient {
 }
 
 describe('direct ICE media configuration', () => {
-  it('passes private-LAN direct ICE settings through request and confirm', async () => {
+  it('passes private-LAN direct ICE settings through incoming accept', async () => {
     const worker = new FakeWorker()
     let randomValue = 0
     const calls = new CallRegistry({
@@ -65,15 +55,14 @@ describe('direct ICE media configuration', () => {
       },
     })
 
-    const requested = await calls.request({
-      session, selfId: 1, participantId: 2, randomId: 1,
-      gAHash: new Uint8Array(32).fill(2), protocol,
+    const incoming = await calls.receiveIncoming({
+      session, selfId: 1, callerId: 2, correlationId: 'direct-ice-incoming',
     })
-    if (requested.phoneCall._ !== 'phoneCallRequested') throw new Error('expected requested call')
-    const peer = { id: requested.phoneCall.id, accessHash: requested.phoneCall.accessHash }
+    if (incoming?._ !== 'phoneCallRequested') throw new Error('expected requested call')
+    const peer = { id: incoming.id, accessHash: incoming.accessHash }
 
-    const confirmed = await calls.confirm(session, peer, new Uint8Array(256).fill(3), Long.fromInt(12), protocol)
-    expect(confirmed.phoneCall).toMatchObject({ _: 'phoneCall', p2pAllowed: true, connections: [] })
+    await calls.accept(session, peer, new Uint8Array(256).fill(3), protocol)
+    expect(calls.snapshot(session)?.phoneCall).toMatchObject({ _: 'phoneCall', p2pAllowed: true, connections: [] })
     expect(worker.calls.at(-1)?.mediaStartConfig).toMatchObject({
       enableP2p: true,
       endpoints: [],

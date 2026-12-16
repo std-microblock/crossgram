@@ -3,7 +3,7 @@ import type { ServerRpcContext } from '@mtproto-relay/mtproto'
 import type { DialogRpc } from './dialogs.js'
 import type { IMPlatform, PlatformSession } from './platform.js'
 import type { StickerRpc } from './sticker-rpc.js'
-import type { MessageProjectionPipeline } from './message-projection.js'
+import type { MessageProjectionPipeline } from './projection/pipeline.js'
 
 export interface BridgeSessionState {
   generation: object

@@ -35,14 +35,6 @@ export function telegramStickerPlaceholder(width: number, height: number): Uint8
 }
 
 /**
- * 将 SVG 路径编码为 Telegram 紧凑贴纸路径字节。
- * 客户端会自动补上前导 `M` 和末尾 `z`，传入字符串须以首对坐标开头且不带末尾 `z`。
- */
-export function encodeTelegramStickerPath(path: string): Uint8Array {
-  return compactPath(path)
-}
-
-/**
  * 按客户端解析规则解码紧凑贴纸路径字节（自动补 `M` 与末尾 `z`）。
  * 遇到未知指令、非法数值、未闭合子路径或无绘制线段时返回 `undefined`，由调用方回退到占位轮廓。
  */
@@ -193,95 +185,6 @@ export function decodeTelegramStickerPath(bytes: Uint8Array): TelegramStickerPat
   }
 
   return draws ? commands : undefined
-}
-
-/** 从 RGBA alpha 通道提取外轮廓并编码为紧凑贴纸路径；全透明时返回 `undefined`。 */
-export function traceTelegramStickerOutline(
-  alpha: Uint8Array,
-  width: number,
-  height: number,
-  targetWidth = width,
-  targetHeight = height,
-  threshold = 16,
-): Uint8Array | undefined {
-  const sourceWidth = Math.trunc(width)
-  const sourceHeight = Math.trunc(height)
-  if (sourceWidth <= 0 || sourceHeight <= 0 || alpha.byteLength < sourceWidth * sourceHeight) return
-
-  const rows: Array<{ left: number, right: number } | undefined> = []
-  for (let y = 0; y < sourceHeight; y++) {
-    let left = sourceWidth
-    let right = -1
-    for (let x = 0; x < sourceWidth; x++) {
-      if (alpha[y * sourceWidth + x]! < threshold) continue
-      left = Math.min(left, x)
-      right = x + 1
-    }
-    rows.push(right > left ? { left, right } : undefined)
-  }
-
-  const paths: string[] = []
-  for (let start = 0; start < sourceHeight;) {
-    while (start < sourceHeight && !rows[start]) start++
-    if (start >= sourceHeight) break
-    let end = start
-    while (end + 1 < sourceHeight && rows[end + 1]) end++
-
-    const sampled = sampledRows(start, end)
-    const points = [
-      ...sampled.map((y) => scalePoint(rows[y]!.left, y, sourceWidth, sourceHeight, targetWidth, targetHeight)),
-      scalePoint(rows[end]!.left, end + 1, sourceWidth, sourceHeight, targetWidth, targetHeight),
-      scalePoint(rows[end]!.right, end + 1, sourceWidth, sourceHeight, targetWidth, targetHeight),
-      ...sampled.slice().reverse()
-        .map((y) => scalePoint(rows[y]!.right, y, sourceWidth, sourceHeight, targetWidth, targetHeight)),
-    ]
-    const simplified = simplifyPolygon(points)
-    if (simplified.length >= 3) paths.push(pointPath(simplified))
-    start = end + 1
-  }
-
-  return paths.length ? compactPath(paths.join('zM')) : undefined
-}
-
-function sampledRows(start: number, end: number): number[] {
-  const step = Math.max(1, Math.ceil((end - start + 1) / 24))
-  const result: number[] = []
-  for (let y = start; y <= end; y += step) result.push(y)
-  if (result.at(-1) !== end) result.push(end)
-  return result
-}
-
-function scalePoint(
-  x: number,
-  y: number,
-  sourceWidth: number,
-  sourceHeight: number,
-  targetWidth: number,
-  targetHeight: number,
-): Point {
-  return {
-    x: Math.round(x * positiveDimension(targetWidth) / sourceWidth),
-    y: Math.round(y * positiveDimension(targetHeight) / sourceHeight),
-  }
-}
-
-function simplifyPolygon(points: Point[]): Point[] {
-  const unique = points.filter((point, index) => {
-    const previous = points[(index + points.length - 1) % points.length]!
-    return point.x !== previous.x || point.y !== previous.y
-  })
-  if (unique.length < 3) return unique
-  return unique.filter((point, index) => {
-    const previous = unique[(index + unique.length - 1) % unique.length]!
-    const next = unique[(index + 1) % unique.length]!
-    return (point.x - previous.x) * (next.y - point.y)
-      !== (point.y - previous.y) * (next.x - point.x)
-  })
-}
-
-function pointPath(points: Point[]): string {
-  const [first, ...rest] = points
-  return `${first!.x},${first!.y}${rest.map((point) => `L${point.x},${point.y}`).join('')}`
 }
 
 function expandCompactPath(bytes: Uint8Array): string {

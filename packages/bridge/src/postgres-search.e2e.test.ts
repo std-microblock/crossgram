@@ -238,7 +238,6 @@ suite('PostgreSQL native search E2E', () => {
       `EXPLAIN SELECT "id" FROM "mtproto_im_message"
        WHERE "conversationId" = $1
          AND "deleted" = false
-         AND "searchKinds" IS NOT NULL
          AND ("searchKinds" & 128) = 0
          AND "searchText" <> ''
          AND "${POSTGRES_SEARCH_BIGRAMS_FN}"("searchText") @> $2::text[]

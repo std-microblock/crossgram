@@ -59,14 +59,10 @@ import {
   collectStickerDashboard, setStickerPackAssignment,
   type StickerDashboardPack, type StickerDashboardSourceAccount, type StickerPackDashboardData,
 } from './sticker-dashboard.js'
-import { CallRegistry, type VoiceMediaStartProvider, type VoiceWorkerClient } from './voice/call-registry.js'
-import type { VoiceCallMediaProvider } from './voice/media.js'
-import { createBuiltInVoiceMediaProvider } from './voice/media-config.js'
-import { VoiceWorkerSocketClient } from './voice/voice-worker-client.js'
-import { VoiceRpc } from './voice/voice-rpc.js'
+import { registerVoice, VoiceConfigSchema, type VoiceConfig, type VoiceRuntime } from './voice/index.js'
 import { SpeechPipeline } from './speech.js'
 import { SystemPeerCallbackError, SystemPeerService } from './system-peer.js'
-import type { BotDashboardData } from './bot-dashboard.js'
+import type { BotDashboardData } from './dashboard-types.js'
 import { createRequestResolver, RequestInboxSystemPeerProvider } from './request-inbox.js'
 import {
   ActiveSessionStore, createAuthorizationReservationQueue, registerActiveSessionRpc,
@@ -74,16 +70,22 @@ import {
 import { MtprotoBridgeService, type BridgeSessionState } from './bridge-service.js'
 import { BridgeManagementError, BridgeManagementService } from './management-service.js'
 import { registerGroupFilesMiniApp } from './group-files-miniapp.js'
-import { MessageProjectionPipeline } from './message-projection.js'
+import { MessageProjectionPipeline } from './projection/pipeline.js'
+import { CardThumbnailService, type CardThumbnailCache } from './card-thumbnail.js'
 import { LinkPreviewService, linkPreviewEditEventId } from './link-preview.js'
 
 export * from './platform.js'
 export { defineModels } from './models.js'
 export {
   DialogRpc, makeTlCardPreview, makeTlMessageMedia, makeTlTransientMessageMedia,
-  projectTlMessage, peerTlSeed, stableId,
+  projectTlMessage,
 } from './dialogs.js'
-export * from './message-projection.js'
+export * from './util/async.js'
+export * from './util/bytes.js'
+export * from './util/ids.js'
+export * from './util/net.js'
+export * from './util/json.js'
+export * from './projection/pipeline.js'
 export * from './history-sync.js'
 export * from './message-search.js'
 export * from './postgres-search.js'
@@ -107,10 +109,7 @@ export * from './login-token.js'
 export * from './blocked-peers.js'
 export * from './dialog-folders.js'
 export * from './conversation-members.js'
-export * from './voice/call-registry.js'
-export * from './voice/media.js'
-export * from './voice/voice-worker-client.js'
-export * from './voice/voice-rpc.js'
+export * from './voice/index.js'
 export * from './speech.js'
 export * from './system-peer.js'
 export * from './bridge-service.js'
@@ -120,19 +119,16 @@ export * from './sticker-outline.js'
 export * from './sticker-dashboard.js'
 export * from './active-sessions.js'
 export * from './management-service.js'
-export * from './bot-dashboard.js'
-export * from './message-projection.js'
-export * from './history-sync.js'
-export * from './message-search.js'
+export type { BotDashboardData } from './dashboard-types.js'
 
 export const name = 'mtproto-bridge'
-export const inject = ['mtproto', 'database', 'model', 'server', 'webui', 'updateStore']
+export const inject = ['mtproto', 'database', 'model', 'server', 'webui', 'updateStore', 'timer']
 export const provide = [
   'imPlatform', 'imSticker', 'telegramResource', 'systemPeer', 'mtprotoBridge', 'bridgeManagement', 'speech',
-  'historySync',
+  'historySync', 'messageProjection', 'cardThumbnail',
 ]
 
-export interface BridgeConfig {
+export interface BridgeConfig extends VoiceConfig {
   dcId?: number
   serverHost?: string
   serverPort?: number
@@ -150,19 +146,6 @@ export interface BridgeConfig {
   blockedContentMode?: BlockedContentMode
   recalledMessageMode?: 'hide' | 'show'
   memberSyncEnabled?: boolean
-  voiceWorker?: VoiceWorkerClient
-  /** 本地 Rust voice-worker Unix socket 路径；为空则禁用语音通话。 */
-  voiceWorkerSocketPath?: string
-  voiceWorkerTimeoutMs?: number
-  /** 通话级媒体中继配置源；未配置时拒绝启动语音媒体。 */
-  voiceMediaStartProvider?: VoiceMediaStartProvider
-  /** 仅当 MTProto 主机为回环或内网地址时允许直连 ICE。 */
-  voiceDirectIce?: boolean
-  voiceTurnHost?: string
-  voiceTurnPort?: number
-  /** Coturn REST 鉴权共享密钥，仅向外派生单次通话的临时凭据。 */
-  voiceTurnSharedSecret?: string
-  voiceTurnTtlSeconds?: number
   /** 入站裸链接的 Telegram 卡片预览；默认开启，抓取失败只保留普通链接。 */
   linkPreview?: {
     enabled?: boolean
@@ -211,13 +194,7 @@ export const Config = z.object({
   ]).default('hide-user'),
   recalledMessageMode: z.union([z.const('hide'), z.const('show')]).default('show'),
   memberSyncEnabled: z.boolean().default(true),
-  voiceWorkerSocketPath: z.string().default(''),
-  voiceWorkerTimeoutMs: z.natural().min(1).max(60_000).default(5_000),
-  voiceDirectIce: z.boolean().default(true),
-  voiceTurnHost: z.string().default(''),
-  voiceTurnPort: z.natural().min(1).max(65_535).default(3478),
-  voiceTurnSharedSecret: z.string().role('secret').default(''),
-  voiceTurnTtlSeconds: z.natural().min(60).max(86_400).default(3_600),
+  ...VoiceConfigSchema,
   linkPreview: z.object({
     enabled: z.boolean().default(true).description('为入站裸链接合成 Telegram 卡片预览'),
     thumbnails: z.boolean().default(true).description('下载并缓存页面缩略图'),
@@ -274,6 +251,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
   const authTransfers = new AuthTransferStore()
   const loginTokens = new LoginTokenStore()
   const messageProjection = new MessageProjectionPipeline(ctx)
+  const cardThumbnails = new CardThumbnailService(ctx)
 
   defineModels(ctx)
   const activeSessions = new ActiveSessionStore(
@@ -284,32 +262,8 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     (authKeyId, originConnection) => ctx.mtproto.beginAuthKeyRevocation(authKeyId, originConnection),
     authKeyId => ctx.mtproto.finishAuthKeyRevocation(authKeyId),
   )
-  const store = new MessageStore(ctx.database, undefined, ctx.updateStore, historyTrace, messageProjection)
+  const store = new MessageStore(ctx.database, undefined, ctx.updateStore, historyTrace)
   const historySync = new HistorySyncService(ctx, store, platforms)
-  // 旧数据没有搜索字段，在后台分批补齐；每批之间让出事件循环，不阻塞启动和正常请求。
-  ctx.effect(() => {
-    let stopped = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let total = 0
-    const step = () => {
-      if (stopped) return
-      void store.rebuildSearchFields(500).then((count) => {
-        total += count
-        if (stopped) return
-        if (count > 0) timer = setTimeout(step, 50)
-        else if (total > 0) bridgeLogger.info('search fields rebuilt for %d legacy messages', total)
-      }).catch((error) => {
-        bridgeLogger.warn('search field rebuild failed: %s', String(error))
-        if (!stopped) timer = setTimeout(step, 60_000)
-      })
-    }
-    timer = setTimeout(step, 1_000)
-    timer.unref?.()
-    return () => {
-      stopped = true
-      if (timer) clearTimeout(timer)
-    }
-  }, 'mtproto-bridge.search-rebuild')
   // PostgreSQL 侧在后台以 CREATE INDEX CONCURRENTLY 建立 bigram GIN 与共享媒体部分索引，
   // 不阻塞启动和线上读写；失败时每分钟重试一次，已有有效索引时仅做一次目录查询即退出。
   ctx.effect(() => {
@@ -382,6 +336,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
   // 链接预览的抓取、缩略图缓存和 SSRF 防护都在这个服务里；缓存目录留空表示只用内存。
   const linkPreviewConfig = config.linkPreview ?? {}
   const linkPreviews = new LinkPreviewService({
+    ctx,
     enabled: linkPreviewConfig.enabled ?? true,
     thumbnails: linkPreviewConfig.thumbnails ?? true,
     cachePath: linkPreviewConfig.cachePath === ''
@@ -448,6 +403,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
         })
         .catch(() => undefined)
     },
+    cardThumbnails.cache,
   )
   /**
    * 「最近使用回应」是账号级数据：发起写入的连接已经在 RPC 结果里拿到 updateRecentReactions，
@@ -460,65 +416,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     state.session, [{ _: 'updateRecentReactions' }],
     rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
   )
-  const builtInMediaProvider = createBuiltInVoiceMediaProvider({
-    serverHost: config.serverHost,
-    directIce: config.voiceDirectIce,
-    workerTimeoutMs: config.voiceWorkerTimeoutMs,
-    turn: {
-      host: config.voiceTurnHost,
-      port: config.voiceTurnPort,
-      sharedSecret: config.voiceTurnSharedSecret,
-      ttlSeconds: config.voiceTurnTtlSeconds,
-    },
-    envTurnSharedSecret: process.env.CROSSGRAM_TURN_SHARED_SECRET,
-  })
-  const socketWorker = !config.voiceWorker && config.voiceWorkerSocketPath
-    ? new VoiceWorkerSocketClient({
-        socketPath: config.voiceWorkerSocketPath,
-        timeoutMs: config.voiceWorkerTimeoutMs,
-        onDiagnostic: (phase, code) => bridgeLogger.warn(
-          'voice worker media lifecycle phase=%s code=%s', phase, code,
-        ),
-      })
-    : undefined
-  const voiceWorker = config.voiceWorker ?? socketWorker
-  const voiceMedia: VoiceCallMediaProvider = {
-    async start(call, session, endpoint) {
-      const platform = registry.get(session.platformId)
-      if (!platform?.voiceMedia) throw new Error('platform voice media is unavailable')
-      return platform.voiceMedia.start(call, session, endpoint)
-    },
-  }
-  const calls = new CallRegistry({
-    worker: voiceWorker,
-    media: voiceMedia,
-    mediaStartProvider: config.voiceMediaStartProvider ?? builtInMediaProvider,
-    onMediaDiagnostic: (phase, code) => bridgeLogger.warn(
-      'voice media attachment terminal phase=%s code=%s', phase, code,
-    ),
-    publish: async ({ session, update, excludeAuthKeyId }) => {
-      const delivered = await updates.publishPhoneCall(session, update, excludeAuthKeyId)
-      bridgeLogger.info('voice phone call update state=%s delivered=%d', update.phoneCall._, delivered)
-      return delivered
-    },
-    publishSignaling: (session, update) => updates.publishPhoneSignaling(session, update),
-    replay: async (session, update, authKeyId) => {
-      const delivered = await updates.replayPhoneCall(session, update, authKeyId)
-      bridgeLogger.info('voice phone call update state=%s delivered=%d replay=true', update.phoneCall._, delivered)
-      return delivered
-    },
-  })
-  const voice = new VoiceRpc(calls, store)
-  socketWorker?.setEventHandler((call, event) => calls.handleWorkerEvent(call, event))
-  ctx.effect(() => {
-    const timer = setInterval(() => {
-      void calls.expire().catch(() => bridgeLogger.warn('voice call expiry failed'))
-    }, 1_000)
-    return () => {
-      clearInterval(timer)
-      socketWorker?.close()
-    }
-  }, 'mtproto-bridge.voice-calls')
+  let voice: VoiceRuntime | undefined
   // 仅真正发出的消息会调用 `UploadManager.complete()`，客户端放弃的上传需定时清理；
   // 图文草稿引用的上传在草稿删除前需保留。
   ctx.effect(() => {
@@ -549,20 +447,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     ),
     async (session, event, options) => {
       if (event.event.type === 'voice-call') {
-        const platform = registry.get(session.platformId)
-        if (voiceWorker && platform?.platformKind === 'qq' && event.event.media === 'voice') {
-          const callRef = event.event.callRef
-          if (event.event.signal === 'incoming' && platform.voiceCalls) {
-            await voice.receiveIncoming(
-              session,
-              event.event.conversation.id,
-              callRef,
-              { control: (operation) => platform.voiceCalls!.control(session, callRef, operation) },
-            )
-          } else if (event.event.signal === 'ended') {
-            await voice.platformEnded(session, callRef)
-          }
-        }
+        await voice?.handleEvent(session, event.event)
         return
       }
       return updates.publish(session, event, options)
@@ -614,7 +499,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     config.onTransferProgress, dcId, historyTrace,
     async (session, authKeyId, rpcContext) => {
       await activeSessions.touch(rpcContext, session)
-      await calls.replay(session, authKeyId)
+      await voice?.replay(session, authKeyId)
       updates.requestRecovery(rpcContext)
     },
     messageProjection,
@@ -623,6 +508,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     () => { void scheduledDispatcher?.rescan() },
     conversationMembers,
     linkPreviews,
+    cardThumbnails.cache,
   )
   const requireBridgeSession: typeof resolveBridgeSession = async (rpcContext, ...rest) => {
     const state = await resolveBridgeSession(rpcContext, ...rest)
@@ -1533,57 +1419,13 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     _: 'updates', updates: [], users: [], chats: [], date: Math.floor(Date.now() / 1000), seq: 0,
   } as tl.RawUpdates))
 
-  // 语音通话状态为纯内存瞬态，不写入 update 日志。
-  rpc.register('messages.getDhConfig', async (rpc, req) => {
-    await requireBridgeSession(rpc)
-    return voice.getDhConfig(req as tl.messages.RawGetDhConfigRequest)
+  voice = registerVoice(ctx, {
+    config,
+    platforms: registry,
+    store,
+    updates,
+    requireSession: requireBridgeSession,
   })
-  rpc.register('phone.getCallConfig', async (rpc) => {
-    await requireBridgeSession(rpc)
-    return voice.getCallConfig()
-  })
-  rpc.register('phone.requestCall', async (rpc, req) => {
-    const state = await requireBridgeSession(rpc)
-    return voice.request(
-      state.platform, state.session, req as tl.phone.RawRequestCallRequest,
-      rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
-    )
-  })
-  rpc.register('phone.receivedCall', async (rpc, req) => {
-    bridgeLogger.info('phone.receivedCall reached')
-    const state = await requireBridgeSession(rpc)
-    return voice.received(
-      state.session, req as tl.phone.RawReceivedCallRequest,
-      rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
-    )
-  })
-  rpc.register('phone.acceptCall', async (rpc, req) => {
-    bridgeLogger.info('phone.acceptCall reached')
-    const state = await requireBridgeSession(rpc)
-    return voice.accept(
-      state.session, req as tl.phone.RawAcceptCallRequest,
-      rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
-      rpc.afterResponse,
-    )
-  })
-  rpc.register('phone.confirmCall', async (rpc, req) => {
-    const state = await requireBridgeSession(rpc)
-    return voice.confirm(
-      state.session, req as tl.phone.RawConfirmCallRequest,
-      rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
-    )
-  })
-  rpc.register('phone.discardCall', async (rpc, req) => {
-    const state = await requireBridgeSession(rpc)
-    return voice.discard(
-      state.session, req as tl.phone.RawDiscardCallRequest,
-      rpc.authKeyId ? authKeyHex(rpc.authKeyId) : undefined,
-    )
-  })
-  rpc.register('phone.sendSignalingData', async (rpc, req) =>
-    voice.sendSignalingData((await requireBridgeSession(rpc)).session, req as tl.phone.RawSendSignalingDataRequest))
-  rpc.register('phone.saveCallDebug', async (rpc, req) =>
-    voice.saveCallDebug((await requireBridgeSession(rpc)).session, req as tl.phone.RawSaveCallDebugRequest))
 
   rpc.register('updates.getState', async (rpc) =>
     updates.getState((await requireBridgeSession(rpc)).session.platformSessionId))
@@ -1795,6 +1637,7 @@ export function createSessionResolver(
   onScheduledChange?: () => void,
   conversationMembers?: ConversationMemberStore,
   linkPreviews?: LinkPreviewService,
+  cardThumbnails?: CardThumbnailCache,
 ) {
   const projection = messageProjection ?? new MessageProjectionPipeline(ctx)
   const loading = new Map<string, Promise<BridgeSessionState>>()
@@ -1870,6 +1713,7 @@ export function createSessionResolver(
       onScheduledChange,
       conversationMembers,
       linkPreviews,
+      cardThumbnails,
     })
     return state
   }

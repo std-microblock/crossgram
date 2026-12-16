@@ -4,9 +4,8 @@ import type { tl } from '@mtcute/core'
 import {
   MessageProjectionPipeline,
   type MessageProjectionInput,
-  type MessageProjectionPlanInput,
-} from './message-projection.js'
-import type { IMConversation, IMMessage, IMPlatform, PlatformSession } from './platform.js'
+} from './projection/pipeline.js'
+import type { IMConversation, IMMedia, IMMessage, IMPlatform, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {
   platformId: 'test', platformSessionId: 'projection-session', userId: 'self',
@@ -30,10 +29,6 @@ const platform: IMPlatform = {
   },
   async subscribe() { return () => {} },
   async sendMessage() { throw new Error('unused') },
-}
-
-function planInput(allocation: 'live' | 'history' = 'live'): MessageProjectionPlanInput {
-  return { session, target: { conversation, title: conversation.title }, source, allocation }
 }
 
 function projectInput(mode: 'history' | 'update' | 'bundle'): MessageProjectionInput {
@@ -61,30 +56,38 @@ function rendered(input: MessageProjectionInput): tl.RawMessage {
 }
 
 describe('MessageProjectionPipeline', () => {
-  it('composes durable projection planning as an ordered Cordis waterfall', async () => {
+  it('registers as a Cordis messageProjection service without plan()', () => {
+    const ctx = new Context()
+    const pipeline = new MessageProjectionPipeline(ctx)
+    const registered = (ctx as unknown as { messageProjection: MessageProjectionPipeline }).messageProjection
+    expect(registered).toBeInstanceOf(MessageProjectionPipeline)
+    pipeline.rememberMedia(session, 1, { id: 'shared', kind: 'image' }, 42)
+    expect(registered.resolveMedia(session, 1)).toEqual({ media: { id: 'shared', kind: 'image' }, timestamp: 42 })
+    expect('plan' in pipeline).toBe(false)
+  })
+
+  it('composes projection middleware as an ordered Cordis waterfall', async () => {
     const ctx = new Context()
     const pipeline = new MessageProjectionPipeline(ctx)
     const order: string[] = []
-    ctx.on('bridge/message/project-plan', async (input, next) => {
-      order.push(`outer:${input.allocation}:before`)
-      const plan = await next()
+    ctx.on('bridge/message/project', async (input, next) => {
+      order.push(`outer:${input.mode}:before`)
+      const result = await next()
       order.push('outer:after')
-      return { ...plan, grouped: true }
+      return result
     })
-    ctx.on('bridge/message/project-plan', async (_input, next) => {
+    ctx.on('bridge/message/project', async (_input, next) => {
       order.push('inner:before')
-      const plan = await next()
+      const result = await next()
       order.push('inner:after')
-      return { ...plan, parts: [...plan.parts, {}] }
+      return result
     })
-
-    await expect(pipeline.plan(planInput('history'), () => {
+    const input = projectInput('history')
+    await pipeline.project(input, () => {
       order.push('fallback')
-      return { parts: [{}], grouped: false }
-    })).resolves.toEqual({ parts: [{}, {}], grouped: true })
-    expect(order).toEqual([
-      'outer:history:before', 'inner:before', 'fallback', 'inner:after', 'outer:after',
-    ])
+      return { message: rendered(input), chats: input.draft.chats }
+    })
+    expect(order).toEqual(['outer:history:before', 'inner:before', 'fallback', 'inner:after', 'outer:after'])
   })
 
   it.each(['history', 'update', 'bundle'] as const)(
@@ -120,26 +123,37 @@ describe('MessageProjectionPipeline', () => {
   it('removes projection middleware with its owning Cordis plugin scope', async () => {
     const ctx = new Context()
     const pipeline = new MessageProjectionPipeline(ctx)
-    const middleware = vi.fn(async (_input: MessageProjectionPlanInput, next: () => Promise<{
-      parts: Array<Record<string, never>>
-      grouped: boolean
-    }>) => {
-      const plan = await next()
-      return { ...plan, parts: [...plan.parts, {}] }
+    const middleware = vi.fn(async (input: MessageProjectionInput, next: () => ReturnType<typeof pipeline.project>) => {
+      input.draft.media = { _: 'messageMediaUnsupported' }
+      return next()
     })
     const owner = ctx.plugin((scope) => {
-      scope.on('bridge/message/project-plan', middleware)
+      scope.on('bridge/message/project', middleware)
     })
     await owner
 
-    await expect(pipeline.plan(planInput(), () => ({ parts: [{}], grouped: false })))
-      .resolves.toMatchObject({ parts: [{}, {}] })
+    const first = projectInput('update')
+    await expect(pipeline.project(first, () => ({ message: rendered(first), chats: [] })))
+      .resolves.toMatchObject({ message: { media: { _: 'messageMediaUnsupported' } } })
     expect(middleware).toHaveBeenCalledOnce()
 
     await owner.dispose()
 
-    await expect(pipeline.plan(planInput(), () => ({ parts: [{}], grouped: false })))
-      .resolves.toEqual({ parts: [{}], grouped: false })
+    const second = projectInput('update')
+    await expect(pipeline.project(second, () => ({ message: rendered(second), chats: [] })))
+      .resolves.toMatchObject({ message: { media: undefined } })
     expect(middleware).toHaveBeenCalledOnce()
+  })
+
+  it('bounds remembered transient media to 8192 entries and refreshes recency on overwrite', () => {
+    const pipeline = new MessageProjectionPipeline(new Context())
+    const media = (id: number): IMMedia => ({ id: `m-${id}`, kind: 'image' })
+    for (let i = 0; i < 8_192; i++) pipeline.rememberMedia(session, i, media(i), i)
+    // Refresh entry 0 so entry 1 becomes the oldest.
+    pipeline.rememberMedia(session, 0, media(0), 9_999)
+    pipeline.rememberMedia(session, 8_192, media(8_192), 8_192)
+    expect(pipeline.resolveMedia(session, 0)).toMatchObject({ media: { id: 'm-0' }, timestamp: 9_999 })
+    expect(pipeline.resolveMedia(session, 1)).toBeUndefined()
+    expect(pipeline.resolveMedia(session, 8_192)).toMatchObject({ media: { id: 'm-8192' } })
   })
 })

@@ -1910,6 +1910,7 @@ __metadata:
   peerDependencies:
     "@cordisjs/plugin-database": ^4.0.0
     "@cordisjs/plugin-server": ^1.6.0
+    "@cordisjs/plugin-timer": ^1.1.2
     cordis: ^4.0.0-rc.5
     cordis-webui-react: "workspace:*"
   languageName: unknown

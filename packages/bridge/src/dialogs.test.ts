@@ -12,7 +12,7 @@ import type { SystemPeerService } from './system-peer.js'
 import type {
   IMDialogPage, IMHistoryPage, IMMessage, IMMessageInput, IMPlatform, IMUser, PlatformSession,
 } from './platform.js'
-import { MessageProjectionPipeline } from './message-projection.js'
+import { MessageProjectionPipeline } from './projection/pipeline.js'
 import type { MessageStore } from './message-store.js'
 
 const session: PlatformSession = {

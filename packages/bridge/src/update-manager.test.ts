@@ -19,7 +19,7 @@ import {
 } from './reaction-rpc.js'
 import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
-import { MessageProjectionPipeline } from './message-projection.js'
+import { MessageProjectionPipeline } from './projection/pipeline.js'
 
 const session: PlatformSession = {
   platformSessionId: 'updates-session', platformId: 'updates-platform', userId: 'self',

@@ -8,7 +8,7 @@ import type { PlatformSessionRow } from './models.js'
 import { MessageStore, type DeleteResult, type IngestResult, type ReactionResult, type ReadResult } from './message-store.js'
 import { isLocalOnlyConversation, requestInboxConversation, requestInboxMessage } from './request-inbox.js'
 import type { ConversationMemberStore } from './conversation-members.js'
-import { jsonContains, jsonEquals } from './stable-json.js'
+import { jsonContains, jsonEquals } from './util/json.js'
 import type {
   IMConversation, IMDialog, IMDialogPage, IMEvent, IMHistoryPage, IMHistoryQuery, IMMessage,
   IMPlatform, PlatformSession,

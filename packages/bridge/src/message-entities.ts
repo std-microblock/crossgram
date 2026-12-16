@@ -8,6 +8,7 @@ const LINKIFIER = new LinkifyIt({ fuzzyLink: true, fuzzyEmail: false, tlds })
   .add('tg:', {
     validate: (text, offset, linkifier) => linkifier.testSchemaAt(text, 'http:', offset),
   })
+const HAS_PROTOCOL = /^(?:https?|ftp|tg):\/\//iu
 const AMBIGUOUS_FILE_EXTENSIONS = new Set([
   'apk', 'avi', 'doc', 'docx', 'exe', 'gif', 'gz', 'jpeg', 'jpg', 'm4a', 'm4v',
   'mkv', 'mov', 'mp3', 'mp4', 'pdf', 'png', 'ppt', 'pptx', 'rar', 'tar', 'txt',
@@ -19,6 +20,10 @@ interface EntityRange {
   length: number
 }
 
+interface ValidLinkMatch extends EntityRange {
+  url: string
+}
+
 /**
  * 为纯文本中的链接补充 Telegram `messageEntityUrl`。
  * 偏移与长度均按 UTF-16 码元计算，与 JS 字符串索引及 Telegram 实体字段一致。
@@ -28,21 +33,36 @@ export function withAutoLinkEntities(
   entities?: readonly tl.TypeMessageEntity[],
 ): tl.TypeMessageEntity[] | undefined {
   const output = entities ? [...entities] : []
-  const occupied: EntityRange[] = output.filter(validRange)
+  for (const { offset, length } of matchValidLinks(text, output)) {
+    output.push({ _: 'messageEntityUrl', offset, length })
+  }
+  output.sort((left, right) => left.offset - right.offset || right.length - left.length)
+  return output.length ? output : undefined
+}
 
+/**
+ * Every link the linkifier recognises in plain text, in reading order and with
+ * a scheme (`example.com` becomes `http://example.com`). Shares the exact same
+ * boundary trimming and filename rejection rules as {@link withAutoLinkEntities}.
+ */
+export function findTextUrls(text: string, entities?: readonly EntityRange[]): string[] {
+  return matchValidLinks(text, entities).map((match) => match.url)
+}
+
+function matchValidLinks(text: string, entities?: readonly EntityRange[]): ValidLinkMatch[] {
+  const occupied: EntityRange[] = entities ? entities.filter(validRange) : []
+  const matches: ValidLinkMatch[] = []
   for (const match of LINKIFIER.match(text) ?? []) {
     const offset = match.index
     const candidate = trimAtEntityBoundary(match.raw, offset, occupied)
-    if (!candidate || !validLink(candidate)) continue
-
+    const url = candidate ? validLinkUrl(candidate) : undefined
+    if (!url) continue
     const range = { offset, length: candidate.length }
     if (occupied.some((entity) => overlaps(range, entity))) continue
-    output.push({ _: 'messageEntityUrl', ...range })
     occupied.push(range)
+    matches.push({ ...range, url })
   }
-
-  output.sort((left, right) => left.offset - right.offset || right.length - left.length)
-  return output.length ? output : undefined
+  return matches
 }
 
 function trimAtEntityBoundary(candidate: string, offset: number, entities: readonly EntityRange[]): string {
@@ -54,18 +74,17 @@ function trimAtEntityBoundary(candidate: string, offset: number, entities: reado
   return candidate.slice(0, end)
 }
 
-function validLink(candidate: string): boolean {
+function validLinkUrl(candidate: string): string | undefined {
   try {
-    const hasProtocol = /^(?:https?|ftp|tg):\/\//iu.test(candidate)
-    if (!hasProtocol && isLikelyFileName(candidate)) return false
-    const value = hasProtocol
-      ? new URL(candidate)
-      : new URL(`http://${candidate}`)
-    if (!value.hostname) return false
-    if (value.port && Number(value.port) > 65_535) return false
-    return true
+    const hasProtocol = HAS_PROTOCOL.test(candidate)
+    if (!hasProtocol && isLikelyFileName(candidate)) return
+    const url = hasProtocol ? candidate : `http://${candidate}`
+    const value = new URL(url)
+    if (!value.hostname) return
+    if (value.port && Number(value.port) > 65_535) return
+    return url
   } catch {
-    return false
+    return
   }
 }
 
@@ -83,14 +102,4 @@ function validRange(range: EntityRange): boolean {
 
 function overlaps(left: EntityRange, right: EntityRange): boolean {
   return left.offset < right.offset + right.length && right.offset < left.offset + left.length
-}
-
-/**
- * Every link the linkifier recognises in plain text, in reading order and with
- * a scheme (`example.com` becomes `http://example.com`). Features which need
- * the URL itself — the link preview scraper — read it from here so the card and
- * the blue link always agree on what counts as a link.
- */
-export function findTextUrls(text: string): string[] {
-  return (LINKIFIER.match(text) ?? []).map((match) => match.url)
 }

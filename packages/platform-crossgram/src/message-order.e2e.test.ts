@@ -2832,7 +2832,7 @@ describe('QQNT unstorable text E2E', () => {
           entities: [{ type: 'mention', offset: 0, length: 6, userId: 'alice' }],
         }],
       })
-      expect(message.metadata).toMatchObject({ __mtprotoRelaySenderTitle: 're.mark' })
+      expect(message.senderTitle).toBe('re.mark')
       const [requestRow] = await ctx.database.get('mtproto_im_request', {
         platformSessionId: checkpointSession.platformSessionId, platformRequestId: 'unstorable-request',
       })

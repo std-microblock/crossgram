@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canonicalJson, jsonContains, jsonEquals } from './stable-json.js'
+import { canonicalJson, jsonContains, jsonEquals } from './util/json.js'
 
 describe('stable JSON comparisons', () => {
   it('ignores object key order, including nested payloads', () => {

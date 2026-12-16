@@ -28,10 +28,6 @@ function createVoiceHarness(signalingFailure?: Error) {
     async completeTelegramCaller() {
       return { state: 'media-active' as const, gA: publicValue(2), keyFingerprint: Long.ONE }
     },
-    prepareTelegramRecipient: vi.fn(async () => ({ state: 'ready' as const, gB: publicValue(3) })),
-    async completeTelegramRecipient() {
-      return { state: 'media-active' as const, keyFingerprint: Long.ONE }
-    },
     async discardCall() {},
     async sendSignalingData() {
       if (signalingFailure) throw signalingFailure
@@ -81,7 +77,7 @@ describe('VoiceRpc incoming calls', () => {
 
     const incompatible = createVoiceRpc()
     const rejected = await incompatible.receiveIncoming(session, 'remote', 'qq-incoming-incompatible')
-    if (rejected._ !== 'phoneCallRequested') throw new Error('expected requested call')
+    if (rejected?._ !== 'phoneCallRequested') throw new Error('expected requested call')
     const rejectedPeer = { _: 'inputPhoneCall' as const, id: rejected.id, accessHash: rejected.accessHash }
     await incompatible.received(session, { peer: rejectedPeer } as tl.phone.RawReceivedCallRequest)
     await expect(incompatible.accept(session, {
@@ -105,25 +101,18 @@ describe('VoiceRpc incoming calls', () => {
 })
 
 describe('VoiceRpc outgoing calls', () => {
-  it('rejects Telegram-originated requests before reserving a call or preparing the worker', async () => {
+  it('rejects Telegram-originated requests based on platform capability without preparing the worker', async () => {
     const { voice, calls, worker, store } = createVoiceHarness()
-    const request = vi.spyOn(calls, 'request')
 
-    await expect(voice.request(
-      { platformKind: 'qq' } as IMPlatform,
-      session,
-      {
-        userId: { _: 'inputUser', userId: 2, accessHash: Long.ONE }, randomId: 1,
-        gAHash: new Uint8Array(32).fill(1), protocol: workerProtocol, video: false,
-      } as tl.phone.RawRequestCallRequest,
-    )).rejects.toMatchObject({ code: 400, text: 'CALL_OUTGOING_UNSUPPORTED' })
+    await expect(voice.request({} as IMPlatform))
+      .rejects.toMatchObject({ code: 400, text: 'CALL_PLATFORM_UNSUPPORTED' })
+    await expect(voice.request({ voiceCalls: { control: vi.fn() } } as unknown as IMPlatform))
+      .rejects.toMatchObject({ code: 400, text: 'CALL_OUTGOING_UNSUPPORTED' })
 
     expect(calls.snapshot(session)).toBeUndefined()
-    expect(request).not.toHaveBeenCalled()
     expect(store.getUser).not.toHaveBeenCalled()
     expect(store.getUserByTlId).not.toHaveBeenCalled()
     expect(worker.prepareTelegramCaller).not.toHaveBeenCalled()
-    expect(worker.prepareTelegramRecipient).not.toHaveBeenCalled()
   })
 })
 

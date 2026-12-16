@@ -1,10 +1,12 @@
 import Long from 'long'
 import { describe, expect, it, vi } from 'vitest'
 import type { tl } from '@mtcute/core'
+import { CardThumbnailCache } from './card-thumbnail.js'
 import {
-  convertRichMessage, htmlBlocks, markdownBlocks, markdownRichMessage, parseInlineMarkdown, richTextContent,
+  convertRichMessage, htmlBlocks, makeTlArticleMedia, makeTlMarkdownArticle, markdownBlocks,
+  markdownRichMessage, mediaBlockId, parseInlineMarkdown, richTextContent,
   type RichMediaReference, type ResolvedRichMedia,
-} from './rich-message.js'
+} from './projection/tl-rich.js'
 
 function photo(id: number, caption?: tl.TypeRichText): tl.RawPageBlockPhoto {
   return {
@@ -469,5 +471,85 @@ describe('markdown and HTML articles', () => {
         { _: 'messageEntityCode', offset: 14, length: 4 },
       ],
     })
+  })
+
+  it('keeps earlier paragraph entity offsets intact when joining paragraphs', async () => {
+    const conversion = await convertRichMessage({
+      _: 'inputRichMessage',
+      blocks: [
+        { _: 'pageBlockParagraph', text: { _: 'textBold', text: { _: 'textPlain', text: 'First' } } },
+        { _: 'pageBlockParagraph', text: { _: 'textItalic', text: { _: 'textPlain', text: 'Second' } } },
+        { _: 'pageBlockParagraph', text: { _: 'textFixed', text: { _: 'textPlain', text: 'Third' } } },
+      ],
+    }, async () => undefined)
+
+    expect(conversion?.parts).toEqual([{
+      type: 'text',
+      text: 'First\n\nSecond\n\nThird',
+      entities: [
+        { _: 'messageEntityBold', offset: 0, length: 5 },
+        { _: 'messageEntityItalic', offset: 7, length: 6 },
+        { _: 'messageEntityCode', offset: 15, length: 5 },
+      ],
+    }])
+  })
+
+  it('emits each nested formatting entity only once in richTextContent', () => {
+    const nested = richTextContent({
+      _: 'textBold',
+      text: {
+        _: 'textConcat',
+        texts: [
+          { _: 'textPlain', text: 'a ' },
+          { _: 'textItalic', text: { _: 'textUnderline', text: { _: 'textPlain', text: 'bc' } } },
+          { _: 'textPlain', text: ' d' },
+        ],
+      },
+    })
+
+    expect(nested).toEqual({
+      text: 'a bc d',
+      entities: [
+        { _: 'messageEntityBold', offset: 0, length: 6 },
+        { _: 'messageEntityItalic', offset: 2, length: 2 },
+        { _: 'messageEntityUnderline', offset: 2, length: 2 },
+      ],
+    })
+  })
+
+  it('converts all inline markdown links on a single line', () => {
+    expect(parseInlineMarkdown('See [one](https://a.test) and [two](https://b.test)!')).toEqual({
+      text: 'See one and two!',
+      entities: [
+        { _: 'messageEntityTextUrl', offset: 4, length: 3, url: 'https://a.test' },
+        { _: 'messageEntityTextUrl', offset: 12, length: 3, url: 'https://b.test' },
+      ],
+    })
+  })
+
+  it('reports conversion errors via onError instead of silently swallowing them', () => {
+    const onError = vi.fn()
+    const boom = new Error('boom')
+    expect(markdownRichMessage('![x](https://a.test/x.png)', {
+      resolveImage: () => { throw boom },
+      onError,
+    })).toBeUndefined()
+    expect(onError).toHaveBeenCalledWith(boom)
+  })
+
+  it('projects markdown articles with an injected CardThumbnailCache and extracts mediaBlockId', () => {
+    const cache = new CardThumbnailCache()
+    const rich = makeTlMarkdownArticle({
+      id: 'md', senderId: 'bot', timestamp: 1,
+      content: { parts: [], richMarkdown: '![img #640px #480px](https://cdn.example.com/a.png)' },
+    }, 2, cache)
+    expect(rich?.photos).toHaveLength(1)
+    expect(rich?.photos[0]).toMatchObject({ _: 'photo', dcId: 2 })
+    expect(mediaBlockId(rich!.blocks[0]!)).toBe(rich!.photos[0]!.id.toString())
+    expect(mediaBlockId({ _: 'pageBlockDivider' })).toBeUndefined()
+    expect(makeTlArticleMedia({
+      id: 'plain', senderId: 'bot', timestamp: 1,
+      content: { parts: [{ type: 'text', text: 'not an article' }] },
+    }, [])).toBeUndefined()
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BoundedMap } from './bounded-map.js'
+import { BoundedMap } from './util/async.js'
 
 describe('BoundedMap', () => {
   it('rejects a limit that is neither a positive integer nor Infinity', () => {

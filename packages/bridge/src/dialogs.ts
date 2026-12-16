@@ -12,14 +12,13 @@ import {
   type IMProjectableMessage, type IMConversationMemberModeration, type JsonValue, type PlatformSession,
 } from './platform.js'
 import { qqMessageSequenceFromMetadata, qqReplySequenceFromMetadata } from './message-id.js'
-import { jsonEquals } from './stable-json.js'
+import { jsonEquals } from './util/json.js'
 import {
   MessageActionUnavailableError, PlatformMessageActions, messageRuleAllows,
   type MessageEditResult,
 } from './message-actions.js'
 import { isLocalOnlyConversation, isRequestInboxConversation } from './request-inbox.js'
-import { RecentPromiseCache } from './recent-promise-cache.js'
-import { BoundedMap } from './bounded-map.js'
+import { BoundedMap, RecentPromiseCache } from './util/async.js'
 import { makeUser } from './synthetic.js'
 import {
   toUser, type MessageStore, type ProjectedMessage, type SearchedMessage, type SearchPartIndexEntry,
@@ -36,8 +35,8 @@ import type { ReactionRpc } from './reaction-rpc.js'
 import type { TelegramResourceService } from './resource-provider.js'
 import { probeImageDimensions } from './image-dimensions.js'
 import { withAutoLinkEntities } from './message-entities.js'
-import { getCardThumbnailFile, makeCardThumbnailPhoto, storageFileType } from './card-thumbnail.js'
-import { getLinkPreviewPhotoFile, linkPreviewEditEventId, type LinkPreviewService } from './link-preview.js'
+import { CardThumbnailCache, storageFileType } from './card-thumbnail.js'
+import { linkPreviewEditEventId, type LinkPreviewService } from './link-preview.js'
 import type { DraftStore, StoredDraft } from './draft-store.js'
 import type { ScheduledMessage, ScheduledMessageStore } from './scheduled-messages.js'
 import { MUTE_FOREVER, type NotificationSettingsStore, type NotificationTarget } from './notification-settings.js'
@@ -48,10 +47,10 @@ import {
   decodeDialogFilterTitle, encodeDialogFilterTitle,
   type DialogFolderStore, type StoredDialogFilter,
 } from './dialog-folders.js'
-import type { MessageProjectionPipeline } from './message-projection.js'
+import type { MessageProjectionPipeline } from './projection/pipeline.js'
 import type { SendEchoes } from './send-echoes.js'
 import type { SpeechPipeline } from './speech.js'
-import { convertRichMessage, markdownRichMessage, type RichMediaReference, type ResolvedRichMedia } from './rich-message.js'
+import { convertRichMessage, markdownRichMessage, type RichMediaReference, type ResolvedRichMedia } from './projection/tl-rich.js'
 
 type GetDialogsRequest = tl.messages.RawGetDialogsRequest
 type GetPeerDialogsRequest = tl.messages.RawGetPeerDialogsRequest
@@ -303,6 +302,7 @@ export interface DialogRpcOptions {
   conversationMembers?: ConversationMemberStore
   /** Builds Telegram link previews for messages whose text carries a bare URL. */
   linkPreviews?: LinkPreviewService
+  cardThumbnails?: CardThumbnailCache
 }
 
 export class DialogRpc {
@@ -319,9 +319,9 @@ export class DialogRpc {
   private readonly _memoryMentionStates = new Map<string, Map<number, boolean>>()
   private _nextMessageId = 1
   private _pts = 1
-  private readonly _sentByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
-  private readonly _sentMediaByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
-  private readonly _forwardedByRandomId = new RecentPromiseCache<tl.TypeUpdates>(1_024)
+  private readonly _sentByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
+  private readonly _sentMediaByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
+  private readonly _forwardedByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
   private _selfId = 0
   private _selfUser?: IMUser
   private readonly _data?: PlatformDataService
@@ -378,6 +378,7 @@ export class DialogRpc {
   private readonly _onScheduledChange?: () => void
   private readonly _conversationMembers?: ConversationMemberStore
   private readonly _linkPreviews?: LinkPreviewService
+  private readonly _cardThumbnails: CardThumbnailCache
 
   constructor(
     private readonly _platform: IMPlatform<any>,
@@ -390,7 +391,7 @@ export class DialogRpc {
       onLocalEvent, authKeyId, onTrace, drafts, onDraftUpdate,
       notificationSettings, authenticatedSelfId, blockedPeers, dialogFolders,
       systemPeers, messageProjection, sendEchoes, scheduled, onScheduledChange,
-      conversationMembers, linkPreviews,
+      conversationMembers, linkPreviews, cardThumbnails,
     } = options
     this._uploads = uploads
     this._onTransferProgress = onTransferProgress
@@ -414,6 +415,7 @@ export class DialogRpc {
     this._onScheduledChange = onScheduledChange
     this._conversationMembers = conversationMembers
     this._linkPreviews = linkPreviews
+    this._cardThumbnails = cardThumbnails ?? new CardThumbnailCache()
     this._actions = new PlatformMessageActions(_platform, _session)
     // 有 `MessageStore` 时淘汰旧条目并由数据库兜底；无存储模式不可淘汰，避免重用已分配的 ID。
     const messageIndexLimit = store ? MAX_CACHED_MESSAGE_INDEX_ENTRIES : Number.POSITIVE_INFINITY
@@ -3389,8 +3391,8 @@ export class DialogRpc {
     }
     if (req.location._ === 'inputPhotoFileLocation') {
       // 合成照片有两种来源：QQ 卡片缩略图按需回源，链接预览缩略图来自本地缓存。
-      const thumbnail = await getCardThumbnailFile(req.location, offset, req.limit)
-        ?? await getLinkPreviewPhotoFile(req.location, offset, req.limit)
+      const thumbnail = await this._cardThumbnails.getFile(req.location, offset, req.limit)
+        ?? await this._linkPreviews?.getPhotoFile(req.location, offset, req.limit)
       if (thumbnail) return {
         _: 'upload.file', type: storageFileType(thumbnail.mimeType),
         mtime: Math.floor(Date.now() / 1000), bytes: thumbnail.bytes,
@@ -5570,13 +5572,13 @@ export class DialogRpc {
 
   private async _makeMessage(
     item: MaterializedMessage,
-  ): Promise<import('./message-projection.js').MessageProjectionResult> {
+  ): Promise<import('./projection/pipeline.js').MessageProjectionResult> {
     const source = this._blockedPeers?.filterMessageReactions(
       this._session.platformSessionId, item.source,
     ) ?? item.source
     const { tlId } = item
     const conversation = this._conversation(source.conversationId)
-    const draft: import('./message-projection.js').MessageProjectionDraft = {
+    const draft: import('./projection/pipeline.js').MessageProjectionDraft = {
       source,
       chats: [] as tl.TypeChat[],
     }
@@ -5600,7 +5602,7 @@ export class DialogRpc {
             return reaction._ === 'reactionCustomEmoji' ? reaction.documentId.toNumber() : undefined
           } : undefined,
         },
-      ) ?? makeTlMarkdownArticle(projectedSource, this._dcId)
+      ) ?? makeTlMarkdownArticle(projectedSource, this._dcId, this._cardThumbnails)
       return {
         message: projectTlMessage({
           platformSessionId: this._session.platformSessionId,
@@ -5625,7 +5627,7 @@ export class DialogRpc {
                     )
                   : this._stickers?.makeMessageMedia(sticker.sticker))
               : card?.type === 'card'
-                ? makeTlCardPreview(card.card, this._dcId)
+                ? makeTlCardPreview(card.card, this._dcId, this._cardThumbnails)
                 : linkPreview)),
           entities: draft.entities ?? (item.ordinal === 0 ? this._messageEntities(projectedSource) : undefined),
           reactions: projectedSource.reactionContext?.reactions.length
@@ -7350,6 +7352,7 @@ export function stableId(value: string): number {
 export function makeTlCardPreview(
   card: import('./platform.js').IMMessageCard,
   dcId = 1,
+  cardThumbnails?: CardThumbnailCache,
 ): tl.TypeMessageMedia {
   if (card.location) {
     return {
@@ -7380,7 +7383,7 @@ export function makeTlCardPreview(
       siteName: card.source || (card.kind === 'mini-app' ? 'QQ 小程序' : 'QQ'),
       title: card.title,
       description: card.description,
-      photo: makeCardThumbnailPhoto(card.thumbnailUrl, dcId),
+      photo: cardThumbnails?.makePhoto(card.thumbnailUrl, dcId),
     },
   }
 }
@@ -7812,11 +7815,12 @@ export interface TlArticleProjectionOptions {
 export function makeTlMarkdownArticle(
   source: IMProjectableMessage,
   dcId = 1,
+  cardThumbnails?: CardThumbnailCache,
 ): tl.RawRichMessage | undefined {
   const markdown = source.content.richMarkdown
   if (!markdown) return undefined
   return markdownRichMessage(markdown, {
-    resolveImage: (target, _alt, dimensions) => makeCardThumbnailPhoto(target, dcId, dimensions),
+    resolveImage: (target, _alt, dimensions) => cardThumbnails?.makePhoto(target, dcId, dimensions),
   })
 }
 

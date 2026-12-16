@@ -1,5 +1,5 @@
 import type { Database } from '@cordisjs/plugin-database'
-import { BoundedMap } from './bounded-map.js'
+import { BoundedMap } from './util/async.js'
 import type { MessageStore } from './message-store.js'
 import type { ActivePlatformSession, IMPlatformService } from './platform-manager.js'
 import {

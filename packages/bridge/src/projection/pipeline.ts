@@ -1,8 +1,9 @@
-import type { Context } from 'cordis'
+import { Service, type Context } from 'cordis'
 import type { tl } from '@mtcute/core'
 import type {
-  IMConversation, IMMedia, IMMessage, IMPlatform, IMProjectableMessage, PlatformSession,
-} from './platform.js'
+  IMConversation, IMMedia, IMPlatform, IMProjectableMessage, PlatformSession,
+} from '../platform.js'
+import { BoundedMap } from '../util/async.js'
 
 export interface MessageProjectionPartPlan {
   mediaPartIndex?: number
@@ -11,17 +12,6 @@ export interface MessageProjectionPartPlan {
 export interface MessageProjectionPlan {
   parts: MessageProjectionPartPlan[]
   grouped: boolean
-}
-
-export interface MessageProjectionPlanInput {
-  session: PlatformSession
-  target: {
-    peer?: tl.TypePeer
-    conversation?: IMConversation
-    title?: string
-  }
-  source: IMProjectableMessage
-  allocation: 'live' | 'history' | 'bundle'
 }
 
 export interface MessageProjectionDraft {
@@ -53,29 +43,19 @@ export interface MessageProjectionResult {
   chats: tl.TypeChat[]
 }
 
-export class MessageProjectionPipeline {
-  private readonly _media = new Map<string, { media: IMMedia, timestamp: number }>()
+export class MessageProjectionPipeline extends Service {
+  private readonly _media = new BoundedMap<string, { media: IMMedia, timestamp: number }>(8_192)
 
-  constructor(private readonly _ctx: Context) {}
-
-  plan(
-    input: MessageProjectionPlanInput,
-    fallback: () => MessageProjectionPlan | Promise<MessageProjectionPlan>,
-  ): Promise<MessageProjectionPlan> {
-    return Promise.resolve(this._ctx.waterfall(
-      this._ctx,
-      'bridge/message/project-plan',
-      input,
-      fallback,
-    ))
+  constructor(ctx: Context) {
+    super(ctx, 'messageProjection')
   }
 
   project(
     input: MessageProjectionInput,
     fallback: () => MessageProjectionResult | Promise<MessageProjectionResult>,
   ): Promise<MessageProjectionResult> {
-    return Promise.resolve(this._ctx.waterfall(
-      this._ctx,
+    return Promise.resolve(this.ctx.waterfall(
+      this.ctx,
       'bridge/message/project',
       input,
       fallback,
@@ -88,10 +68,7 @@ export class MessageProjectionPipeline {
     media: IMMedia,
     timestamp: number,
   ): void {
-    const key = `${session.platformSessionId}\u0000${id}`
-    this._media.delete(key)
-    this._media.set(key, { media, timestamp })
-    while (this._media.size > 8_192) this._media.delete(this._media.keys().next().value!)
+    this._media.set(`${session.platformSessionId}\u0000${id}`, { media, timestamp })
   }
 
   resolveMedia(

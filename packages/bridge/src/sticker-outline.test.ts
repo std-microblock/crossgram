@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  decodeTelegramStickerPath, encodeTelegramStickerPath, telegramStickerPlaceholder,
-  traceTelegramStickerOutline,
-} from './sticker-outline.js'
+import { decodeTelegramStickerPath, telegramStickerPlaceholder } from './sticker-outline.js'
 
 describe('Telegram sticker outlines', () => {
   it('encodes a rounded dimension-aware placeholder clients can decode', () => {
@@ -27,7 +24,7 @@ describe('Telegram sticker outlines', () => {
   })
 
   it('rejects quadratic placeholder paths that shipped before the frame fix', () => {
-    const quadratic = encodeTelegramStickerPath(
+    const quadratic = encodePath(
       '61,0H451Q512,0,512,61V451Q512,512,451,512H61Q0,512,0,451V61Q0,0,61,0',
     )
 
@@ -37,34 +34,16 @@ describe('Telegram sticker outlines', () => {
   })
 
   it('rejects paths without a drawing segment or with malformed numbers', () => {
-    expect(decodeTelegramStickerPath(encodeTelegramStickerPath('12,0'))).toBeUndefined()
-    expect(decodeTelegramStickerPath(encodeTelegramStickerPath('0,0H'))).toBeUndefined()
+    expect(decodeTelegramStickerPath(encodePath('12,0'))).toBeUndefined()
+    expect(decodeTelegramStickerPath(encodePath('0,0H'))).toBeUndefined()
     expect(decodeTelegramStickerPath(new Uint8Array())).toBeUndefined()
   })
-
-  it('traces transparent first-frame edges and scales them to document dimensions', () => {
-    const alpha = new Uint8Array([
-      0, 0, 0, 0, 0, 0,
-      0, 0, 255, 255, 0, 0,
-      0, 255, 255, 255, 255, 0,
-      255, 255, 255, 255, 255, 255,
-      0, 255, 255, 255, 255, 0,
-      0, 0, 255, 255, 0, 0,
-    ])
-
-    const outline = traceTelegramStickerOutline(alpha, 6, 6, 60, 120)
-
-    expect(outline).toBeInstanceOf(Uint8Array)
-    expect(expand(outline!)).toBe(
-      'M20,20L0,60L20,100L20,120L40,120L40,100L60,60L40,20z',
-    )
-    expect(pathBounds(outline!)).toEqual({ left: 0, top: 20, right: 60, bottom: 120 })
-  })
-
-  it('returns no traced outline for a fully transparent frame', () => {
-    expect(traceTelegramStickerOutline(new Uint8Array(16), 4, 4)).toBeUndefined()
-  })
 })
+
+function encodePath(path: string): Uint8Array {
+  const characters = 'AACAAAAHAAALMAAAQASTAVAAAZaacaaaahaaalmaaaqastava.az0123456789-,'
+  return Uint8Array.from(path, (ch) => 192 + characters.lastIndexOf(ch))
+}
 
 /** Mirrors `Images::ExpandPathInlineBytes` from every Telegram client. */
 function expand(bytes: Uint8Array): string {
