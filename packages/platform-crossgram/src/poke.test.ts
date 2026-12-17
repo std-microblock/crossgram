@@ -35,12 +35,12 @@ const notice: WireMessage = {
 }
 
 describe('QQNT poke client', () => {
-  it('posts a poke burst once the bridge reports protocol 33', async () => {
+  it('posts a poke burst to the bridge endpoint', async () => {
     const requests: Array<{ url: string, method?: string, body: unknown }> = []
     const client = new QQNTClient({
       endpoint: 'http://bridge.invalid/v1',
       token: 'secret',
-      fetch: bridgeFetch(33, requests),
+      fetch: bridgeFetch(36, requests),
     })
 
     const result = await client.sendPoke('group uid', 'member-uid', 2)
@@ -53,17 +53,6 @@ describe('QQNT poke client', () => {
     expect(result.message?.id).toBe('poke-notice')
   })
 
-  it('refuses to poke a bridge that predates protocol 33', async () => {
-    const requests: Array<{ url: string, method?: string, body: unknown }> = []
-    const client = new QQNTClient({
-      endpoint: 'http://bridge.invalid/v1',
-      fetch: bridgeFetch(32, requests),
-    })
-
-    await expect(client.sendPoke('group-uid', 'member-uid', 1))
-      .rejects.toThrow('QQNT bridge protocol 33 is required for pokes')
-    expect(requests).toEqual([])
-  })
 })
 
 describe('QQNT poke platform mapping', () => {

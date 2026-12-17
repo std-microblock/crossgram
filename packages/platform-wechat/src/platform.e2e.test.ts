@@ -170,7 +170,7 @@ describe('ComWeChatPlatform local transport e2e', () => {
     await waitFor(() => warnings.length > 0)
 
     expect(fake.requests).toContainEqual({ path: '/api/?type=10', type: '10', body: {} })
-    expect(warnings).toContain('ComWeChat callback unhook failed: ComWeChat request type 10 returned HTTP 503')
+    expect(warnings).toContain('ComWeChat callback unhook failed: ComWeChat request type 10 returned HTTP 503: {"msg":"ok"}')
     await expect(open(callbackPort)).rejects.toMatchObject({ code: 'ECONNREFUSED' })
   })
 

@@ -148,6 +148,41 @@ describe('buildSendPlan', () => {
     expect(plan.map((item) => item.kind)).toEqual(['text', 'image', 'file', 'text'])
   })
 
+  it('preserves mentions alongside styled entities in post messages and mixed text parts', () => {
+    const plan = buildSendPlan({
+      parts: [
+        {
+          type: 'text',
+          text: '你好 @张三 请看 加粗',
+          entities: [
+            { type: 'mention', offset: 3, length: 3, userId: 'ou_alice' },
+            { type: 'bold', offset: 10, length: 2 },
+          ],
+        },
+        {
+          type: 'text',
+          text: '以及 @李四',
+          entities: [{ type: 'mention', offset: 3, length: 3, userId: 'ou_bob' }],
+        },
+      ],
+    } as IMMessageInput)
+    expect(plan).toHaveLength(1)
+    expect(plan[0]!.kind).toBe('post')
+    const post = JSON.parse((plan[0] as { content: string }).content) as { content: unknown[][] }
+    expect(post.content).toEqual([
+      [
+        { tag: 'text', text: '你好 ' },
+        { tag: 'at', user_id: 'ou_alice', user_name: '张三' },
+        { tag: 'text', text: ' 请看 ' },
+        { tag: 'text', text: '加粗', style: { bold: [0, 2] } },
+      ],
+      [
+        { tag: 'text', text: '以及 ' },
+        { tag: 'at', user_id: 'ou_bob', user_name: '李四' },
+      ],
+    ])
+  })
+
   it('rejects sticker parts', () => {
     expect(() => buildSendPlan({
       parts: [{ type: 'sticker', sticker: {} as never }],

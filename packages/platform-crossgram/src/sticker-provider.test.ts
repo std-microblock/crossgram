@@ -77,7 +77,7 @@ describe('QQStickerProvider saved stickers', () => {
         ],
       })),
     }
-    const provider = new QQStickerProvider(client as never, 'qq:stickers', undefined, undefined, 'qq/primary')
+    const provider = new QQStickerProvider(client as never, 'qq:stickers', undefined, 'qq/primary')
 
     await expect(provider.listPacks(context)).resolves.toMatchObject({
       packs: [
@@ -101,7 +101,7 @@ describe('QQStickerProvider saved stickers', () => {
       stickerSource: vi.fn(() => ({ async *stream() { yield new Uint8Array([1, 2, 3]) } })),
     }
     const logger = { warn: vi.fn() }
-    const provider = new QQStickerProvider(client as never, 'qq:stickers', undefined, logger)
+    const provider = new QQStickerProvider(client as never, 'qq:stickers', logger)
 
     await expect(provider.listSavedStickers(context)).resolves.toMatchObject({
       nextCursor: 'next-page',
@@ -127,7 +127,7 @@ describe('QQStickerProvider saved stickers', () => {
       stickerSource: vi.fn(() => ({ async *stream() { yield new Uint8Array([1, 2, 3]) } })),
     }
     const logger = { warn: vi.fn() }
-    const provider = new QQStickerProvider(client as never, 'qq:stickers', undefined, logger)
+    const provider = new QQStickerProvider(client as never, 'qq:stickers', logger)
 
     await expect(provider.getPack(context, 'qq-favorites')).resolves.toMatchObject({
       packId: 'qq-favorites', count: 3,

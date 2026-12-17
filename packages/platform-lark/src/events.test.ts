@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from 'vitest'
 import { LarkEventPump } from './events.js'
 
-const { wsClientOptions } = vi.hoisted(() => ({
+const { wsClientOptions, proxyClosed } = vi.hoisted(() => ({
   wsClientOptions: [] as Array<Record<string, unknown>>,
+  proxyClosed: vi.fn(async () => {}),
+}))
+
+vi.mock('undici', () => ({
+  fetch: vi.fn(),
+  ProxyAgent: class {
+    close = proxyClosed
+  },
 }))
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
@@ -35,5 +43,21 @@ describe('LarkEventPump', () => {
     await pump.start()
     expect(wsClientOptions.at(-1)!.handshakeTimeoutMs).toBe(15_000)
     await pump.close()
+  })
+
+  it('closes the undici ProxyAgent when the event pump closes', async () => {
+    proxyClosed.mockClear()
+    const pump = new LarkEventPump({
+      onMessage: async () => {},
+      onRecalled: async () => {},
+    }, {
+      appId: 'cli_test',
+      appSecret: 'secret',
+      baseUrl: 'https://open.feishu.cn',
+      proxy: 'http://127.0.0.1:7890',
+    })
+    await pump.start()
+    await pump.close()
+    expect(proxyClosed).toHaveBeenCalledOnce()
   })
 })

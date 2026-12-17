@@ -35,7 +35,7 @@ describe('QQNT readiness retry E2E', () => {
       statusRequests++
       kernelReady = statusRequests >= 2
       response.setHeader('content-type', 'application/json')
-      response.end(JSON.stringify({ protocolVersion: 22, ready: kernelReady, selfUin: '10000' }))
+      response.end(JSON.stringify({ protocolVersion: 36, ready: kernelReady, selfUin: '10000' }))
     })
     server.on('upgrade', (request, socket, head) => {
       if (!kernelReady) {

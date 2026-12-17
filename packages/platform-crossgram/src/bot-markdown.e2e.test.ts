@@ -6,6 +6,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Long from 'long'
 import type { tl } from '@mtcute/core'
+import { CardThumbnailCache } from '../../bridge/src/card-thumbnail.js'
 import { DialogRpc } from '../../bridge/src/rpc/index.js'
 import { MessageStore } from '../../bridge/src/message-store.js'
 import { defineModels } from '../../bridge/src/models.js'
@@ -141,7 +142,9 @@ describe('QQNT bot markdown E2E', () => {
     const msgId = menuProjection.projection[0]!.tlMessageId
     expect(otherProjection.projection[0]!.tlMessageId).toBe(msgId)
 
-    const rpc = new DialogRpc(platform, session, store)
+    const rpc = new DialogRpc(platform, session, store, {
+      cardThumbnails: new CardThumbnailCache({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    })
     const menuPeer = { _: 'inputPeerChannel' as const, channelId: rpc.peerTlId('menu-group'), accessHash: Long.ZERO }
     const otherPeer = { _: 'inputPeerChannel' as const, channelId: rpc.peerTlId('other-group'), accessHash: Long.ZERO }
     let users: tl.TypeUser[] = []
@@ -245,7 +248,9 @@ describe('QQNT bot markdown E2E', () => {
     const [reply] = (await platform.getHistory(session, conversation)).messages
     await store.ingest(session, conversation, reply!, { allocation: 'history' })
 
-    const rpc = new DialogRpc(platform, session, store)
+    const rpc = new DialogRpc(platform, session, store, {
+      cardThumbnails: new CardThumbnailCache({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    })
     const peer = { _: 'inputPeerChannel' as const, channelId: rpc.peerTlId('reply-group'), accessHash: Long.ZERO }
     const result = await rpc.getHistory({
       _: 'messages.getHistory', peer: peer as tl.TypeInputPeer, offsetId: 0, offsetDate: 0,
@@ -351,7 +356,9 @@ describe('QQNT bot markdown E2E', () => {
     const [message] = (await platform.getHistory(session, conversation)).messages
     await store.ingest(session, conversation, message!, { allocation: 'history' })
 
-    const rpc = new DialogRpc(platform, session, store)
+    const rpc = new DialogRpc(platform, session, store, {
+      cardThumbnails: new CardThumbnailCache({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    })
     const peer = { _: 'inputPeerChannel' as const, channelId: rpc.peerTlId('doc-group'), accessHash: Long.ZERO }
     const result = await rpc.getHistory({
       _: 'messages.getHistory', peer: peer as tl.TypeInputPeer, offsetId: 0, offsetDate: 0,
@@ -471,7 +478,9 @@ describe('QQNT bot markdown E2E', () => {
     const [message] = (await platform.getHistory(session, conversation)).messages
     await store.ingest(session, conversation, message!, { allocation: 'history' })
 
-    const rpc = new DialogRpc(platform, session, store)
+    const rpc = new DialogRpc(platform, session, store, {
+      cardThumbnails: new CardThumbnailCache({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    })
     const peer = { _: 'inputPeerChannel' as const, channelId: rpc.peerTlId('img-group'), accessHash: Long.ZERO }
     const result = await rpc.getHistory({
       _: 'messages.getHistory', peer: peer as tl.TypeInputPeer, offsetId: 0, offsetDate: 0,

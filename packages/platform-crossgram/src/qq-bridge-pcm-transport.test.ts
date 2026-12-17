@@ -452,6 +452,20 @@ describeUnix('QQ Bridge PCM transport', () => {
     await expect(socketClosed.promise).resolves.toBeUndefined()
   })
 
+  it('accepts a READY frame split across its 5-byte header and 1-byte version payload', async () => {
+    const ready = frame(0x80, Uint8Array.of(1))
+    const server = await unixServer((socket) => {
+      readFrames(socket, () => {
+        socket.write(ready.subarray(0, 5), () => {
+          setImmediate(() => socket.write(ready.subarray(5)))
+        })
+      })
+    })
+    servers.push(server)
+    const connection = await new QQBridgePcmTransport(server.socketPath).connect(options())
+    await connection.close()
+  })
+
   it('rejects malformed downlink frames and terminates close/receive waiters', async () => {
     const server = await unixServer((socket) => {
       readFrames(socket, () => socket.write(Buffer.concat([

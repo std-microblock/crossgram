@@ -1,6 +1,6 @@
 import type { Context } from 'cordis'
 import z from 'schemastery'
-import { resolvePlatformPluginId } from '@mtproto-relay/bridge'
+import { resolvePlatformPluginId, type Unsubscribe } from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import { SatoriPlatform } from './platform.js'
@@ -20,15 +20,31 @@ export const inject = ['http', 'imPlatform', 'satori']
 export function apply(ctx: Context, config: Config = {}): void {
   const id = resolvePlatformPluginId(ctx, 'satori')
   const platform = new SatoriPlatform(ctx, config.bot)
-  let registered = false
-  const register = () => {
-    if (registered || !platform.bot) return
-    ctx.imPlatform.register(platform, id)
-    registered = true
+  let unregister: Unsubscribe | undefined
+  let activeSid: string | undefined
+  const detach = () => {
+    const dispose = unregister
+    unregister = undefined
+    activeSid = undefined
+    platform.clearCache()
+    void dispose?.()
   }
-  register()
-  ctx.on('login-added', register)
-  ctx.on('login-updated', register)
+  const sync = (removedSid?: string) => {
+    const bot = platform.bot
+    if (!bot || bot.sid === removedSid) {
+      if (unregister) detach()
+      return
+    }
+    if (activeSid && activeSid !== bot.sid) detach()
+    if (!unregister) {
+      activeSid = bot.sid
+      unregister = ctx.imPlatform.register(platform, id)
+    }
+  }
+  sync()
+  ctx.on('login-added', () => sync())
+  ctx.on('login-updated', () => sync())
+  ctx.on('login-removed', (session) => sync(session.bot?.sid))
 }
 
 export * from './convert.js'

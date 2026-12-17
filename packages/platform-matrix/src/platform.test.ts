@@ -245,6 +245,24 @@ describe('MatrixPlatform', () => {
     expect(events[3]).toMatchObject({ messageIds: ['$old'] })
     expect(events[4]).toMatchObject({ upToMessageId: '$new' })
   })
+
+  it('aborts active subscriptions on stop and closes cleanly', async () => {
+    let sync = 0
+    let activeSignal: AbortSignal | null | undefined
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      if (++sync === 1) return json({ next_batch: 's0', rooms: { join: {} } })
+      activeSignal = init?.signal
+      return pendingUntilAbort(init?.signal)
+    })
+    const platform = createPlatform(fetch, { userId: '@me:example.org', syncTimeoutMs: 10_000 })
+    const unsubscribe = await platform.subscribe(session, () => {})
+    await vi.waitFor(() => expect(activeSignal).toBeDefined())
+
+    await platform.stop()
+    expect(activeSignal?.aborted).toBe(true)
+    await expect(unsubscribe()).resolves.toBeUndefined()
+    await expect(platform.subscribe(session, () => {})).rejects.toThrow('Matrix platform has stopped')
+  })
 })
 
 function createPlatform(fetch: typeof globalThis.fetch, extra: Record<string, unknown> = {}) {

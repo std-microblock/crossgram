@@ -4,12 +4,32 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
-  "cordis": {},
+  "cordis": {
+    "service": {
+      "required": [
+        "imPlatform"
+      ],
+      "optional": [
+        "database",
+        "model",
+        "server"
+      ]
+    }
+  },
   "peerDependencies": {
+    "@cordisjs/plugin-database": "^4.0.0",
+    "@cordisjs/plugin-server": "^1.6.0",
     "cordis": "^4.0.0-rc.5"
   },
+  "peerDependenciesMeta": {
+    "@cordisjs/plugin-database": {
+      "optional": true
+    },
+    "@cordisjs/plugin-server": {
+      "optional": true
+    }
+  },
   "dependencies": {
-    "@cordisjs/plugin-database": "^4.0.0",
     "@larksuiteoapi/node-sdk": "^1.76.0",
     "@mtproto-relay/bridge": "workspace:*",
     "https-proxy-agent": "^9.1.0",

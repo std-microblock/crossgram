@@ -5,7 +5,6 @@ import {
   type QQVoiceMediaConnectOptions, type QQVoiceMediaConnection, type QQVoiceMediaTransport,
   type QQVoicePcmFrame, type QQVoiceMediaStartOptions,
 } from './voice-media.js'
-import { Context } from 'cordis'
 
 const frame = (value: number): QQVoicePcmFrame => ({
   format: QQ_VOICE_PCM_FORMAT,
@@ -69,7 +68,7 @@ class InMemoryTransport implements QQVoiceMediaTransport, QQVoiceMediaConnection
 }
 
 function voiceMedia(): QQVoiceMedia {
-  return new QQVoiceMedia(new Context())
+  return new QQVoiceMedia()
 }
 
 describe('QQ voice PCM media service', () => {

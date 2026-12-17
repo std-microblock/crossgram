@@ -137,8 +137,11 @@ describe('prepared Telegram-to-QQ Highway streaming E2E', () => {
     expect(sentBody).toEqual(Buffer.alloc(0))
     expect(sentManifest).toMatchObject({
       conversationId: '2:group',
-      media: [{ kind: 'file', name: 'streamed.bin', ...hashes }],
-      uploadedMedia: [{ kind: 'file', fileUuid: 'prepared-file', exists: false, commandId: 95 }],
+      parts: [{
+        type: 'media',
+        media: { kind: 'file', name: 'streamed.bin', ...hashes },
+        prepared: { kind: 'file', fileUuid: 'prepared-file', exists: false, commandId: 95 },
+      }],
     })
   })
 })

@@ -142,8 +142,8 @@ describe('QQ Saved Messages E2E', () => {
       if (url === '/v1/messages' && request.method === 'POST') {
         const manifest = JSON.parse(Buffer.from(
           String(request.headers['x-qqnt-manifest']), 'base64url',
-        ).toString('utf8')) as { conversationId: string, text?: string }
-        expect(manifest).toMatchObject({ conversationId: physicalId, text: 'new saved item' })
+        ).toString('utf8')) as { conversationId: string, parts?: Array<{ type: string, text?: string }> }
+        expect(manifest).toMatchObject({ conversationId: physicalId, parts: [{ type: 'text', text: 'new saved item' }] })
         for await (const _chunk of request) { /* drain body */ }
         response.end(JSON.stringify({
           id: 'saved-2', conversationId: physicalId, senderId: 'self', timestamp: 2, outgoing: true,

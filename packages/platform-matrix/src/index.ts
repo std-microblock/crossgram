@@ -1,18 +1,20 @@
-import type { Context } from 'cordis'
+import type { Context, Logger } from 'cordis'
+import { setTimeout as delay } from 'node:timers/promises'
 import z from 'schemastery'
+import {
+  clampLimit, formatError, isPlainObject, resolvePlatformPluginId, slicePage, streamResponseSlice, unixNow,
+  type IMConversation, type IMConversationMember, type IMConversationMemberPage, type IMConversationRef,
+  type IMDialog, type IMDialogPage, type IMDownloadOptions, type IMEvent, type IMHistoryPage, type IMHistoryQuery,
+  type IMMedia, type IMMessage, type IMMessageInput, type IMMessageTarget, type IMPageQuery, type IMPlatform,
+  type IMReadTarget, type IMTransferOptions, type IMUser, type PlatformCapabilities, type PlatformSession,
+  type Unsubscribe,
+} from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
+import { MatrixClient, MatrixHttpError, type MatrixClientOptions } from './client.js'
 import type {
-  IMConversation, IMConversationMember, IMConversationMemberPage, IMConversationRef, IMDialog,
-  IMDialogPage, IMDownloadOptions, IMEvent, IMHistoryPage, IMHistoryQuery, IMMedia,
-  IMMessage, IMMessageInput, IMMessageTarget, IMPageQuery, IMPlatform, IMReadTarget,
-  IMTransferOptions, IMUser, PlatformCapabilities, PlatformSession, Unsubscribe,
-} from '@mtproto-relay/bridge'
-import { resolvePlatformPluginId } from '@mtproto-relay/bridge'
-import { MatrixClient, type MatrixClientOptions } from './client.js'
-import type {
-  MatrixDirectAccountData, MatrixEvent, MatrixJoinedRoom, MatrixMediaLocator, MatrixRoomMemberContent,
-  MatrixRoomMessageContent, MatrixSyncResponse,
+  MatrixDirectAccountData, MatrixEvent, MatrixJoinedRoom, MatrixMediaLocator, MatrixProfile,
+  MatrixRoomMemberContent, MatrixRoomMessageContent, MatrixSyncResponse,
 } from './types.js'
 
 export interface Config {
@@ -34,19 +36,25 @@ export const Config = z.object({
   proxy: z.string().role('secret'),
   syncTimeoutMs: z.natural().min(1).default(30_000),
   requestTimeoutMs: z.natural().min(1).default(30_000),
-}).i18n({
-  'en-US': enUS,
-  'zh-CN': zhCN,
-})
+}).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-matrix'
 export const inject = ['imPlatform']
 
+const MEDIA_MSGTYPES = new Set(['m.image', 'm.file', 'm.audio', 'm.video'])
+
 export function apply(ctx: Context, config: Config): void {
   const id = resolvePlatformPluginId(ctx, 'matrix')
-  const platform = new MatrixPlatform(config, ctx.logger('platform-matrix'))
-  ctx.imPlatform.register(platform, id)
-  ctx.effect(() => () => platform.stop())
+  ctx.effect(() => {
+    const platform = new MatrixPlatform(config, ctx.logger('platform-matrix'))
+    try {
+      const unregister = ctx.imPlatform.register(platform, id)
+      return async () => { try { await unregister() } finally { await platform.stop() } }
+    } catch (error) {
+      void platform.stop().catch(() => {})
+      throw error
+    }
+  }, `platform-matrix(${id})`)
 }
 
 export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
@@ -54,14 +62,7 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   readonly capabilities: PlatformCapabilities = {
     history: true,
     readState: { markRead: true, events: true },
-    send: {
-      text: true,
-      images: true,
-      files: true,
-      mixed: true,
-      maxTextLength: 60_000,
-      maxMedia: 10,
-    },
+    send: { text: true, images: true, files: true, mixed: true, maxTextLength: 60_000, maxMedia: 10 },
     conversations: { groups: true, channels: true, subchannels: false },
     members: { list: true, administrators: true, permissions: true },
     avatars: { users: true, conversations: true },
@@ -75,63 +76,73 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   readonly client: MatrixClient
   private readonly configuredUserId?: string
   private readonly syncTimeoutMs: number
-  private readonly logger?: MatrixLogger
-  private accountUserId?: string
   private readonly roomState = new Map<string, Map<string, MatrixEvent>>()
-  private readonly conversations = new Map<string, IMConversation<MatrixMediaLocator>>()
   private readonly directRoomIds = new Set<string>()
+  private readonly subscriptions = new Map<AbortController, Promise<void>>()
+  private accountUserId?: string
+  private stopped = false
 
-  constructor(config: Config, logger?: MatrixLogger) {
+  constructor(config: Config, private readonly logger?: Logger) {
     this.client = new MatrixClient(config satisfies MatrixClientOptions)
     this.configuredUserId = config.userId
     this.syncTimeoutMs = config.syncTimeoutMs ?? 30_000
-    this.logger = logger
   }
 
   async stop(): Promise<void> {
+    this.stopped = true
+    const running = [...this.subscriptions.values()]
+    for (const controller of this.subscriptions.keys()) controller.abort()
+    this.subscriptions.clear()
+    await Promise.allSettled(running)
     await this.client.close()
   }
 
   async getAccount() {
     const userId = await this.getAccountUserId()
-    const profile = await this.client.getProfile(userId).catch(() => ({}))
-    return {
-      credentials: {},
-      user: this.mapUser(userId, profile),
-    }
+    return { credentials: {}, user: mapUser(userId, await this.fetchProfile(userId, {})) }
   }
 
   async subscribe(
     _session: PlatformSession,
     handler: (event: IMEvent<MatrixMediaLocator>) => void | Promise<void>,
   ): Promise<Unsubscribe> {
+    if (this.stopped) throw new Error('Matrix platform has stopped')
     const userId = await this.getAccountUserId()
+    if (this.stopped) throw new Error('Matrix platform has stopped')
     const controller = new AbortController()
-    const initial = await this.client.sync({ timeout: 0, fullState: true, signal: controller.signal })
+    this.subscriptions.set(controller, Promise.resolve())
+    let initial: MatrixSyncResponse
+    try {
+      initial = await this.client.sync({ timeout: 0, fullState: true, signal: controller.signal })
+    } catch (error) {
+      this.subscriptions.delete(controller)
+      throw error
+    }
+    if (controller.signal.aborted || this.stopped) {
+      this.subscriptions.delete(controller)
+      throw controller.signal.reason ?? new Error('Matrix platform has stopped')
+    }
     this.ingestAccountData(initial)
     for (const [roomId, room] of Object.entries(initial.rooms?.join ?? {})) {
       this.ingestState(roomId, room.state?.events ?? [])
-      this.updateConversation(roomId, room)
     }
     let since = initial.next_batch
     const running = (async () => {
       while (!controller.signal.aborted) {
         try {
-          const response = await this.client.sync({
-            since,
-            timeout: this.syncTimeoutMs,
-            signal: controller.signal,
-          })
+          const response = await this.client.sync({ since, timeout: this.syncTimeoutMs, signal: controller.signal })
           since = response.next_batch
           await this.dispatchSync(response, userId, handler)
         } catch (error) {
           if (controller.signal.aborted) return
-          this.logger?.warn('Matrix sync failed: %s', formatError(error))
-          await abortableDelay(1_000, controller.signal)
+          this.logger?.warn('Matrix sync failed: %s', formatError(error, true))
+          await delay(1_000, undefined, { signal: controller.signal }).catch(() => undefined)
         }
       }
-    })()
+    })().finally(() => { this.subscriptions.delete(controller) })
+    this.subscriptions.set(controller, running)
     return async () => {
+      this.subscriptions.delete(controller)
       controller.abort()
       await running
     }
@@ -144,25 +155,18 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     const dialogs: IMDialog<MatrixMediaLocator>[] = []
     for (const [roomId, room] of Object.entries(response.rooms?.join ?? {})) {
       this.ingestState(roomId, room.state?.events ?? [])
-      const conversation = this.updateConversation(roomId, room)
       const lastMessage = [...(room.timeline?.events ?? [])].reverse()
         .map((event) => this.mapTimelineMessage(roomId, event))
         .find((message): message is IMMessage<MatrixMediaLocator> => Boolean(message))
       dialogs.push({
-        conversation,
+        conversation: this.buildConversation(roomId, room),
         unreadCount: room.unread_notifications?.notification_count ?? 0,
         lastMessage,
       })
     }
     dialogs.sort((left, right) => (right.lastMessage?.timestamp ?? 0) - (left.lastMessage?.timestamp ?? 0))
-    const start = pageStart(dialogs, query)
-    const limit = clampLimit(query.limit)
-    const page = dialogs.slice(start, start + limit)
-    return {
-      dialogs: page,
-      total: dialogs.length,
-      nextCursor: start + page.length < dialogs.length ? String(start + page.length) : undefined,
-    }
+    const page = slicePage(dialogs, (dialog) => dialog.conversation.id, query)
+    return { dialogs: page.items, total: page.total, nextCursor: page.nextCursor }
   }
 
   async getHistory(
@@ -171,14 +175,13 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     query: IMHistoryQuery = {},
   ): Promise<IMHistoryPage<MatrixMediaLocator>> {
     let from = query.cursor
-    if (!from && (query.before?.id || query.after?.id)) {
-      const context = await this.client.getEventContext(conversation.id, query.before?.id ?? query.after!.id)
+    const anchor = query.before?.id ?? query.after?.id
+    if (!from && anchor) {
+      const context = await this.client.getEventContext(conversation.id, anchor)
       from = query.after ? context.end : context.start
     }
     const response = await this.client.getMessages(conversation.id, {
-      from,
-      dir: query.after ? 'f' : 'b',
-      limit: clampLimit(query.limit),
+      from, dir: query.after ? 'f' : 'b', limit: clampLimit(query.limit),
     })
     this.ingestState(conversation.id, response.state ?? [])
     return {
@@ -195,8 +198,7 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     conversation: IMConversationRef,
     messageId: string,
   ): Promise<IMMessage<MatrixMediaLocator> | null> {
-    const event = await this.client.getEvent(conversation.id, messageId)
-    return this.mapTimelineMessage(conversation.id, event) ?? null
+    return this.mapTimelineMessage(conversation.id, await this.client.getEvent(conversation.id, messageId)) ?? null
   }
 
   async sendMessage(
@@ -207,56 +209,32 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   ): Promise<IMMessage<MatrixMediaLocator>> {
     const sourceIds: string[] = []
     const parts: IMMessage<MatrixMediaLocator>['content']['parts'] = []
-    for (let index = 0; index < content.parts.length; index++) {
-      const part = content.parts[index]!
+    const reply = replyRelatesTo(content.replyToId)
+    for (const [index, part] of content.parts.entries()) {
       if (part.type === 'text') {
-        const matrixContent = textContent(part.text, content.replyToId)
-        sourceIds.push(await this.client.sendEvent(conversation.id, 'm.room.message', matrixContent))
+        sourceIds.push(await this.client.sendEvent(conversation.id, 'm.room.message', { msgtype: 'm.text', body: part.text, ...reply }))
         parts.push({ type: 'text', text: part.text, entities: part.entities })
       } else if (part.type === 'media') {
+        const { media } = part
         let transferredBytes = 0
-        const mxc = await this.client.upload(part.media.source.stream({ signal: options.signal }), {
-          filename: part.media.name,
-          contentType: part.media.mimeType,
-          signal: options.signal,
+        const mxc = await this.client.upload(media.source.stream({ signal: options.signal }), {
+          filename: media.name, contentType: media.mimeType, signal: options.signal,
           onChunk: async (size) => {
             transferredBytes += size
-            await options.onProgress?.({
-              phase: 'upload', mediaIndex: index, transferredBytes, totalBytes: part.media.source.size,
-            })
+            await options.onProgress?.({ phase: 'upload', mediaIndex: index, transferredBytes, totalBytes: media.source.size })
           },
         })
-        const matrixContent = mediaContent(part.media, mxc, content.replyToId)
-        sourceIds.push(await this.client.sendEvent(conversation.id, 'm.room.message', matrixContent))
-        parts.push({
-          type: 'media',
-          media: {
-            id: mxc,
-            kind: part.media.kind,
-            name: part.media.name,
-            mimeType: part.media.mimeType,
-            size: part.media.size ?? part.media.source.size,
-            width: part.media.width,
-            height: part.media.height,
-            duration: part.media.duration,
-            strippedThumbnail: part.media.strippedThumbnail,
-            locator: { mxc },
-          },
-        })
+        sourceIds.push(await this.client.sendEvent(conversation.id, 'm.room.message', { ...mediaContent(media, mxc), ...reply }))
+        const { source, origin: _origin, preview: _preview, ...rest } = media
+        parts.push({ type: 'media', media: { ...rest, id: mxc, size: media.size ?? source.size, locator: { mxc } } })
       } else {
         throw new Error('Matrix native stickers are not supported')
       }
     }
     if (!sourceIds.length) throw new Error('Matrix cannot send an empty message')
     return {
-      id: sourceIds[0]!,
-      sourceIds,
-      conversationId: conversation.id,
-      senderId: session.userId,
-      content: { parts },
-      timestamp: Math.floor(Date.now() / 1000),
-      outgoing: true,
-      replyToId: content.replyToId,
+      id: sourceIds[0]!, sourceIds, conversationId: conversation.id, senderId: session.userId,
+      content: { parts }, timestamp: unixNow(), outgoing: true, replyToId: content.replyToId,
     }
   }
 
@@ -265,33 +243,24 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     target: IMMessageTarget,
     content: IMMessageInput,
   ): Promise<IMMessage<MatrixMediaLocator>> {
-    if (content.parts.length !== 1 || content.parts[0]?.type !== 'text') {
+    const [part] = content.parts
+    if (content.parts.length !== 1 || part?.type !== 'text') {
       throw new Error('Matrix edits currently support exactly one text part')
     }
-    const body = content.parts[0].text
-    const replacement: MatrixRoomMessageContent = {
+    await this.client.sendEvent(target.conversationId, 'm.room.message', {
       msgtype: 'm.text',
-      body: `* ${body}`,
-      'm.new_content': { msgtype: 'm.text', body },
+      body: `* ${part.text}`,
+      'm.new_content': { msgtype: 'm.text', body: part.text },
       'm.relates_to': { rel_type: 'm.replace', event_id: target.targetId },
-    }
-    await this.client.sendEvent(target.conversationId, 'm.room.message', replacement)
+    } satisfies MatrixRoomMessageContent)
     return {
-      id: target.messageId,
-      sourceIds: [target.targetId],
-      conversationId: target.conversationId,
-      senderId: session.userId,
-      timestamp: Math.floor(Date.now() / 1000),
-      outgoing: true,
-      content: { parts: [{ type: 'text', text: body, entities: content.parts[0].entities }] },
+      id: target.messageId, sourceIds: [target.targetId], conversationId: target.conversationId,
+      senderId: session.userId, timestamp: unixNow(), outgoing: true,
+      content: { parts: [{ type: 'text', text: part.text, entities: part.entities }] },
     }
   }
 
-  async deleteMessages(
-    _session: PlatformSession,
-    conversation: IMConversationRef,
-    messageIds: readonly string[],
-  ): Promise<void> {
+  async deleteMessages(_session: PlatformSession, conversation: IMConversationRef, messageIds: readonly string[]): Promise<void> {
     await Promise.all([...new Set(messageIds)].map((eventId) => this.client.redactEvent(conversation.id, eventId)))
   }
 
@@ -300,8 +269,8 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   }
 
   async getUser(_session: PlatformSession, userId: string): Promise<IMUser<MatrixMediaLocator> | null> {
-    const profile = await this.client.getProfile(userId).catch(() => null)
-    return profile ? this.mapUser(userId, profile) : null
+    const profile = await this.fetchProfile(userId, null)
+    return profile ? mapUser(userId, profile) : null
   }
 
   async getConversationMembers(
@@ -312,18 +281,12 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     if (!this.roomState.has(conversation.id)) {
       this.ingestState(conversation.id, await this.client.getRoomState(conversation.id))
     }
-    const response = await this.client.getMembers(conversation.id)
-    const members = response.chunk
+    const members = (await this.client.getMembers(conversation.id)).chunk
       .filter((event) => event.state_key && event.content.membership === 'join')
       .map((event) => this.mapMember(event.state_key!, event.content, conversation.id))
       .sort((left, right) => left.user.id.localeCompare(right.user.id))
-    const start = pageStart(members.map((member) => ({ conversation: { id: member.user.id } })), query)
-    const page = members.slice(start, start + clampLimit(query.limit))
-    return {
-      members: page,
-      total: members.length,
-      nextCursor: start + page.length < members.length ? String(start + page.length) : undefined,
-    }
+    const page = slicePage(members, (member) => member.user.id, query)
+    return { members: page.items, total: page.total, nextCursor: page.nextCursor }
   }
 
   async getConversationMember(
@@ -331,8 +294,8 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     conversation: IMConversationRef,
     userId: string,
   ): Promise<IMConversationMember<MatrixMediaLocator> | null> {
-    const page = await this.getConversationMembers(session, conversation, { limit: 1_000 })
-    return page.members.find((member) => member.user.id === userId) ?? null
+    return (await this.getConversationMembers(session, conversation, { limit: 1_000 }))
+      .members.find((member) => member.user.id === userId) ?? null
   }
 
   async *downloadMedia(
@@ -343,36 +306,19 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     const mxc = media.locator?.mxc
     if (!mxc) throw new Error(`Matrix media has no content URI: ${media.id}`)
     const response = await this.client.download(mxc, { signal: options.signal })
-    if (!response.body) throw new Error(`Matrix media response has no body: ${mxc}`)
-    let skipped = 0
-    let emitted = 0
-    const offset = Math.max(0, Math.trunc(options.offset ?? 0))
-    const limit = options.limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.trunc(options.limit))
-    const reader = response.body.getReader()
+    yield* streamResponseSlice(response, options, { totalBytes: media.size })
+  }
+
+  private async fetchProfile<T>(userId: string, fallback: T): Promise<MatrixProfile | T> {
     try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) return
-        const chunk = value
-        if (skipped + chunk.length <= offset) {
-          skipped += chunk.length
-          continue
-        }
-        const start = Math.max(0, offset - skipped)
-        const accepted = chunk.subarray(start, start + limit - emitted)
-        skipped += chunk.length
-        if (accepted.length) {
-          emitted += accepted.length
-          await options.onProgress?.({
-            phase: 'download', mediaIndex: 0, transferredBytes: emitted,
-            totalBytes: Number.isFinite(limit) ? limit : media.size,
-          })
-          yield accepted
-        }
-        if (emitted >= limit) return
+      return await this.client.getProfile(userId)
+    } catch (error) {
+      if (error instanceof MatrixHttpError && (error.status === 404 || error.errcode === 'M_NOT_FOUND')) {
+        this.logger?.debug('Matrix profile not found (%s): %s', userId, formatError(error))
+      } else {
+        this.logger?.warn('Matrix profile lookup failed (%s): %s', userId, formatError(error))
       }
-    } finally {
-      reader.releaseLock()
+      return fallback
     }
   }
 
@@ -383,24 +329,18 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   ): Promise<void> {
     this.ingestAccountData(response)
     for (const [roomId, room] of Object.entries(response.rooms?.join ?? {})) {
-      const stateEvents = [
-        ...(room.state?.events ?? []),
-        ...(room.timeline?.events ?? []).filter((event) => event.state_key !== undefined),
-      ]
-      const stateChanged = stateEvents.length > 0
+      const timeline = room.timeline?.events ?? []
+      const stateEvents = [...(room.state?.events ?? []), ...timeline.filter((event) => event.state_key !== undefined)]
       this.ingestState(roomId, stateEvents)
-      const conversation = this.updateConversation(roomId, room)
-      if (stateChanged) await handler({ type: 'conversation', conversation })
-      for (const event of room.timeline?.events ?? []) {
+      const conversation = this.buildConversation(roomId, room)
+      if (stateEvents.length) await handler({ type: 'conversation', conversation })
+      for (const event of timeline) {
         if (!event.event_id || event.state_key !== undefined) continue
         const redacts = event.redacts ?? (event.content as { redacts?: string }).redacts
         if (event.type === 'm.room.redaction' && redacts) {
           await handler({
-            type: 'message-delete',
-            eventId: event.event_id,
-            conversation,
-            messageIds: [redacts],
-            timestamp: matrixTimestamp(event),
+            type: 'message-delete', eventId: event.event_id, conversation,
+            messageIds: [redacts], timestamp: matrixTimestamp(event),
           })
           continue
         }
@@ -414,8 +354,8 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
         }
       }
       const receipt = room.ephemeral?.events?.find((event) => event.type === 'm.receipt')
-      const receiptEventId = receipt && latestReadReceipt(receipt.content, userId)
-      if (receiptEventId) await handler({ type: 'read', conversationId: roomId, upToMessageId: receiptEventId })
+      const upToMessageId = receipt && latestReadReceipt(receipt.content, userId)
+      if (upToMessageId) await handler({ type: 'read', conversationId: roomId, upToMessageId })
     }
   }
 
@@ -435,53 +375,53 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   private ingestState(roomId: string, events: MatrixEvent[]): void {
     const state = this.roomState.get(roomId) ?? new Map<string, MatrixEvent>()
     for (const event of events) {
-      if (event.state_key === undefined) continue
-      state.set(`${event.type}\0${event.state_key}`, event)
+      if (event.state_key !== undefined) state.set(`${event.type}\0${event.state_key}`, event)
     }
     this.roomState.set(roomId, state)
   }
 
-  private updateConversation(roomId: string, room?: MatrixJoinedRoom): IMConversation<MatrixMediaLocator> {
+  private stateContent<T>(roomId: string, key: string): T | undefined {
+    return this.roomState.get(roomId)?.get(key)?.content as T | undefined
+  }
+
+  private buildConversation(roomId: string, room?: MatrixJoinedRoom): IMConversation<MatrixMediaLocator> {
     const state = this.roomState.get(roomId)
-    const name = state?.get('m.room.name\0')?.content as { name?: string } | undefined
-    const alias = state?.get('m.room.canonical_alias\0')?.content as { alias?: string } | undefined
-    const avatar = state?.get('m.room.avatar\0')?.content as { url?: string } | undefined
-    const create = state?.get('m.room.create\0')?.content as { type?: string } | undefined
-    const encrypted = Boolean(state?.get('m.room.encryption\0'))
+    const name = this.stateContent<{ name?: string }>(roomId, 'm.room.name\0')
+    const alias = this.stateContent<{ alias?: string }>(roomId, 'm.room.canonical_alias\0')
+    const avatar = this.stateContent<{ url?: string }>(roomId, 'm.room.avatar\0')
+    const create = this.stateContent<{ type?: string }>(roomId, 'm.room.create\0')
     const members = [...(state?.values() ?? [])].filter((event) =>
       event.type === 'm.room.member' && (event.content as MatrixRoomMemberContent).membership === 'join')
     const direct = this.directRoomIds.has(roomId)
     const heroId = room?.summary?.['m.heroes']?.find((id) => id !== this.accountUserId)
       ?? members.find((event) => event.state_key !== this.accountUserId)?.state_key
-    const hero = heroId ? state?.get(`m.room.member\0${heroId}`)?.content as MatrixRoomMemberContent | undefined : undefined
-    const title = name?.name || alias?.alias || (direct ? hero?.displayname || heroId : undefined) || roomId
-    const conversation: IMConversation<MatrixMediaLocator> = {
+    const hero = heroId ? this.stateContent<MatrixRoomMemberContent>(roomId, `m.room.member\0${heroId}`) : undefined
+    return {
       id: roomId,
       kind: create?.type === 'm.space' ? 'channel' : direct ? 'direct' : 'group',
-      title,
-      avatar: avatar?.url ? avatarMedia(roomId, avatar.url) : direct && hero?.avatar_url
-        ? avatarMedia(heroId!, hero.avatar_url)
-        : undefined,
+      title: name?.name || alias?.alias || (direct ? hero?.displayname || heroId : undefined) || roomId,
+      avatar: avatar?.url ? avatarMedia(roomId, avatar.url)
+        : direct && hero?.avatar_url ? avatarMedia(heroId!, hero.avatar_url) : undefined,
       metadata: {
         matrixRoomId: roomId,
-        encrypted,
+        encrypted: Boolean(state?.has('m.room.encryption\0')),
         participantsCount: room?.summary?.['m.joined_member_count'] ?? members.length,
       },
     }
-    this.conversations.set(roomId, conversation)
-    return conversation
   }
 
   private mapTimelineMessage(roomId: string, event: MatrixEvent): IMMessage<MatrixMediaLocator> | undefined {
     if (!event.event_id || !event.sender) return
+    const base = {
+      conversationId: roomId,
+      senderId: event.sender,
+      sender: mapUser(event.sender, this.stateContent<MatrixRoomMemberContent>(roomId, `m.room.member\0${event.sender}`)),
+      timestamp: matrixTimestamp(event),
+      outgoing: event.sender === this.accountUserId,
+    }
     if (event.type === 'm.room.encrypted') {
       return {
-        id: event.event_id,
-        conversationId: roomId,
-        senderId: event.sender,
-        sender: this.memberUser(roomId, event.sender),
-        timestamp: matrixTimestamp(event),
-        outgoing: event.sender === this.accountUserId,
+        ...base, id: event.event_id,
         content: { parts: [{ type: 'text', text: '[Encrypted Matrix message — E2EE is not supported yet]' }] },
         metadata: { matrixEncrypted: true },
       }
@@ -492,68 +432,32 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
     const content = relation?.rel_type === 'm.replace' && raw['m.new_content'] ? raw['m.new_content'] : raw
     const parts = matrixMessageParts(content)
     if (!parts.length) return
-    const messageId = relation?.rel_type === 'm.replace' && relation.event_id ? relation.event_id : event.event_id
-    return {
-      id: messageId,
-      sourceIds: [messageId],
-      conversationId: roomId,
-      senderId: event.sender,
-      sender: this.memberUser(roomId, event.sender),
-      timestamp: matrixTimestamp(event),
-      outgoing: event.sender === this.accountUserId,
-      replyToId: content['m.relates_to']?.['m.in_reply_to']?.event_id,
-      content: { parts },
-    }
+    const id = relation?.rel_type === 'm.replace' && relation.event_id ? relation.event_id : event.event_id
+    return { ...base, id, sourceIds: [id], replyToId: content['m.relates_to']?.['m.in_reply_to']?.event_id, content: { parts } }
   }
 
-  private memberUser(roomId: string, userId: string): IMUser<MatrixMediaLocator> {
-    const content = this.roomState.get(roomId)?.get(`m.room.member\0${userId}`)?.content as MatrixRoomMemberContent | undefined
-    return this.mapUser(userId, content)
-  }
-
-  private mapUser(
-    userId: string,
-    profile: { displayname?: string, avatar_url?: string } = {},
-  ): IMUser<MatrixMediaLocator> {
-    const localpart = matrixLocalpart(userId)
-    return {
-      id: userId,
-      firstName: profile.displayname || localpart,
-      username: localpart,
-      avatar: profile.avatar_url ? avatarMedia(userId, profile.avatar_url) : undefined,
-      metadata: { matrixUserId: userId },
-    }
-  }
-
-  private mapMember(
-    userId: string,
-    content: MatrixRoomMemberContent,
-    roomId: string,
-  ): IMConversationMember<MatrixMediaLocator> {
-    const power = this.roomState.get(roomId)?.get('m.room.power_levels\0')?.content as {
+  private mapMember(userId: string, content: MatrixRoomMemberContent, roomId: string): IMConversationMember<MatrixMediaLocator> {
+    const power = this.stateContent<{
       users?: Record<string, number>, users_default?: number, state_default?: number, redact?: number, invite?: number
-    } | undefined
+    }>(roomId, 'm.room.power_levels\0')
     const level = power?.users?.[userId] ?? power?.users_default ?? 0
-    const owner = level >= 100
-    const administrator = level >= 50
+    const canManageState = level >= (power?.state_default ?? 50)
     return {
-      user: this.mapUser(userId, content),
-      role: owner ? 'owner' : administrator ? 'administrator' : 'member',
+      user: mapUser(userId, content),
+      role: level >= 100 ? 'owner' : level >= 50 ? 'administrator' : 'member',
       permissions: {
-        manageConversation: level >= (power?.state_default ?? 50),
-        manageMembers: administrator,
+        manageConversation: canManageState,
+        manageMembers: level >= 50,
         deleteAnyMessage: level >= (power?.redact ?? 50),
         editAnyMessage: false,
-        pinMessages: level >= (power?.state_default ?? 50),
+        pinMessages: canManageState,
         inviteMembers: level >= (power?.invite ?? 0),
       },
     }
   }
 
   private async getAccountUserId(): Promise<string> {
-    if (this.accountUserId) return this.accountUserId
-    this.accountUserId = this.configuredUserId ?? (await this.client.whoAmI()).user_id
-    return this.accountUserId
+    return this.accountUserId ??= this.configuredUserId ?? (await this.client.whoAmI()).user_id
   }
 }
 
@@ -562,137 +466,75 @@ function matrixMessageParts(content: MatrixRoomMessageContent): IMMessage<Matrix
   if (content.msgtype === 'm.text' || content.msgtype === 'm.notice' || content.msgtype === 'm.emote') {
     return body ? [{ type: 'text', text: content.msgtype === 'm.emote' ? `* ${body}` : body }] : []
   }
-  if (!['m.image', 'm.file', 'm.audio', 'm.video'].includes(content.msgtype ?? '')) return []
+  if (!MEDIA_MSGTYPES.has(content.msgtype ?? '')) return []
   const mxc = content.url
   if (!mxc && content.file?.url) {
     return [{ type: 'text', text: `[Encrypted Matrix attachment — E2EE is not supported yet: ${body || 'file'}]` }]
   }
   if (!mxc) return []
   const info = content.info
-  const image = content.msgtype === 'm.image'
+  const thumb = info?.thumbnail_info
   return [{
     type: 'media',
     media: {
-      id: mxc,
-      kind: image ? 'image' : 'file',
-      name: content.filename || body || undefined,
-      mimeType: info?.mimetype,
-      size: info?.size,
-      width: info?.w,
-      height: info?.h,
+      id: mxc, kind: content.msgtype === 'm.image' ? 'image' : 'file',
+      name: content.filename || body || undefined, mimeType: info?.mimetype,
+      size: info?.size, width: info?.w, height: info?.h,
       duration: info?.duration === undefined ? undefined : info.duration / 1_000,
-      preview: info?.thumbnail_url && info.thumbnail_info ? {
-        locator: { mxc: info.thumbnail_url },
-        mimeType: info.thumbnail_info.mimetype,
-        size: info.thumbnail_info.size ?? 0,
-        width: info.thumbnail_info.w ?? 0,
-        height: info.thumbnail_info.h ?? 0,
+      preview: info?.thumbnail_url && thumb ? {
+        locator: { mxc: info.thumbnail_url }, mimeType: thumb.mimetype,
+        size: thumb.size ?? 0, width: thumb.w ?? 0, height: thumb.h ?? 0,
       } : undefined,
       locator: { mxc },
     },
   }]
 }
 
-function textContent(body: string, replyToId?: string): MatrixRoomMessageContent {
-  return {
-    msgtype: 'm.text',
-    body,
-    ...(replyToId ? { 'm.relates_to': { 'm.in_reply_to': { event_id: replyToId } } } : {}),
-  }
-}
+const replyRelatesTo = (replyToId?: string): Partial<MatrixRoomMessageContent> =>
+  replyToId ? { 'm.relates_to': { 'm.in_reply_to': { event_id: replyToId } } } : {}
 
 function mediaContent(
   media: Extract<IMMessageInput['parts'][number], { type: 'media' }>['media'],
   mxc: string,
-  replyToId?: string,
 ): MatrixRoomMessageContent {
   const msgtype = media.kind === 'image' ? 'm.image'
     : media.mimeType?.startsWith('audio/') ? 'm.audio'
       : media.mimeType?.startsWith('video/') ? 'm.video' : 'm.file'
   return {
-    msgtype,
-    body: media.name || 'file',
-    filename: media.name,
-    url: mxc,
+    msgtype, body: media.name || 'file', filename: media.name, url: mxc,
     info: {
-      mimetype: media.mimeType,
-      size: media.size ?? media.source.size,
-      w: media.width,
-      h: media.height,
+      mimetype: media.mimeType, size: media.size ?? media.source.size, w: media.width, h: media.height,
       duration: media.duration === undefined ? undefined : Math.round(media.duration * 1_000),
     },
-    ...(replyToId ? { 'm.relates_to': { 'm.in_reply_to': { event_id: replyToId } } } : {}),
   }
 }
 
-function avatarMedia(ownerId: string, mxc: string): IMMedia<MatrixMediaLocator> {
+const matrixLocalpart = (userId: string) => /^@([^:]+):/.exec(userId)?.[1] ?? userId
+const matrixTimestamp = (event: MatrixEvent) => Math.floor((event.origin_server_ts ?? Date.now()) / 1_000)
+
+const avatarMedia = (ownerId: string, mxc: string): IMMedia<MatrixMediaLocator> =>
+  ({ id: mxc, kind: 'image', name: `${matrixLocalpart(ownerId)}-avatar`, locator: { mxc } })
+
+function mapUser(userId: string, profile: MatrixProfile = {}): IMUser<MatrixMediaLocator> {
+  const localpart = matrixLocalpart(userId)
   return {
-    id: mxc,
-    kind: 'image',
-    name: `${matrixLocalpart(ownerId)}-avatar`,
-    locator: { mxc },
+    id: userId, firstName: profile.displayname || localpart, username: localpart,
+    avatar: profile.avatar_url ? avatarMedia(userId, profile.avatar_url) : undefined,
+    metadata: { matrixUserId: userId },
   }
-}
-
-function matrixLocalpart(userId: string): string {
-  const match = /^@([^:]+):/.exec(userId)
-  return match?.[1] ?? userId
-}
-
-function matrixTimestamp(event: MatrixEvent): number {
-  return Math.floor((event.origin_server_ts ?? Date.now()) / 1_000)
 }
 
 function latestReadReceipt(content: unknown, userId: string): string | undefined {
-  if (!content || typeof content !== 'object' || Array.isArray(content)) return
+  if (!isPlainObject(content)) return
   let latest: { eventId: string, ts: number } | undefined
-  for (const [eventId, receiptTypes] of Object.entries(content as Record<string, unknown>)) {
-    if (!receiptTypes || typeof receiptTypes !== 'object' || Array.isArray(receiptTypes)) continue
-    const read = (receiptTypes as Record<string, unknown>)['m.read']
-    if (!read || typeof read !== 'object' || Array.isArray(read)) continue
-    const receipt = (read as Record<string, unknown>)[userId]
-    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) continue
-    const ts = Number((receipt as Record<string, unknown>).ts ?? 0)
+  for (const [eventId, types] of Object.entries(content)) {
+    const read = isPlainObject(types) ? types['m.read'] : undefined
+    const receipt = isPlainObject(read) ? read[userId] : undefined
+    if (!isPlainObject(receipt)) continue
+    const ts = Number(receipt.ts ?? 0)
     if (!latest || ts >= latest.ts) latest = { eventId, ts }
   }
   return latest?.eventId
-}
-
-function pageStart(items: Array<{ conversation: { id: string } }>, query: IMPageQuery): number {
-  if (query.afterId) {
-    const index = items.findIndex((item) => item.conversation.id === query.afterId)
-    return index < 0 ? 0 : index + 1
-  }
-  if (!query.cursor) return 0
-  const value = Number(query.cursor)
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid Matrix cursor: ${query.cursor}`)
-  return value
-}
-
-function clampLimit(limit = 100): number {
-  return Math.max(0, Math.min(Math.trunc(limit), 1_000))
-}
-
-async function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(done, ms)
-    signal.addEventListener('abort', done, { once: true })
-    function done() {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', done)
-      resolve()
-    }
-  })
-}
-
-function formatError(error: unknown): string {
-  if (!(error instanceof Error)) return String(error)
-  return error.stack ?? `${error.name}: ${error.message}`
-}
-
-interface MatrixLogger {
-  warn(format: string, ...args: unknown[]): void
 }
 
 export { MatrixClient, MatrixHttpError, parseMxc } from './client.js'

@@ -4,7 +4,14 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
-  "cordis": {},
+  "cordis": {
+    "service": {
+      "required": [
+        "imPlatform",
+        "imSticker"
+      ]
+    }
+  },
   "peerDependencies": {
     "cordis": "^4.0.0-rc.5"
   },

@@ -8,15 +8,10 @@ export interface ComWeChatResponse {
 export interface ComWeChatCallback {
   type?: unknown
   isSendMsg?: unknown
-  isSendByPhone?: unknown
   msgid?: unknown
   sender?: unknown
   wxid?: unknown
   message?: unknown
-  sign?: unknown
-  thumb_path?: unknown
-  filepath?: unknown
-  extrainfo?: unknown
   time?: unknown
   timestamp?: unknown
   self?: unknown

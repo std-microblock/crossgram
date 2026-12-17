@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import sharp from 'sharp'
 import { afterEach, describe, expect, it } from 'vitest'
-import { extractVideoThumbnail } from './client.js'
+import { extractVideoThumbnail } from './video-frame.js'
 
 const execFileAsync = promisify(execFile)
 const temporaryDirectories: string[] = []
@@ -47,5 +47,31 @@ describe('outbound QQ video thumbnails', () => {
     expect(streams).toBe(1)
     expect(thumbnail).toMatchObject({ width: 320, height: 180 })
     expect(metadata).toMatchObject({ format: 'jpeg', width: 320, height: 180 })
+  })
+
+  it('rejects promptly when the AbortSignal fires', async () => {
+    const preAborted = new AbortController()
+    preAborted.abort(new Error('already aborted'))
+    await expect(extractVideoThumbnail({ async *stream() {} }, preAborted.signal, 'definitely-not-ffmpeg'))
+      .rejects.toThrow('already aborted')
+
+    try {
+      await execFileAsync(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'])
+    } catch {
+      return
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error('cancelled')), 50)
+    const started = Date.now()
+    try {
+      await expect(extractVideoThumbnail({
+        async *stream({ signal } = {}) {
+          await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }))
+        },
+      }, controller.signal)).rejects.toThrow('cancelled')
+      expect(Date.now() - started).toBeLessThan(5_000)
+    } finally {
+      clearTimeout(timer)
+    }
   })
 })

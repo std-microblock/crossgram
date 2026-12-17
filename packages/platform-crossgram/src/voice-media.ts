@@ -1,4 +1,4 @@
-import { Context, Service } from 'cordis'
+import { abortable } from '@mtproto-relay/bridge'
 
 const PCM_ENCODING = 's16le'
 const PCM_SAMPLE_RATE = 48_000
@@ -17,9 +17,7 @@ export const QQ_VOICE_PCM_FORMAT = Object.freeze({
   bytesPerFrame: PCM_BYTES_PER_FRAME,
 })
 
-/** 实时音频优先低延迟，队列满时丢弃最旧帧而非阻塞采集。 */
 export const QQ_VOICE_PCM_QUEUE_CAPACITY = 4
-
 const MAX_SESSION_ID_LENGTH = 128
 const MAX_TOKEN_BYTES = 4_096
 const DEFAULT_CLOSE_TIMEOUT_MS = 1_000
@@ -29,14 +27,12 @@ export interface QQVoicePcmFrame {
   data: Uint8Array
 }
 
-/** 单次媒体连接的内存上下文；入口处会拷贝 `token` 并将调用方传入的缓冲区清零。 */
 export interface QQVoiceMediaSessionContext {
   callId: string
   leaseId: string
   token: Uint8Array
 }
 
-/** `token` 所有权移交给当次 `connect()` 调用，实现方必须在 Promise 结束前消费并清零。 */
 export interface QQVoiceMediaConnectOptions extends QQVoiceMediaSessionContext {
   signal: AbortSignal
 }
@@ -50,14 +46,6 @@ export interface QQVoiceMediaConnection {
   receive(options: { signal: AbortSignal }): AsyncIterable<QQVoicePcmFrame>
   close(): Promise<void>
   destroy(): Promise<void> | void
-}
-
-export class QQVoiceMediaClient implements QQVoiceMediaTransport {
-  constructor(private readonly connector: QQVoiceMediaTransport['connect']) {}
-
-  connect(options: QQVoiceMediaConnectOptions): Promise<QQVoiceMediaConnection> {
-    return this.connector(options)
-  }
 }
 
 export interface QQVoiceMediaOperationOptions {
@@ -102,43 +90,93 @@ interface PendingStart {
   destroying: boolean
 }
 
-/** 双向 PCM 会话；上下行各自最多缓存 4 帧，溢出时丢弃最旧帧以避免阻塞生产端。 */
+/** 有界丢旧异步队列；满队时淘汰最旧元素以避免阻塞实时音频生产端。 */
+export class DroppingQueue<T> {
+  private readonly values: T[] = []
+  private readonly readers: Array<{ resolve(value: T): void, reject(error: unknown): void }> = []
+  private error?: unknown
+
+  constructor(
+    private readonly capacity: number,
+    private readonly options: {
+      onDrop?(value: T): void
+      ignoreClosed?: boolean
+      abortError?(signal: AbortSignal): unknown
+    } = {},
+  ) {}
+
+  push(value: T): boolean {
+    if (this.error) {
+      if (this.options.ignoreClosed) return false
+      throw this.error
+    }
+    const reader = this.readers.shift()
+    if (reader) {
+      reader.resolve(value)
+      return false
+    }
+    const dropped = this.values.length === this.capacity
+    if (dropped) {
+      const evicted = this.values.shift()!
+      this.options.onDrop?.(evicted)
+    }
+    this.values.push(value)
+    return dropped
+  }
+
+  next(signal: AbortSignal): Promise<T> {
+    const value = this.values.shift()
+    if (value !== undefined) return Promise.resolve(value)
+    if (this.error) return Promise.reject(this.error)
+    const abortReason = () => this.options.abortError ? this.options.abortError(signal) : (signal.reason ?? new QQVoiceMediaClosedError())
+    if (signal.aborted) return Promise.reject(abortReason())
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => {
+        const index = this.readers.indexOf(entry)
+        if (index >= 0) this.readers.splice(index, 1)
+        reject(abortReason())
+      }
+      const entry = {
+        resolve: (item: T) => { signal.removeEventListener('abort', abort); resolve(item) },
+        reject: (error: unknown) => { signal.removeEventListener('abort', abort); reject(error) },
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      this.readers.push(entry)
+    })
+  }
+
+  close(error: unknown): void {
+    if (this.error) return
+    this.error = error
+    for (const value of this.values.splice(0)) this.options.onDrop?.(value)
+    for (const reader of this.readers.splice(0)) reader.reject(error)
+  }
+}
+
+/** 双向 PCM 会话；上下行各自最多缓存 4 帧，溢出时丢弃最旧帧。 */
 export class QQVoiceMediaSession {
   private readonly controller = new AbortController()
   private readonly outgoing = new DroppingQueue<QQVoicePcmFrame>(QQ_VOICE_PCM_QUEUE_CAPACITY)
   private readonly incoming = new DroppingQueue<QQVoicePcmFrame>(QQ_VOICE_PCM_QUEUE_CAPACITY)
   private readonly loops: Promise<void>[]
+  private readonly closedResult = Promise.withResolvers<void>()
+  private readonly counts: QQVoiceMediaStats = { outgoingDroppedFrames: 0, incomingDroppedFrames: 0 }
   private closePromise?: Promise<void>
   private terminalizing?: Promise<void>
-  private readonly closedResult = Promise.withResolvers<void>()
   private failure?: QQVoiceMediaTransportError
-  private readonly counts: QQVoiceMediaStats = {
-    outgoingDroppedFrames: 0,
-    incomingDroppedFrames: 0,
-  }
 
   constructor(private readonly connection: QQVoiceMediaConnection) {
     this.loops = [this.sendLoop(), this.receiveLoop()]
   }
 
-  get closed(): boolean {
-    return this.controller.signal.aborted
-  }
+  get closed(): boolean { return this.controller.signal.aborted }
+  get stats(): QQVoiceMediaStats { return { ...this.counts } }
+  get finished(): Promise<void> { return this.closedResult.promise }
 
-  get stats(): QQVoiceMediaStats {
-    return { ...this.counts }
-  }
-
-  get finished(): Promise<void> {
-    return this.closedResult.promise
-  }
-
-  /** 同步校验并入队，不等待底层传输 I/O。 */
   send(frame: QQVoicePcmFrame, options: Pick<QQVoiceMediaOperationOptions, 'signal'> = {}): void {
     assertPcmFrame(frame)
     if (options.signal?.aborted) throw options.signal.reason ?? new QQVoiceMediaClosedError()
     if (this.controller.signal.aborted) throw this.controller.signal.reason ?? new QQVoiceMediaClosedError()
-    // 拷贝一份，便于调用方复用采集缓冲区。
     if (this.outgoing.push({ format: QQ_VOICE_PCM_FORMAT, data: new Uint8Array(frame.data) })) {
       this.counts.outgoingDroppedFrames++
     }
@@ -149,18 +187,16 @@ export class QQVoiceMediaSession {
     return this.incoming.next(scope.signal).finally(scope.dispose)
   }
 
-  close(): Promise<void> {
-    return this.closePromise ??= this.closeImpl()
-  }
+  close(): Promise<void> { return this.closePromise ??= this.closeImpl() }
 
   private async sendLoop(): Promise<void> {
     try {
-      while (true) {
+      for (;;) {
         const frame = await this.outgoing.next(this.controller.signal)
-        await abortable(this.connection.send(frame, { signal: this.controller.signal }), this.controller.signal)
+        await withAbort(this.connection.send(frame, { signal: this.controller.signal }), this.controller.signal)
       }
-    } catch (error) {
-      if (!this.controller.signal.aborted) this.fail(error)
+    } catch {
+      if (!this.controller.signal.aborted) this.fail()
     }
   }
 
@@ -169,20 +205,19 @@ export class QQVoiceMediaSession {
       for await (const frame of this.connection.receive({ signal: this.controller.signal })) {
         if (this.controller.signal.aborted) return
         assertPcmFrame(frame)
-        // 入队前拷贝，防止底层传输层复用接收缓冲区。
         if (this.incoming.push({ format: QQ_VOICE_PCM_FORMAT, data: new Uint8Array(frame.data) })) {
           this.counts.incomingDroppedFrames++
         }
       }
-      if (!this.controller.signal.aborted) this.fail(new QQVoiceMediaClosedError())
-    } catch (error) {
-      if (!this.controller.signal.aborted) this.fail(error)
+      if (!this.controller.signal.aborted) this.fail()
+    } catch {
+      if (!this.controller.signal.aborted) this.fail()
     }
   }
 
-  private fail(_error: unknown): void {
+  private fail(): void {
     this.failure = new QQVoiceMediaTransportError()
-    void this.close().catch(() => undefined)
+    void this.close().catch(() => {})
   }
 
   private async closeImpl(): Promise<void> {
@@ -198,77 +233,54 @@ export class QQVoiceMediaSession {
   }
 
   private async terminateConnection(): Promise<void> {
-    const gracefulClose = invoke(this.connection.close.bind(this.connection))
-    void gracefulClose.then(() => this.closedResult.resolve(), () => undefined)
-    const closeResult = await settleAtMost(gracefulClose, DEFAULT_CLOSE_TIMEOUT_MS)
-    if (closeResult.status === 'fulfilled') {
-      this.closedResult.resolve()
-      return
-    }
-
-    const destroy = invoke(this.connection.destroy.bind(this.connection))
-    void destroy.then(() => this.closedResult.resolve(), () => undefined)
+    const graceful = Promise.resolve().then(() => this.connection.close())
+    void graceful.then(() => this.closedResult.resolve(), () => {})
+    const closeResult = await settleAtMost(graceful, DEFAULT_CLOSE_TIMEOUT_MS)
+    if (closeResult.status === 'fulfilled') return this.closedResult.resolve()
+    const destroy = Promise.resolve().then(() => this.connection.destroy())
+    void destroy.then(() => this.closedResult.resolve(), () => {})
     const destroyResult = await settleAtMost(destroy, DEFAULT_CLOSE_TIMEOUT_MS)
     if (destroyResult.status === 'timed-out') throw new QQVoiceMediaTimeoutError('close')
     if (destroyResult.status === 'rejected') throw new QQVoiceMediaTransportError()
-
     this.closedResult.resolve()
-    if (closeResult.status === 'timed-out') throw new QQVoiceMediaTimeoutError('close')
-    throw new QQVoiceMediaTransportError()
+    throw closeResult.status === 'timed-out' ? new QQVoiceMediaTimeoutError('close') : new QQVoiceMediaTransportError()
   }
 }
 
-export class QQVoiceMedia extends Service {
+export class QQVoiceMedia {
   private active?: QQVoiceMediaSession
   private starting?: PendingStart
   private closing?: Promise<void>
   private generation = 0
 
-  constructor(ctx: Context) {
-    super(ctx, 'qqntVoiceMedia')
-  }
+  get session(): QQVoiceMediaSession | undefined { return this.active }
 
-  get session(): QQVoiceMediaSession | undefined {
-    return this.active
-  }
-
-  async start(
-    transport: QQVoiceMediaTransport,
-    options: QQVoiceMediaStartOptions,
-  ): Promise<QQVoiceMediaSession> {
-    if (this.starting || this.active || this.closing) {
-      throw new QQVoiceMediaClosedError()
-    }
+  async start(transport: QQVoiceMediaTransport, options: QQVoiceMediaStartOptions): Promise<QQVoiceMediaSession> {
+    if (this.starting || this.active || this.closing) throw new QQVoiceMediaClosedError()
     validateSessionId(options.callId)
     validateSessionId(options.leaseId)
     if (options.timeoutMs !== undefined) validateTimeout(options.timeoutMs, 'connect')
-    const token = copySessionToken(options.token)
+    if (!(options.token instanceof Uint8Array) || options.token.byteLength < 1 || options.token.byteLength > MAX_TOKEN_BYTES) {
+      throw new RangeError('QQ voice media token is invalid')
+    }
+    const token = new Uint8Array(options.token)
     options.token.fill(0)
     const pending: PendingStart = {
-      generation: ++this.generation,
-      controller: new AbortController(),
-      token,
-      cancelled: false,
-      destroying: false,
+      generation: ++this.generation, controller: new AbortController(), token, cancelled: false, destroying: false,
     }
     this.starting = pending
     const scope = operationScope(options, pending.controller.signal, 'connect')
     try {
-      pending.connect = invoke(() => transport.connect({
-        signal: scope.signal,
-        callId: options.callId,
-        leaseId: options.leaseId,
-        token,
+      pending.connect = Promise.resolve().then(() => transport.connect({
+        signal: scope.signal, callId: options.callId, leaseId: options.leaseId, token,
       }))
-      void pending.connect.then(
-        (connection) => {
-          if (pending.cancelled || this.starting !== pending || pending.generation !== this.generation) {
-            this.destroyLateConnection(connection, pending)
-          }
-        },
-        () => this.releasePending(pending),
-      )
-      const connection = await abortable(pending.connect, scope.signal)
+      void pending.connect.then((connection) => {
+        if ((pending.cancelled || this.starting !== pending || pending.generation !== this.generation) && !pending.destroying) {
+          pending.destroying = true
+          void Promise.resolve().then(() => connection.destroy()).catch(() => {})
+        }
+      }, () => this.releasePending(pending))
+      const connection = await withAbort(pending.connect, scope.signal)
       if (scope.signal.aborted || this.starting !== pending || pending.generation !== this.generation) {
         this.cancelPending(pending)
         throw scope.signal.reason ?? new QQVoiceMediaClosedError()
@@ -276,11 +288,9 @@ export class QQVoiceMedia extends Service {
       const session = new QQVoiceMediaSession(connection)
       this.active = session
       this.releasePending(pending)
-      void session.finished.then(() => {
-        if (this.active === session) this.active = undefined
-      })
+      void session.finished.then(() => { if (this.active === session) this.active = undefined })
       return session
-    } catch (error) {
+    } catch {
       if (scope.signal.aborted) {
         this.cancelPending(pending)
         throw scope.signal.reason ?? new QQVoiceMediaClosedError()
@@ -295,19 +305,15 @@ export class QQVoiceMedia extends Service {
 
   close(): Promise<void> {
     if (this.closing) return this.closing
-    const closing = this.closeImpl()
+    const closing = (async () => {
+      if (this.starting) this.cancelPending(this.starting)
+      const active = this.active
+      this.active = undefined
+      await active?.close()
+    })()
     this.closing = closing
-    void closing.finally(() => {
-      if (this.closing === closing) this.closing = undefined
-    }).catch(() => undefined)
+    void closing.finally(() => { if (this.closing === closing) this.closing = undefined }).catch(() => {})
     return closing
-  }
-
-  private async closeImpl(): Promise<void> {
-    if (this.starting) this.cancelPending(this.starting)
-    const active = this.active
-    this.active = undefined
-    await active?.close()
   }
 
   private releasePending(pending: PendingStart): void {
@@ -320,37 +326,15 @@ export class QQVoiceMedia extends Service {
     pending.controller.abort(new QQVoiceMediaClosedError())
     this.releasePending(pending)
   }
-
-  private destroyLateConnection(connection: QQVoiceMediaConnection, pending: PendingStart): void {
-    if (pending.destroying) return
-    pending.destroying = true
-    void invoke(connection.destroy.bind(connection)).catch(() => undefined)
-  }
-
-  async *[Service.init](): AsyncGenerator<() => Promise<void>, void, void> {
-    yield () => this.close()
-  }
 }
 
 function assertPcmFrame(frame: QQVoicePcmFrame): void {
-  const format = frame.format
-  if (!format || format.encoding !== PCM_ENCODING
-    || format.sampleRate !== PCM_SAMPLE_RATE
-    || format.channels !== PCM_CHANNELS
-    || format.durationMs !== PCM_DURATION_MS
-    || format.samplesPerFrame !== PCM_SAMPLES_PER_FRAME
-    || format.bytesPerFrame !== PCM_BYTES_PER_FRAME
-    || !(frame.data instanceof Uint8Array)
-    || frame.data.byteLength !== PCM_BYTES_PER_FRAME) {
+  const f = frame.format
+  if (!f || f.encoding !== PCM_ENCODING || f.sampleRate !== PCM_SAMPLE_RATE || f.channels !== PCM_CHANNELS
+    || f.durationMs !== PCM_DURATION_MS || f.samplesPerFrame !== PCM_SAMPLES_PER_FRAME || f.bytesPerFrame !== PCM_BYTES_PER_FRAME
+    || !(frame.data instanceof Uint8Array) || frame.data.byteLength !== PCM_BYTES_PER_FRAME) {
     throw new Error('QQ voice media requires 48 kHz mono s16le PCM frames of exactly 1,920 bytes')
   }
-}
-
-function copySessionToken(value: unknown): Uint8Array {
-  if (!(value instanceof Uint8Array) || value.byteLength < 1 || value.byteLength > MAX_TOKEN_BYTES) {
-    throw new RangeError('QQ voice media token is invalid')
-  }
-  return new Uint8Array(value)
 }
 
 function validateSessionId(value: unknown): asserts value is string {
@@ -359,20 +343,19 @@ function validateSessionId(value: unknown): asserts value is string {
   }
 }
 
-function operationScope(
-  options: QQVoiceMediaOperationOptions,
-  parent: AbortSignal | undefined,
-  operation: 'connect' | 'receive',
-): { signal: AbortSignal, dispose(): void } {
+function validateTimeout(value: number, operation: 'connect' | 'receive'): number {
+  if (!Number.isFinite(value) || value < 0) throw new RangeError(`QQ voice media ${operation} timeout must be non-negative`)
+  return Math.trunc(value)
+}
+
+function operationScope(options: QQVoiceMediaOperationOptions, parent: AbortSignal | undefined, operation: 'connect' | 'receive') {
   const controller = new AbortController()
   const abort = () => controller.abort(parent?.reason ?? options.signal?.reason ?? new QQVoiceMediaClosedError())
   parent?.addEventListener('abort', abort, { once: true })
   options.signal?.addEventListener('abort', abort, { once: true })
   if (parent?.aborted || options.signal?.aborted) abort()
   const timeout = options.timeoutMs === undefined ? undefined : validateTimeout(options.timeoutMs, operation)
-  const timer = timeout === undefined ? undefined : setTimeout(
-    () => controller.abort(new QQVoiceMediaTimeoutError(operation)), timeout,
-  )
+  const timer = timeout === undefined ? undefined : setTimeout(() => controller.abort(new QQVoiceMediaTimeoutError(operation)), timeout)
   timer?.unref()
   return {
     signal: controller.signal,
@@ -384,94 +367,23 @@ function operationScope(
   }
 }
 
-function validateTimeout(value: number, operation: 'connect' | 'receive'): number {
-  if (!Number.isFinite(value) || value < 0) throw new RangeError(`QQ voice media ${operation} timeout must be non-negative`)
-  return Math.trunc(value)
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return abortable(promise, signal).catch((error) => { throw error ?? new QQVoiceMediaClosedError() })
 }
 
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new QQVoiceMediaClosedError())
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason ?? new QQVoiceMediaClosedError())
-    signal.addEventListener('abort', abort, { once: true })
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
-  })
-}
-
-type Settled<T> =
-  | { status: 'fulfilled', value: T }
-  | { status: 'rejected', reason: unknown }
-  | { status: 'timed-out' }
+type Settled<T> = { status: 'fulfilled', value: T } | { status: 'rejected', reason: unknown } | { status: 'timed-out' }
 
 async function settleAtMost<T>(promise: Promise<T>, timeoutMs: number): Promise<Settled<T>> {
-  let timer: NodeJS.Timeout | undefined
-  const result = await Promise.race<Settled<T>>([
-    promise.then(
-      (value) => ({ status: 'fulfilled', value }),
-      (reason) => ({ status: 'rejected', reason }),
-    ),
-    new Promise<Settled<T>>((resolve) => {
-      timer = setTimeout(() => resolve({ status: 'timed-out' }), timeoutMs)
-      timer.unref()
-    }),
-  ])
-  if (timer) clearTimeout(timer)
-  return result
-}
-
-function invoke<T>(operation: () => T | Promise<T>): Promise<T> {
-  return Promise.resolve().then(operation)
-}
-
-class DroppingQueue<T> {
-  private readonly values: T[] = []
-  private readonly readers: Array<{ resolve(value: T): void, reject(error: unknown): void }> = []
-  private error?: unknown
-
-  constructor(private readonly capacity: number) {}
-
-  /** 淘汰了最旧元素时返回 `true`。 */
-  push(value: T): boolean {
-    if (this.error) throw this.error
-    const reader = this.readers.shift()
-    if (reader) {
-      reader.resolve(value)
-      return false
-    }
-    const dropped = this.values.length === this.capacity
-    if (dropped) this.values.shift()
-    this.values.push(value)
-    return dropped
-  }
-
-  next(signal: AbortSignal): Promise<T> {
-    const value = this.values.shift()
-    if (value !== undefined) return Promise.resolve(value)
-    if (this.error) return Promise.reject(this.error)
-    if (signal.aborted) return Promise.reject(signal.reason ?? new QQVoiceMediaClosedError())
-    return new Promise<T>((resolve, reject) => {
-      const abort = () => {
-        this.remove(this.readers, entry)
-        reject(signal.reason ?? new QQVoiceMediaClosedError())
-      }
-      const entry = {
-        resolve: (value: T) => { signal.removeEventListener('abort', abort); resolve(value) },
-        reject: (error: unknown) => { signal.removeEventListener('abort', abort); reject(error) },
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      this.readers.push(entry)
-    })
-  }
-
-  close(error: unknown): void {
-    if (this.error) return
-    this.error = error
-    for (const reader of this.readers.splice(0)) reader.reject(error)
-    this.values.length = 0
-  }
-
-  private remove(entries: unknown[], entry: unknown): void {
-    const index = entries.indexOf(entry)
-    if (index >= 0) entries.splice(index, 1)
+  let timer!: NodeJS.Timeout
+  try {
+    return await Promise.race<Settled<T>>([
+      promise.then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason })),
+      new Promise<Settled<T>>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'timed-out' }), timeoutMs)
+        timer.unref()
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
   }
 }

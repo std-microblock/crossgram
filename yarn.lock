@@ -2080,7 +2080,6 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mtproto-relay/platform-lark@workspace:packages/platform-lark"
   dependencies:
-    "@cordisjs/plugin-database": "npm:^4.0.0"
     "@larksuiteoapi/node-sdk": "npm:^1.76.0"
     "@mtproto-relay/bridge": "workspace:*"
     https-proxy-agent: "npm:^9.1.0"
@@ -2088,7 +2087,14 @@ __metadata:
     undici: "npm:^8.10.0"
     vitest: "npm:^4.1.10"
   peerDependencies:
+    "@cordisjs/plugin-database": ^4.0.0
+    "@cordisjs/plugin-server": ^1.6.0
     cordis: ^4.0.0-rc.5
+  peerDependenciesMeta:
+    "@cordisjs/plugin-database":
+      optional: true
+    "@cordisjs/plugin-server":
+      optional: true
   languageName: unknown
   linkType: soft
 

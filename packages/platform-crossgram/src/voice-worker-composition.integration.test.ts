@@ -305,9 +305,9 @@ describeUnix('voice worker to QQ PCM composition', () => {
     expect(await takeCapture(callerPath)).toBeUndefined()
     expect(await takeCapture(recipientPath)).toBeUndefined()
 
-    const mediaService = new QQVoiceMedia(new Context())
+    const mediaService = new QQVoiceMedia()
     cleanup.push(() => mediaService.close())
-    const platform = new QQNTPlatform({}, 'qqnt:stickers', undefined, undefined, mediaService)
+    const platform = new QQNTPlatform({ voiceMedia: mediaService })
     const leaseToken = new Uint8Array(token)
     const mediaLease = vi.spyOn(platform.client, 'mediaLease').mockResolvedValue({
       version: 1,

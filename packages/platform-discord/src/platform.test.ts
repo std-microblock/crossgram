@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events'
+import { Context, type Logger } from 'cordis'
 import { Collection, type Client } from 'discord.js-selfbot-v13'
 import { describe, expect, it, vi } from 'vitest'
-import type { IMEvent, IMMedia, PlatformSession } from '@mtproto-relay/bridge'
-import { DiscordPlatform, type DiscordMediaLocator } from './index.js'
+import { IMPlatformService, type IMEvent, type IMMedia, type PlatformSession } from '@mtproto-relay/bridge'
+import { apply, DiscordPlatform, type DiscordMediaLocator } from './index.js'
 
 const session: PlatformSession = {
   platformSessionId: 'discord-user-session', platformId: 'discord', userId: '100',
@@ -421,5 +422,69 @@ describe('DiscordPlatform userbot', () => {
     }))
     expect(chunks).toEqual([[3, 4], [5, 6]])
     expect(progress).toEqual([2, 4])
+  })
+
+  it('removes raw listener and clears nonce timers without destroying an injected client on stop', async () => {
+    vi.useFakeTimers()
+    try {
+      const channel = dmChannel()
+      channel.send.mockResolvedValue(message(channel, { id: '900000000000000009', author: user('100', 'Self') }))
+      const client = fakeClient([channel])
+      const platform = new DiscordPlatform({ token: 'token' }, { client })
+      expect(client.listenerCount('raw')).toBe(1)
+
+      await platform.sendMessage(session, { id: channel.id }, { parts: [{ type: 'text', text: 'hi' }] })
+      expect(vi.getTimerCount()).toBe(1)
+
+      await platform.stop()
+      expect(client.listenerCount('raw')).toBe(0)
+      expect(client.destroy).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('destroys a self-owned client and logs unexpected vs expected fetch errors appropriately', async () => {
+    const owned = new DiscordPlatform({ token: 'token' })
+    const destroySpy = vi.spyOn(owned.client, 'destroy').mockImplementation(() => {})
+    await owned.stop()
+    expect(destroySpy).toHaveBeenCalledOnce()
+
+    const channel = dmChannel()
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() } as unknown as Logger
+    const platform = new DiscordPlatform({ token: 'token' }, { client: fakeClient([channel]) }, logger)
+    channel.messages.fetch.mockRejectedValueOnce(Object.assign(new Error('Unknown Message'), { code: 10_008 }))
+    await expect(platform.getMessage(session, { id: channel.id }, '1')).resolves.toBeNull()
+    expect(logger.debug).toHaveBeenCalledOnce()
+    expect(logger.warn).not.toHaveBeenCalled()
+
+    channel.messages.fetch.mockRejectedValueOnce(new Error('boom'))
+    await expect(platform.getMessage(session, { id: channel.id }, '2')).resolves.toBeNull()
+    expect(logger.warn).toHaveBeenCalledOnce()
+  })
+
+  it('unregisters before stopping the platform when the Cordis plugin disposes', async () => {
+    const ctx = new Context()
+    const service = new IMPlatformService(ctx)
+    const order: string[] = []
+    service.setStopPlatform(async () => {
+      await Promise.resolve()
+      order.push('stopPlatform')
+    })
+    const origStop = DiscordPlatform.prototype.stop
+    const stopSpy = vi.spyOn(DiscordPlatform.prototype, 'stop').mockImplementation(async function (this: DiscordPlatform) {
+      order.push('platform.stop')
+      return origStop.call(this)
+    })
+    try {
+      const fork = await ctx.plugin({ name: 'test-discord', inject: ['imPlatform'], apply }, { token: 'token' })
+      expect(service.get('discord')).toBeInstanceOf(DiscordPlatform)
+      await fork.dispose()
+      expect(order).toEqual(['stopPlatform', 'platform.stop'])
+      expect(service.get('discord')).toBeUndefined()
+    } finally {
+      stopSpy.mockRestore()
+    }
   })
 })

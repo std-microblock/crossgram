@@ -4,7 +4,16 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
-  "cordis": {},
+  "cordis": {
+    "service": {
+      "required": [
+        "database",
+        "imPlatform",
+        "imSticker",
+        "model"
+      ]
+    }
+  },
   "peerDependencies": {
     "@cordisjs/plugin-database": "^4.0.0",
     "cordis": "^4.0.0-rc.5"

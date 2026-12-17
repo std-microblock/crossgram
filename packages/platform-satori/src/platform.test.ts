@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Bot } from '@satorijs/core'
 import type { PlatformSession } from '@mtproto-relay/bridge'
+import { apply } from './index.js'
 import { SatoriPlatform } from './platform.js'
 
 const session: PlatformSession = {
@@ -48,7 +49,7 @@ function context(bot: Bot) {
     bots: [bot],
     logger: () => ({ warn: vi.fn() }),
     on: vi.fn(() => vi.fn()),
-    http: { file: vi.fn() },
+    http: { file: vi.fn(), get: vi.fn() },
   } as never
 }
 
@@ -92,5 +93,67 @@ describe('SatoriPlatform', () => {
     const platform = new SatoriPlatform(context(first))
     ;(platform as any).ctx.bots.push(second)
     expect(() => platform.requireBot()).toThrow(/exactly one bot.*mock:self, mock:second/)
+  })
+
+  it('guards capabilities when no bot is present and forwards before/after cursors in getHistory', async () => {
+    const bot = makeBot()
+    const ctx = context(bot) as unknown as { bots: Bot[] }
+    const platform = new SatoriPlatform(ctx as never, 'mock:self')
+    await platform.getHistory(session, { id: 'general' }, { before: { id: 'm10', timestamp: 1 }, limit: 5 })
+    await platform.getHistory(session, { id: 'general' }, { after: { id: 'm20', timestamp: 2 }, limit: 5 })
+    expect(bot.getMessageList).toHaveBeenNthCalledWith(1, 'general', 'm10', 'before', 5, 'desc')
+    expect(bot.getMessageList).toHaveBeenNthCalledWith(2, 'general', 'm20', 'after', 5, 'desc')
+
+    ctx.bots = []
+    expect(platform.capabilities).toMatchObject({
+      history: false,
+      members: undefined,
+      messageActions: { edit: { mode: 'unsupported' }, delete: { own: { supported: false } } },
+    })
+  })
+
+  it('handles limit=0 without requesting Range and slices HTTP 200 responses', async () => {
+    const bot = makeBot()
+    const httpGet = vi.fn(async () => new Response(new Uint8Array([0, 1, 2, 3, 4, 5]), { status: 200 }))
+    const ctx = { ...(context(bot) as object), http: { file: vi.fn(), get: httpGet } }
+    const platform = new SatoriPlatform(ctx as never, 'mock:self')
+
+    const empty: Uint8Array[] = []
+    for await (const chunk of platform.downloadMedia(session, { id: 'a', kind: 'file', locator: { url: 'https://cdn.test/f' } }, { limit: 0 })) {
+      empty.push(chunk)
+    }
+    expect(empty).toEqual([])
+    expect(httpGet).not.toHaveBeenCalled()
+
+    const bytes: number[] = []
+    for await (const chunk of platform.downloadMedia(session, { id: 'a', kind: 'file', locator: { url: 'https://cdn.test/f' } }, { offset: 2, limit: 3 })) {
+      bytes.push(...chunk)
+    }
+    expect(bytes).toEqual([2, 3, 4])
+    expect(httpGet).toHaveBeenCalledWith('https://cdn.test/f', expect.objectContaining({ headers: { Range: 'bytes=2-4' } }))
+  })
+
+  it('unregisters and clears state on login-removed', () => {
+    const bot = makeBot()
+    const listeners = new Map<string, Array<(session: unknown) => void>>()
+    const dispose = vi.fn()
+    const register = vi.fn(() => dispose)
+    const ctx = {
+      fiber: {},
+      bots: [bot],
+      logger: () => ({ warn: vi.fn() }),
+      imPlatform: { register },
+      on: (event: string, fn: (session: unknown) => void) => {
+        const list = listeners.get(event) ?? []
+        list.push(fn)
+        listeners.set(event, list)
+        return () => {}
+      },
+    }
+    apply(ctx as never, { bot: 'mock:self' })
+    expect(register).toHaveBeenCalledOnce()
+    ctx.bots = []
+    for (const fn of listeners.get('login-removed') ?? []) fn({ bot })
+    expect(dispose).toHaveBeenCalledOnce()
   })
 })

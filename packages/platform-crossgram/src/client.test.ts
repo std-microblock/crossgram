@@ -91,42 +91,37 @@ describe('QQNTClient streaming transport', () => {
     })
   })
 
-  it('describes an ordered body to a bridge that understands it and a flat one otherwise', async () => {
-    const manifests = new Map<number, Record<string, any>>()
-    const sendWith = async (protocolVersion: number) => {
-      const client = new QQNTClient({
-        endpoint: 'http://bridge.invalid/v1',
-        fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
-          if (String(url).endsWith('/status')) return Response.json({ protocolVersion, ready: true })
-          if (String(url).endsWith('/uploads/prepare')) {
-            return Response.json({
-              prepared: { kind: 'image', fileUuid: 'photo-uuid', msgInfo: 'msg-info' },
-            })
-          }
-          const encoded = new Headers(init?.headers).get('x-qqnt-manifest')
-          if (encoded) manifests.set(protocolVersion, JSON.parse(Buffer.from(encoded, 'base64url').toString()))
+  it('always emits an ordered parts manifest for protocol v36', async () => {
+    let manifest: Record<string, any> | undefined
+    const client = new QQNTClient({
+      endpoint: 'http://bridge.invalid/v1',
+      fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).endsWith('/uploads/prepare')) {
           return Response.json({
-            id: 'm', conversationId: 'u', senderId: 'self', timestamp: 1, outgoing: true, parts: [],
+            prepared: { kind: 'image', fileUuid: 'photo-uuid', msgInfo: 'msg-info' },
           })
+        }
+        const encoded = new Headers(init?.headers).get('x-qqnt-manifest')
+        if (encoded) manifest = JSON.parse(Buffer.from(encoded, 'base64url').toString())
+        return Response.json({
+          id: 'm', conversationId: 'u', senderId: 'self', timestamp: 1, outgoing: true, parts: [],
+        })
+      },
+    })
+    await client.sendMessage('u', [
+      { type: 'text', text: 'lead' },
+      {
+        type: 'media',
+        media: {
+          kind: 'image',
+          name: 'photo.png',
+          mimeType: 'image/png',
+          source: { size: 3, async *stream() { yield Uint8Array.of(1, 2, 3) } },
         },
-      })
-      await client.sendMessage('u', [
-        { type: 'text', text: 'lead' },
-        {
-          type: 'media',
-          media: {
-            kind: 'image',
-            name: 'photo.png',
-            mimeType: 'image/png',
-            source: { size: 3, async *stream() { yield Uint8Array.of(1, 2, 3) } },
-          },
-        },
-      ], {}, { originRequestId: 'origin' })
-    }
+      },
+    ], {}, { originRequestId: 'origin' })
 
-    await sendWith(35)
-    // The ordered body names its own text and media, so it carries no flat list.
-    expect(manifests.get(35)?.parts).toEqual([
+    expect(manifest?.parts).toEqual([
       { type: 'text', text: 'lead' },
       {
         type: 'media',
@@ -134,17 +129,8 @@ describe('QQNTClient streaming transport', () => {
         prepared: { kind: 'image', fileUuid: 'photo-uuid', msgInfo: 'msg-info' },
       },
     ])
-    expect(manifests.get(35)?.media).toBeUndefined()
-    expect(manifests.get(35)?.uploadedMedia).toBeUndefined()
-
-    // An older bridge keeps the flat shape of one text block then every media item.
-    await sendWith(34)
-    expect(manifests.get(34)?.parts).toBeUndefined()
-    expect(manifests.get(34)?.text).toBe('lead')
-    expect(manifests.get(34)?.media).toHaveLength(1)
-    expect(manifests.get(34)?.uploadedMedia).toEqual([
-      { kind: 'image', fileUuid: 'photo-uuid', msgInfo: 'msg-info' },
-    ])
+    expect(manifest?.media).toBeUndefined()
+    expect(manifest?.uploadedMedia).toBeUndefined()
   })
 
   it('treats a bridge sticker range past EOF as an empty Telegram chunk', async () => {
@@ -216,7 +202,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 28, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       const encoded = request.headers['x-qqnt-flash-manifest']
@@ -240,7 +226,7 @@ describe('QQNTClient streaming transport', () => {
         id: 'qq-alpha', kind: 'file', name: 'alpha.txt', size: 5,
         locator: {
           messageId: 'm1', elementId: 'e1', chatType: 1, peerUid: 'friend',
-          kind: 'file', fileName: 'alpha.txt', filePath: '/qq-cache/alpha.txt', cachedPath: '/relay-cache',
+          kind: 'file', fileName: 'alpha.txt', filePath: '/qq-cache/alpha.txt',
         },
       },
     }, {
@@ -278,7 +264,7 @@ describe('QQNTClient streaming transport', () => {
       endpoint: 'http://bridge.invalid/v1',
       fetch: vi.fn(async (input, init) => {
         const url = String(input)
-        if (url.endsWith('/status')) return Response.json({ protocolVersion: 30, ready: true })
+        if (url.endsWith('/status')) return Response.json({ protocolVersion: 36, ready: true })
         if (url.endsWith('/uploads/prepare')) {
           expect(JSON.parse(String(init?.body))).toMatchObject({
             conversationId: 'saved-device', media: { kind: 'file', name: 'direct.bin', ...hashes },
@@ -393,13 +379,14 @@ describe('QQNTClient streaming transport', () => {
     const source = vi.fn(async function* () { yield Uint8Array.of(1, 2, 3) })
     const client = new QQNTClient({
       endpoint: 'http://bridge.invalid/v1',
-      fetch: vi.fn(async (input) => {
+      fetch: vi.fn(async (input, init) => {
         requests.push(String(input))
         if (String(input).endsWith('/flash-transfers')) {
+          if (init?.body) await new Response(init.body).arrayBuffer()
           return Response.json({ fileSetId: 'set', shareLink: 'https://qfile.qq.com/q/code' })
         }
         return Response.json({
-          protocolVersion: 29, ready: true, flashTransferSupported: false,
+          protocolVersion: 36, ready: true, flashTransferSupported: false,
         })
       }),
     })
@@ -407,9 +394,7 @@ describe('QQNTClient streaming transport', () => {
     await expect(client.createFlashTransfer([{
       kind: 'file', name: 'alpha.bin', size: 3, source: { size: 3, stream: source },
     }])).resolves.toEqual({ fileSetId: 'set', shareLink: 'https://qfile.qq.com/q/code' })
-    expect(requests).toEqual([
-      'http://bridge.invalid/v1/status', 'http://bridge.invalid/v1/flash-transfers',
-    ])
+    expect(requests).toEqual(['http://bridge.invalid/v1/flash-transfers'])
     expect(source).toHaveBeenCalledTimes(1)
   })
 
@@ -586,7 +571,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 24 }))
+        response.end(JSON.stringify({ protocolVersion: 36 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -675,19 +660,20 @@ describe('QQNTClient streaming transport', () => {
     expect(manifest).toMatchObject({
       conversationId: '1:uid', originRequestId: 'origin-1',
       replyToId: 'old-account-view-id', replyToSequence: '571',
-      media: [{
-        mimeType: 'video/mp4', width: 320, height: 200, duration: 9, size: 5,
-        md5: '7cfdd07889b3295d6a550914ab35e068',
-        sha1: '11966ab9c099f8fabefac54c08d5be2bd8c903af',
-        sha1Checkpoints: [videoSha1],
-        file10MMd5: '7cfdd07889b3295d6a550914ab35e068',
-        thumbnail: {
-          size: thumbnail.length, md5: thumbnailMd5, sha1: thumbnailSha1,
-          width: 320, height: 180,
+      parts: [{ type: 'text', text: 'caption' }, {
+        type: 'media',
+        media: {
+          mimeType: 'video/mp4', width: 320, height: 200, duration: 9, size: 5,
+          md5: '7cfdd07889b3295d6a550914ab35e068',
+          sha1: '11966ab9c099f8fabefac54c08d5be2bd8c903af',
+          sha1Checkpoints: [videoSha1],
+          file10MMd5: '7cfdd07889b3295d6a550914ab35e068',
+          thumbnail: {
+            size: thumbnail.length, md5: thumbnailMd5, sha1: thumbnailSha1,
+            width: 320, height: 180,
+          },
         },
-      }],
-      uploadedMedia: [{
-        kind: 'video', fileUuid: 'video-uuid',
+        prepared: { kind: 'video', fileUuid: 'video-uuid' },
       }],
     })
     expect(manifest).not.toHaveProperty('mediaFraming')
@@ -706,7 +692,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 24 }))
+        response.end(JSON.stringify({ protocolVersion: 36 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -762,7 +748,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 24 }))
+        response.end(JSON.stringify({ protocolVersion: 36 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -831,7 +817,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 34, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -873,10 +859,9 @@ describe('QQNTClient streaming transport', () => {
     expect(progress).toEqual([[0, 2], [1, 3]])
     expect(streamCalls).toEqual([1, 1])
     expect(manifest).toMatchObject({
-      media: [{ name: 'one.png' }, { name: 'two.png' }],
-      uploadedMedia: [
-        { kind: 'image', fileUuid: 'one.png-uuid' },
-        { kind: 'image', fileUuid: 'two.png-uuid' },
+      parts: [
+        { type: 'media', media: { name: 'one.png' }, prepared: { kind: 'image', fileUuid: 'one.png-uuid' } },
+        { type: 'media', media: { name: 'two.png' }, prepared: { kind: 'image', fileUuid: 'two.png-uuid' } },
       ],
     })
     expect(manifest).not.toHaveProperty('mediaFraming')
@@ -931,8 +916,11 @@ describe('QQNTClient streaming transport', () => {
     expect(prepareCalls).toBe(1)
     expect(stream).not.toHaveBeenCalled()
     expect(messageManifest).toMatchObject({
-      media: [{ name: 'rapid.bin', ...hashes }],
-      uploadedMedia: [{ kind: 'file', fileUuid: 'rapid-uuid', exists: true, commandId: 95 }],
+      parts: [{
+        type: 'media',
+        media: { name: 'rapid.bin', ...hashes },
+        prepared: { kind: 'file', fileUuid: 'rapid-uuid', exists: true, commandId: 95 },
+      }],
     })
   })
 
@@ -1883,7 +1871,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 21, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       prepared++
@@ -1910,26 +1898,12 @@ describe('QQNTClient streaming transport', () => {
     expect(manifest).toMatchObject({ media: [{ kind: 'voice', name: 'voice.ogg' }] })
   })
 
-  it('rejects voice sends against a v20 bridge before posting bytes', async () => {
-    const fetch = vi.fn(async () => Response.json({ protocolVersion: 20, ready: true }))
-    const client = new QQNTClient({ endpoint: 'http://bridge.invalid/v1', fetch })
-    await expect(client.sendMessage('c', [{
-      type: 'media',
-      media: {
-        kind: 'file', voice: true, name: 'voice.ogg',
-        source: { async *stream() { yield Uint8Array.of(1) } },
-      },
-    }])).rejects.toThrow('protocol 21 is required')
-    expect(fetch).toHaveBeenCalledOnce()
-  })
-
-  it('requests native voice transcription from protocol 32 bridges', async () => {
+  it('requests native voice transcription directly on protocol 36', async () => {
     const locator = {
       messageId: 'voice-message', elementId: 'voice-element', chatType: 2 as const,
       peerUid: 'group', kind: 'voice' as const, fileName: 'voice.ogg',
     }
     const fetch = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
-      if (String(input).endsWith('/status')) return Response.json({ protocolVersion: 32, ready: true })
       expect(String(input)).toBe('http://bridge.invalid/v1/messages/voice/transcribe')
       expect(init).toMatchObject({ method: 'POST', body: JSON.stringify(locator) })
       return Response.json({ transcript: '识别成功' })
@@ -1939,23 +1913,8 @@ describe('QQNTClient streaming transport', () => {
     await expect(client.transcribeVoice(locator)).resolves.toEqual({ transcript: '识别成功' })
   })
 
-  it('rejects playable-video sends against a v23 bridge before hashing or posting bytes', async () => {
-    const fetch = vi.fn(async () => Response.json({ protocolVersion: 23, ready: true }))
-    const stream = vi.fn(async function* () { yield Uint8Array.of(1) })
-    const client = new QQNTClient({ endpoint: 'http://bridge.invalid/v1', fetch })
-    await expect(client.sendMessage('c', [{
-      type: 'media',
-      media: {
-        kind: 'file', name: 'video.mp4', mimeType: 'video/mp4', source: { stream },
-      },
-    }])).rejects.toThrow('protocol 24 is required')
-    expect(fetch).toHaveBeenCalledOnce()
-    expect(stream).not.toHaveBeenCalled()
-  })
-
-  it('posts encoded administrator role updates only to protocol 25 bridges', async () => {
+  it('posts encoded administrator role updates directly on protocol 36', async () => {
     const fetch = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
-      if (String(input).endsWith('/status')) return Response.json({ protocolVersion: 25, ready: true })
       expect(String(input)).toBe('http://bridge.invalid/v1/conversations/2%3Agroup/members/member%2Fopaque/role')
       expect(init).toMatchObject({ method: 'POST', body: JSON.stringify({ role: 'administrator' }) })
       return Response.json({ ok: true })
@@ -1964,16 +1923,7 @@ describe('QQNTClient streaming transport', () => {
 
     await client.setMemberRole('2:group', 'member/opaque', 'administrator')
 
-    expect(fetch).toHaveBeenCalledTimes(2)
-  })
-
-  it('rejects administrator updates against protocol 24 before posting', async () => {
-    const fetch = vi.fn(async () => Response.json({ protocolVersion: 24, ready: true }))
-    const client = new QQNTClient({ endpoint: 'http://bridge.invalid/v1', fetch })
-
-    await expect(client.setMemberRole('2:group', 'member', 'administrator'))
-      .rejects.toThrow('protocol 25 is required')
-    expect(fetch).toHaveBeenCalledOnce()
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 
   it('posts member moderation and native user block operations', async () => {

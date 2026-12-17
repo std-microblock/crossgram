@@ -1001,7 +1001,7 @@ export class MessageStore {
 
   private async _upsertConversation(db: Database, session: PlatformSession, conversation: IMConversation, unreadCount: number | undefined, now: Date): Promise<IMConversationRow> {
     if (conversation.kind === 'direct') {
-      await this._upsertUsers(db, session.platformId, [{ id: conversation.id, firstName: conversation.title, avatar: conversation.avatar }], now)
+      await this._upsertUsers(db, session.platformId, [{ id: conversation.id, firstName: conversation.title, avatar: conversation.avatar, metadata: conversation.metadata }], now)
     }
     const existing = await this._conversationRow(session.platformSessionId, conversation.id, db)
     const values = conversationRowValues(session.platformSessionId, conversation, existing, unreadCount, now)

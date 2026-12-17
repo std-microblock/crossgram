@@ -1,23 +1,40 @@
-import type { Context } from 'cordis'
+import type { Context, Logger } from 'cordis'
 import z from 'schemastery'
-import type {
-  IMConversation, IMConversationMemberPage, IMConversationRef, IMDialogPage, IMEvent,
-  IMMessage, IMMessageInput, IMPageQuery, IMPlatform, IMPlatformAccount, IMTransferOptions,
-  IMUser, PlatformCapabilities, PlatformSession, Unsubscribe,
+import {
+  BoundedMap, formatError, IMMessageSendRejectedError, isPlainObject, KeyedQueue, mapConcurrent,
+  resolvePlatformPluginId, slicePage, toUnixSeconds, unixNow,
+  type IMConversation, type IMConversationMemberPage, type IMConversationPermissions, type IMConversationRef,
+  type IMDialogPage, type IMEvent, type IMMessage, type IMMessageInput, type IMPageQuery, type IMPlatform,
+  type IMPlatformAccount, type IMTransferOptions, type IMUser, type PlatformCapabilities, type PlatformSession,
+  type Unsubscribe,
 } from '@mtproto-relay/bridge'
-import { IMMessageSendRejectedError, resolvePlatformPluginId } from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import { startCallbackServer, type CallbackServer } from './callback.js'
 import { ComWeChatClient, normalizeEndpoint } from './client.js'
 import type { ComWeChatCallback, ComWeChatContact } from './types.js'
 
-const DEFAULT_ENDPOINT = 'http://127.0.0.1:18888/api/'
-const DEFAULT_CALLBACK_HOST = '127.0.0.1'
-const DEFAULT_CALLBACK_PORT = 23_456
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
-const DEFAULT_MAX_CALLBACK_BYTES = 1_048_576
-const DEFAULT_MAX_CALLBACK_CONNECTIONS = 32
+const DEFAULTS = {
+  endpoint: 'http://127.0.0.1:18888/api/',
+  callbackHost: '127.0.0.1',
+  callbackPort: 23_456,
+  requestTimeoutMs: 30_000,
+  maxCallbackBytes: 1_048_576,
+  maxCallbackConnections: 32,
+} as const
+
+const MEMBER_PERMISSIONS: IMConversationPermissions = {
+  manageConversation: false, manageMembers: false, deleteAnyMessage: false,
+  editAnyMessage: false, pinMessages: false, inviteMembers: false,
+}
+
+const CALLBACK_PLACEHOLDERS: Record<number, string> = {
+  3: '[WeChat image attachment unavailable: local media import is disabled]',
+  34: '[WeChat voice message unavailable: local media import is disabled]',
+  43: '[WeChat video attachment unavailable: local media import is disabled]',
+  47: '[WeChat animated sticker unavailable]',
+  2004: '[WeChat file attachment unavailable: local media import is disabled]',
+}
 
 export interface Config {
   endpoint?: string
@@ -30,24 +47,28 @@ export interface Config {
 }
 
 export const Config = z.object({
-  endpoint: z.transform(z.string(), normalizeEndpoint).default(DEFAULT_ENDPOINT),
-  callbackPort: z.natural().min(1).max(65_535).default(DEFAULT_CALLBACK_PORT),
-  requestTimeoutMs: z.natural().min(1).max(300_000).default(DEFAULT_REQUEST_TIMEOUT_MS),
-  maxCallbackBytes: z.natural().min(1).max(16 * 1024 * 1024).default(DEFAULT_MAX_CALLBACK_BYTES),
-  maxCallbackConnections: z.natural().min(1).max(1_024).default(DEFAULT_MAX_CALLBACK_CONNECTIONS),
-}).i18n({
-  'en-US': enUS,
-  'zh-CN': zhCN,
-})
+  endpoint: z.transform(z.string(), normalizeEndpoint).default(DEFAULTS.endpoint),
+  callbackPort: z.natural().min(1).max(65_535).default(DEFAULTS.callbackPort),
+  requestTimeoutMs: z.natural().min(1).max(300_000).default(DEFAULTS.requestTimeoutMs),
+  maxCallbackBytes: z.natural().min(1).max(16 * 1024 * 1024).default(DEFAULTS.maxCallbackBytes),
+  maxCallbackConnections: z.natural().min(1).max(1_024).default(DEFAULTS.maxCallbackConnections),
+}).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-wechat'
 export const inject = ['imPlatform']
 
 export function apply(ctx: Context, config: Config = {}): void {
   const id = resolvePlatformPluginId(ctx, 'wechat')
-  const platform = new ComWeChatPlatform(config, ctx.logger('platform-wechat'))
-  ctx.imPlatform.register(platform, id)
-  ctx.effect(() => () => platform.stop())
+  ctx.effect(() => {
+    const platform = new ComWeChatPlatform(config, ctx.logger('platform-wechat'))
+    try {
+      const unregister = ctx.imPlatform.register(platform, id)
+      return async () => { try { await unregister() } finally { await platform.stop() } }
+    } catch (error) {
+      void platform.stop().catch(() => {})
+      throw error
+    }
+  }, `platform-wechat(${id})`)
 }
 
 export class ComWeChatPlatform implements IMPlatform {
@@ -69,86 +90,76 @@ export class ComWeChatPlatform implements IMPlatform {
   private readonly callbackPort: number
   private readonly maxCallbackBytes: number
   private readonly maxCallbackConnections: number
-  private readonly logger?: ComWeChatLogger
+  private readonly lifecycle = new KeyedQueue()
+  private readonly users = new BoundedMap<string, IMUser>(10_000)
+  private readonly conversations = new BoundedMap<string, IMConversation>(10_000)
   private callback?: CallbackServer
-  private callbackGeneration?: number
-  private callbackSubscribed = false
-  private lifecycle: Promise<void> = Promise.resolve()
   private generation = 0
-  private requestedGeneration?: number
+  private desiredGeneration?: number
   private selfId?: string
-  private readonly users = new Map<string, IMUser>()
-  private readonly conversations = new Map<string, IMConversation>()
 
-  constructor(config: Config = {}, logger?: ComWeChatLogger) {
-    this.logger = logger
-    this.callbackPort = config.callbackPort ?? DEFAULT_CALLBACK_PORT
-    this.maxCallbackBytes = config.maxCallbackBytes ?? DEFAULT_MAX_CALLBACK_BYTES
-    this.maxCallbackConnections = config.maxCallbackConnections ?? DEFAULT_MAX_CALLBACK_CONNECTIONS
+  constructor(config: Config = {}, private readonly logger?: Pick<Logger, 'warn'>) {
+    this.callbackPort = config.callbackPort ?? DEFAULTS.callbackPort
+    this.maxCallbackBytes = config.maxCallbackBytes ?? DEFAULTS.maxCallbackBytes
+    this.maxCallbackConnections = config.maxCallbackConnections ?? DEFAULTS.maxCallbackConnections
     this.client = new ComWeChatClient({
-      endpoint: config.endpoint ?? DEFAULT_ENDPOINT,
-      requestTimeoutMs: config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      endpoint: config.endpoint ?? DEFAULTS.endpoint,
+      requestTimeoutMs: config.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs,
       fetch: config.fetch,
       onWarning: (message) => this.logger?.warn('%s', message),
     })
   }
 
   async stop(): Promise<void> {
-    this.requestedGeneration = undefined
-    await this.queueLifecycle(async () => {
-      if (this.requestedGeneration !== undefined) return
-      await this.disposeCallback()
+    this.desiredGeneration = undefined
+    await this.lifecycle.run('callback', async () => {
+      if (this.desiredGeneration === undefined) await this.disposeCallback()
     })
+  }
+
+  private assertCurrent(generation: number): void {
+    if (this.desiredGeneration === generation) return
+    const reason = this.desiredGeneration === undefined ? 'stopped' : 'replaced'
+    throw new Error(`ComWeChat callback subscription was ${reason} before it started`)
   }
 
   private async disposeCallback(): Promise<void> {
     const callback = this.callback
-    const shouldStopCallback = Boolean(callback) || this.callbackSubscribed
+    if (!callback) return
     this.callback = undefined
-    this.callbackGeneration = undefined
-    this.callbackSubscribed = false
     let closeError: unknown
     try {
-      await callback?.close()
+      await callback.close()
     } catch (error) {
       closeError = error
     }
-    if (shouldStopCallback) await this.stopCallback()
+    try {
+      await this.client.stopCallback()
+    } catch (error) {
+      this.logger?.warn('ComWeChat callback unhook failed: %s', formatError(error))
+    }
     if (closeError) throw closeError
   }
 
   async getAccount(): Promise<IMPlatformAccount> {
     if (!await this.client.isLoggedIn()) throw new Error('ComWeChat is not logged in')
     const response = await this.client.getSelfInfo()
-    const data = asObject(response.data)
+    const data = isPlainObject(response.data) ? response.data : undefined
     const id = stringId(data?.wxId)
     if (!id) throw new Error('ComWeChat self info did not contain data.wxId')
     this.selfId = id
-    const user = this.mapUser({
-      wxid: id,
-      wxNickName: data?.wxNickName,
-      nickname: data?.nickname ?? data?.nickName,
-    })
-    if (!user) throw new Error('ComWeChat self info did not contain a supported user ID')
-    return { credentials: {}, user }
+    return { credentials: {}, user: this.cacheUser(id, pickNickname(data) ?? id) }
   }
 
-  async subscribe(
-    _session: PlatformSession,
-    handler: (event: IMEvent) => void | Promise<void>,
-  ): Promise<Unsubscribe> {
+  async subscribe(_session: PlatformSession, handler: (event: IMEvent) => void | Promise<void>): Promise<Unsubscribe> {
     const generation = ++this.generation
-    this.requestedGeneration = generation
-    return this.queueLifecycle(async () => {
-      if (this.requestedGeneration !== generation) {
-        throw new Error('ComWeChat callback subscription was replaced before it started')
-      }
+    this.desiredGeneration = generation
+    return this.lifecycle.run('callback', async () => {
+      this.assertCurrent(generation)
       await this.disposeCallback()
-      if (this.requestedGeneration !== generation) {
-        throw new Error('ComWeChat callback subscription was replaced before it started')
-      }
+      this.assertCurrent(generation)
       const callback = await startCallbackServer({
-        host: DEFAULT_CALLBACK_HOST,
+        host: DEFAULTS.callbackHost,
         port: this.callbackPort,
         maxBytes: this.maxCallbackBytes,
         maxConnections: this.maxCallbackConnections,
@@ -159,29 +170,19 @@ export class ComWeChatPlatform implements IMPlatform {
         onWarning: (message, error) => this.logger?.warn('%s: %s', message, formatError(error)),
       })
       this.callback = callback
-      this.callbackGeneration = generation
       try {
-        if (this.requestedGeneration !== generation) {
-          await this.disposeCallback()
-          throw new Error('ComWeChat callback subscription was stopped before it started')
-        }
+        this.assertCurrent(generation)
         await this.client.startCallback(this.callbackPort)
-        if (this.requestedGeneration !== generation || this.callback !== callback || this.callbackGeneration !== generation) {
-          await this.disposeCallback()
-          throw new Error('ComWeChat callback subscription was stopped before it started')
-        }
-        this.callbackSubscribed = true
+        this.assertCurrent(generation)
       } catch (error) {
         if (this.callback === callback) await this.disposeCallback()
         throw error
       }
-      return async () => {
-        await this.queueLifecycle(async () => {
-          if (this.callback !== callback || this.callbackGeneration !== generation) return
-          if (this.requestedGeneration === generation) this.requestedGeneration = undefined
-          await this.disposeCallback()
-        })
-      }
+      return () => this.lifecycle.run('callback', async () => {
+        if (this.callback !== callback) return
+        if (this.desiredGeneration === generation) this.desiredGeneration = undefined
+        await this.disposeCallback()
+      })
     })
   }
 
@@ -197,41 +198,20 @@ export class ComWeChatPlatform implements IMPlatform {
     )
   }
 
-  private async stopCallback(): Promise<void> {
-    try {
-      await this.client.stopCallback()
-    } catch (error) {
-      this.logger?.warn('ComWeChat callback unhook failed: %s', formatError(error))
-    }
-  }
-
-  private queueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
-    const transition = this.lifecycle.then(operation, operation)
-    this.lifecycle = transition.then(() => undefined, () => undefined)
-    return transition
-  }
-
   async getDialogs(_session: PlatformSession, query: IMPageQuery = {}): Promise<IMDialogPage> {
-    const contacts = await this.client.getContacts()
-    const dialogs = contacts.flatMap((contact) => {
+    const dialogs = (await this.client.getContacts()).flatMap((contact) => {
       const conversation = this.mapConversation(contact)
       return conversation ? [{ conversation, unreadCount: 0 }] : []
     })
-    const start = pageStart(dialogs, query)
-    const limit = clampLimit(query.limit)
-    const page = dialogs.slice(start, start + limit)
-    return {
-      dialogs: page,
-      total: dialogs.length,
-      nextCursor: start + page.length < dialogs.length ? String(start + page.length) : undefined,
-    }
+    const page = slicePage(dialogs, (dialog) => dialog.conversation.id, query)
+    return { dialogs: page.items, total: page.total, nextCursor: page.nextCursor }
   }
 
   async getUser(_session: PlatformSession, userId: string): Promise<IMUser | null> {
     const cached = this.users.get(userId)
     if (cached) return cached
     const contact = (await this.client.getContacts()).find((item) => contactId(item) === userId)
-    return contact ? this.mapUser(contact) : null
+    return contact ? this.cacheUser(userId, contactTitle(contact, userId)) : null
   }
 
   async getConversationMembers(
@@ -240,43 +220,23 @@ export class ComWeChatPlatform implements IMPlatform {
     query: IMPageQuery = {},
   ): Promise<IMConversationMemberPage> {
     if (!isGroupId(conversation.id)) return { members: [], total: 0 }
-    const contacts = (await this.client.getGroupMembers(conversation.id)).filter(contactId)
-    const start = pageStart(contacts.map((contact) => ({ conversation: { id: contactId(contact)! } })), query)
-    const limit = clampLimit(query.limit)
-    const pageContacts = contacts.slice(start, start + limit)
-    const members = (await mapWithConcurrency(
-      pageContacts,
-      8,
-      contact => this.withGroupMemberNickname(conversation.id, contact),
-    )).flatMap((contact) => {
-      const user = this.mapUser(contact)
-      return user ? [{
-        user,
-        role: 'member' as const,
-        permissions: {
-          manageConversation: false,
-          manageMembers: false,
-          deleteAnyMessage: false,
-          editAnyMessage: false,
-          pinMessages: false,
-          inviteMembers: false,
-        },
-      }] : []
+    const entries = (await this.client.getGroupMembers(conversation.id))
+      .flatMap((contact) => {
+        const id = contactId(contact)
+        return id ? [{ id, contact }] : []
+      })
+    const page = slicePage(entries, (entry) => entry.id, query)
+    const members = await mapConcurrent(page.items, 8, async ({ id, contact }) => {
+      const enriched = await this.withGroupMemberNickname(conversation.id, id, contact)
+      return { user: this.cacheUser(id, contactTitle(enriched, id)), role: 'member' as const, permissions: MEMBER_PERMISSIONS }
     })
-    return {
-      members,
-      total: contacts.length,
-      nextCursor: start + pageContacts.length < contacts.length ? String(start + pageContacts.length) : undefined,
-    }
+    return { members, total: page.total, nextCursor: page.nextCursor }
   }
 
-  private async withGroupMemberNickname(chatroomId: string, contact: ComWeChatContact): Promise<ComWeChatContact> {
-    const wxid = contactId(contact)
-    if (!wxid) return contact
+  private async withGroupMemberNickname(chatroomId: string, wxid: string, contact: ComWeChatContact): Promise<ComWeChatContact> {
     try {
       const response = await this.client.getGroupMemberNickname(chatroomId, wxid)
-      const data = asObject(response.data) ?? response
-      const nickname = stringId(data.wxNickName) ?? stringId(data.nickname) ?? stringId(data.nickName)
+      const nickname = pickNickname(isPlainObject(response.data) ? response.data : response)
       return nickname ? { ...contact, wxNickName: nickname } : contact
     } catch (error) {
       this.logger?.warn('ComWeChat group member nickname lookup failed: %s', formatError(error))
@@ -292,40 +252,30 @@ export class ComWeChatPlatform implements IMPlatform {
       return
     }
     const group = isGroupId(sender)
-    const outgoing = isTrue(raw.isSendMsg)
+    const outgoing = raw.isSendMsg === true || raw.isSendMsg === 1 || raw.isSendMsg === '1'
     const senderId = outgoing ? stringId(raw.self) ?? this.selfId : group ? stringId(raw.wxid) ?? sender : sender
     if (!senderId) {
       this.logger?.warn('ComWeChat outgoing callback has no self ID')
       return
     }
     const conversation = this.getCallbackConversation(sender, group)
-    const timestamp = callbackTimestamp(raw.timestamp ?? raw.time)
-    if (type === 2005) {
-      const messageId = stringId(raw.msgid)
-      if (!messageId) {
-        this.logger?.warn('ComWeChat revoke callback has no message ID')
-        return
-      }
-      return { type: 'message-delete', eventId: `wechat-revoke:${messageId}`, conversation, messageIds: [messageId], timestamp }
-    }
+    const rawTs = toUnixSeconds(raw.timestamp ?? raw.time, -1)
+    const timestamp = rawTs < 0 ? unixNow() : rawTs
     const messageId = stringId(raw.msgid)
     if (!messageId) {
-      this.logger?.warn('ComWeChat callback has no message ID')
+      this.logger?.warn('ComWeChat %scallback has no message ID', type === 2005 ? 'revoke ' : '')
       return
     }
-    const text = callbackText(type, raw.message)
-    if (!text) return
+    if (type === 2005) {
+      return { type: 'message-delete', eventId: `wechat-revoke:${messageId}`, conversation, messageIds: [messageId], timestamp }
+    }
     return {
       type: 'message',
       conversation,
       message: {
-        id: messageId,
-        conversationId: conversation.id,
-        senderId,
-        sender: this.users.get(senderId),
-        timestamp,
-        outgoing,
-        content: { parts: [{ type: 'text', text }] },
+        id: messageId, conversationId: conversation.id, senderId, sender: this.users.get(senderId),
+        timestamp, outgoing,
+        content: { parts: [{ type: 'text', text: callbackText(type, raw.message) }] },
         metadata: { comWeChatType: type ?? -1 },
       },
     }
@@ -337,13 +287,11 @@ export class ComWeChatPlatform implements IMPlatform {
       this.logger?.warn('ComWeChat contact has no supported ID')
       return
     }
-    const conversation: IMConversation = {
-      id,
-      kind: isGroupId(id) ? 'group' : 'direct',
-      title: contactTitle(contact, id),
-    }
+    const group = isGroupId(id)
+    const title = contactTitle(contact, id)
+    const conversation: IMConversation = { id, kind: group ? 'group' : 'direct', title }
     this.conversations.set(id, conversation)
-    if (!isGroupId(id)) this.mapUser(contact)
+    if (!group) this.cacheUser(id, title)
     return conversation
   }
 
@@ -355,104 +303,35 @@ export class ComWeChatPlatform implements IMPlatform {
     return conversation
   }
 
-  private mapUser(contact: ComWeChatContact): IMUser | undefined {
-    const id = contactId(contact)
-    if (!id) return
-    const user: IMUser = { id, firstName: contactTitle(contact, id), metadata: { wechatId: id } }
+  private cacheUser(id: string, firstName: string): IMUser {
+    const user: IMUser = { id, firstName, metadata: { wechatId: id } }
     this.users.set(id, user)
     return user
   }
 }
 
-function callbackText(type: number | undefined, value: unknown): string | undefined {
+function callbackText(type: number | undefined, value: unknown): string {
   const message = typeof value === 'string' ? value : ''
   if (type === 1) return message || '[WeChat text message]'
-  if (type === 3) return '[WeChat image attachment unavailable: local media import is disabled]'
-  if (type === 34) return '[WeChat voice message unavailable: local media import is disabled]'
-  if (type === 43) return '[WeChat video attachment unavailable: local media import is disabled]'
-  if (type === 47) return '[WeChat animated sticker unavailable]'
   if (type === 48) return message ? `[WeChat location] ${message}` : '[WeChat location]'
   if (type === 49) return message || '[WeChat shared content]'
-  if (type === 2004) return '[WeChat file attachment unavailable: local media import is disabled]'
+  if (type !== undefined && CALLBACK_PLACEHOLDERS[type]) return CALLBACK_PLACEHOLDERS[type]
   return type === undefined ? '[WeChat unsupported message]' : `[WeChat unsupported message type ${type}]`
 }
 
-function contactId(contact: ComWeChatContact): string | undefined {
-  return stringId(contact.wxid) ?? stringId(contact.id) ?? stringId(contact.userName)
+const isGroupId = (id: string) => id.includes('@chatroom')
+const stringId = (value: unknown): string | undefined =>
+  typeof value === 'string' && value ? value : typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined
+const numberValue = (value: unknown): number | undefined => {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN
+  return Number.isFinite(n) ? n : undefined
 }
-
-function contactTitle(contact: ComWeChatContact, fallback: string): string {
-  return stringId(contact.wxRemark) ?? stringId(contact.remark) ?? stringId(contact.remarkName) ?? stringId(contact.wxNickName)
-    ?? stringId(contact.nickname) ?? stringId(contact.nickName) ?? fallback
-}
-
-function isGroupId(id: string): boolean {
-  return id.includes('@chatroom')
-}
-
-function callbackTimestamp(value: unknown): number {
-  const timestamp = numberValue(value)
-  if (timestamp === undefined || timestamp < 0) return Math.floor(Date.now() / 1_000)
-  return Math.floor(timestamp > 100_000_000_000 ? timestamp / 1_000 : timestamp)
-}
-
-function stringId(value: unknown): string | undefined {
-  if (typeof value === 'string' && value) return value
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
-}
-
-function numberValue(value: unknown): number | undefined {
-  const number = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
-  return Number.isFinite(number) ? number : undefined
-}
-
-function isTrue(value: unknown): boolean {
-  return value === true || value === 1 || value === '1'
-}
-
-function asObject(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-}
-
-function pageStart(items: Array<{ conversation: { id: string } }>, query: IMPageQuery): number {
-  if (query.afterId) {
-    const index = items.findIndex((item) => item.conversation.id === query.afterId)
-    return index < 0 ? 0 : index + 1
-  }
-  if (!query.cursor) return 0
-  const value = Number(query.cursor)
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid ComWeChat cursor: ${query.cursor}`)
-  return value
-}
-
-function clampLimit(limit = 100): number {
-  return Math.max(0, Math.min(Math.trunc(limit), 1_000))
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  mapper: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length)
-  let next = 0
-  const worker = async () => {
-    while (next < items.length) {
-      const index = next++
-      results[index] = await mapper(items[index]!)
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
-  return results
-}
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-interface ComWeChatLogger {
-  warn(format: string, ...args: unknown[]): void
-}
+const pickNickname = (obj: Record<string, unknown> | undefined) =>
+  stringId(obj?.wxNickName) ?? stringId(obj?.nickname) ?? stringId(obj?.nickName)
+const contactId = (contact: ComWeChatContact) =>
+  stringId(contact.wxid) ?? stringId(contact.id) ?? stringId(contact.userName)
+const contactTitle = (contact: ComWeChatContact, fallback: string) =>
+  stringId(contact.wxRemark) ?? stringId(contact.remark) ?? stringId(contact.remarkName) ?? pickNickname(contact) ?? fallback
 
 export { ComWeChatClient, normalizeEndpoint } from './client.js'
 export { startCallbackServer } from './callback.js'

@@ -53,7 +53,7 @@ describe('QQ store animated sticker object contract E2E', () => {
         stickers.find((sticker) => sticker.stickerId === stickerId) ?? null),
       stickerSource: vi.fn(() => { throw new Error('metadata projection must not open sticker bytes') }),
     }
-    const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, undefined, 'qqnt')
+    const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, 'qqnt')
     const registry = new IMStickerService(ctx)
     registry.register(provider, 'qqnt:stickers')
     const rpc = new StickerRpc(
@@ -128,7 +128,7 @@ describe('QQ store animated sticker object contract E2E', () => {
         return { size: bytes.length, async *stream() { yield bytes } }
       }),
     }
-    const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, undefined, 'qqnt')
+    const provider = new QQStickerProvider(client as never, 'qqnt:stickers', undefined, 'qqnt')
     const registry = new IMStickerService(ctx)
     registry.register(provider, 'qqnt:stickers')
     const rpc = new StickerRpc(ctx.database, registry, { platformKind: 'qq', capabilities: { favoriteStickersAsPack: true } } as never, session)

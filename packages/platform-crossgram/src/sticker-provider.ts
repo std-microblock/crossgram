@@ -1,25 +1,30 @@
-import type {
-  IMSticker, IMStickerAsset, IMStickerPack, IMStickerProvider, JsonValue,
-  StickerPageQuery, StickerProviderContext,
+import {
+  BoundedMap, formatError, isHttpUrl, mapConcurrent,
+  type IMSticker, type IMStickerAsset, type IMStickerPack, type IMStickerProvider, type JsonValue,
+  type StickerPageQuery, type StickerProviderContext,
 } from '@mtproto-relay/bridge'
 import type { QQNTClient } from './client.js'
 import type { QQStickerReference, WireSticker, WireStickerPack } from './protocol.js'
 
+const STICKER_IMAGE_MIMES = new Set(['image/gif', 'image/apng', 'image/png', 'image/jpeg', 'image/webp', 'image/bmp'] as const)
+type StickerImageMime = typeof STICKER_IMAGE_MIMES extends Set<infer T> ? T : never
+
+interface QQStickerLogger {
+  warn(format: string, ...args: unknown[]): void
+}
+
 export class QQStickerProvider implements IMStickerProvider {
   readonly capabilities
+  private readonly favoriteAssets = new BoundedMap<string, { url: string, size: number, mimeType?: string }>(512)
 
   constructor(
     private readonly client: QQNTClient,
     private readonly providerId: string,
-    _removedMediaCache?: unknown,
     private readonly logger?: QQStickerLogger,
     ownerPlatformId?: string,
   ) {
     this.capabilities = { platformKinds: ['qq'], sessionScoped: true, ownerPlatformId }
   }
-
-  /** 已收藏商城表情在 QQ 表情 CDN 上的探测缓存（按 `favoriteResId` 索引）；客户端依赖该大小发起下载。 */
-  private readonly favoriteAssets = new Map<string, { url: string, size: number, mimeType?: string }>()
 
   async listPacks(_context: StickerProviderContext, query: StickerPageQuery = {}) {
     const page = await this.client.getStickerPacks(query)
@@ -45,19 +50,9 @@ export class QQStickerProvider implements IMStickerProvider {
 
   async listSavedStickers(_context: StickerProviderContext, query: StickerPageQuery = {}) {
     const page = await this.client.getSavedStickers(query)
-    const stickers = await mapConcurrent(page.stickers, 4, async (sticker) => {
-      try {
-        return await this.mapSticker(sticker)
-      } catch (error) {
-        this.logger?.warn(
-          'Skipping QQ saved sticker %s because its asset could not be prepared: %s',
-          sticker.stickerId,
-          error instanceof Error ? error.message : String(error),
-        )
-      }
-    })
     return {
-      stickers: stickers.filter((sticker): sticker is IMSticker => sticker !== undefined),
+      stickers: await this.mapStickers(page.stickers, (id, err) =>
+        this.logger?.warn('Skipping QQ saved sticker %s because its asset could not be prepared: %s', id, err)),
       nextCursor: page.nextCursor,
     }
   }
@@ -65,21 +60,20 @@ export class QQStickerProvider implements IMStickerProvider {
   async openAsset(_context: StickerProviderContext, sticker: IMSticker): Promise<IMStickerAsset> {
     const reference = sticker.locator as unknown as QQStickerReference | undefined
     if (!reference) throw new Error(`QQ sticker ${sticker.stickerId} has no native reference`)
-    if (reference.deferred) return emptyStickerAsset(sticker)
-    return { ...this.originalAsset(sticker, reference), mimeType: sticker.mimeType }
+    return {
+      source: this.client.stickerSource(reference, sticker.size),
+      mimeType: sticker.mimeType,
+      size: sticker.size,
+      width: sticker.width,
+      height: sticker.height,
+    }
   }
 
   async openThumbnail(_context: StickerProviderContext, sticker: IMSticker): Promise<IMStickerAsset | null> {
     const reference = sticker.locator as unknown as QQStickerReference | undefined
     if (!reference || reference.kind !== 'market' || !reference.animated || !sticker.thumbnail) return null
-    // QQ 商城动图同时提供静态 PNG，用作 Telegram 的 `m` 级缩略图。
-    const thumbnailReference: QQStickerReference = {
-      ...reference,
-      animated: false,
-      mimeType: 'image/png',
-    }
     return {
-      source: this.client.stickerSource(thumbnailReference, sticker.thumbnail.size),
+      source: this.client.stickerSource({ ...reference, animated: false, mimeType: 'image/png' }, sticker.thumbnail.size),
       mimeType: sticker.thumbnail.mimeType,
       size: sticker.thumbnail.size,
       width: sticker.thumbnail.width,
@@ -89,7 +83,7 @@ export class QQStickerProvider implements IMStickerProvider {
 
   async resolveAssetUrl(_context: StickerProviderContext, sticker: IMSticker) {
     const reference = sticker.locator as unknown as QQStickerReference | undefined
-    if (!reference || reference.deferred) return
+    if (!reference) return
     if (reference.kind === 'favorite' && reference.locator) {
       return this.client.resolveFileUrlForDirectDownload(reference.locator)
     }
@@ -98,7 +92,7 @@ export class QQStickerProvider implements IMStickerProvider {
       : reference.kind === 'favorite'
         ? reference.url ?? reference.path
         : reference.animated ? reference.dynamicPath : reference.staticPath
-    if (!isHttpUrl(url)) return
+    if (!url || !isHttpUrl(url)) return
     return this.client.inspectDirectUrl(url, Date.now() + 5 * 60_000)
   }
 
@@ -121,19 +115,8 @@ export class QQStickerProvider implements IMStickerProvider {
   }
 
   private async mapPack(pack: WireStickerPack): Promise<IMStickerPack> {
-    const mapped = await mapConcurrent(pack.stickers, 4, async (sticker) => {
-      try {
-        return await this.mapSticker(sticker)
-      } catch (error) {
-        this.logger?.warn(
-          'Skipping QQ sticker %s from pack %s because its asset could not be prepared: %s',
-          sticker.stickerId,
-          pack.packId,
-          error instanceof Error ? error.message : String(error),
-        )
-      }
-    })
-    const stickers = mapped.filter((sticker): sticker is IMSticker => sticker !== undefined)
+    const stickers = await this.mapStickers(pack.stickers, (id, err) =>
+      this.logger?.warn('Skipping QQ sticker %s from pack %s because its asset could not be prepared: %s', id, pack.packId, err))
     return {
       providerId: this.providerId,
       packId: pack.packId,
@@ -146,10 +129,21 @@ export class QQStickerProvider implements IMStickerProvider {
     }
   }
 
+  private async mapStickers(items: readonly WireSticker[], onSkip: (id: string, error: string) => void): Promise<IMSticker[]> {
+    const mapped = await mapConcurrent(items, 4, async (sticker) => {
+      try {
+        return await this.mapSticker(sticker)
+      } catch (error) {
+        onSkip(sticker.stickerId, formatError(error))
+      }
+    })
+    return mapped.filter((item): item is IMSticker => item !== undefined)
+  }
+
   private async mapSticker(sticker: WireSticker): Promise<IMSticker> {
     const reference = sticker.reference
-    const favorite = await this.servableFavoriteAsset(sticker)
-    const mapped: IMSticker = {
+    const favorite = await this.servableFavoriteAsset(reference)
+    return {
       providerId: this.providerId,
       stickerId: sticker.stickerId,
       packId: sticker.packId,
@@ -170,127 +164,41 @@ export class QQStickerProvider implements IMStickerProvider {
           }
         : undefined,
     }
-    return mapped
   }
 
-  /**
-   * 收藏的商城表情在无界面环境下走 `market` 路径会因本地缺失文件失败；
-   * 改用 `favoriteResId` 指向的 QQ 表情 CDN 副本对外提供。
-   */
+  /** 无界面环境下收藏商城表情缺失本地文件，改用 `favoriteResId` 指向的 QQ 表情 CDN 副本。 */
   private async servableFavoriteAsset(
-    sticker: WireSticker,
+    reference: QQStickerReference,
   ): Promise<{ reference: QQStickerReference, size: number, mimeType?: string } | undefined> {
-    const reference = sticker.reference
-    if (reference.kind !== 'market') return undefined
+    if (reference.kind !== 'market' || !reference.favoriteResId) return
     const resId = reference.favoriteResId
-    if (!resId) return undefined
     const url = favoriteStickerUrl(resId)
-    if (!url) return undefined
-    const cached = this.favoriteAssets.get(resId)
-    const measured = cached ?? await this.measureFavoriteAsset(resId, url)
-    if (!measured) return undefined
+    if (!url) return
+    let measured = this.favoriteAssets.get(resId)
+    if (!measured) {
+      const probed = await this.client.probeRemoteSticker(url).catch(() => undefined)
+      if (!probed) return
+      measured = { url, ...probed }
+      this.favoriteAssets.set(resId, measured)
+    }
+    const mimeType = measured.mimeType && STICKER_IMAGE_MIMES.has(measured.mimeType as StickerImageMime)
+      ? measured.mimeType as StickerImageMime
+      : reference.mimeType
     return {
       reference: {
         kind: 'favorite', resId, url, path: '',
         name: reference.name, animated: reference.animated,
-        mimeType: stickerImageMimeType(measured.mimeType) ?? reference.mimeType,
-        width: reference.width, height: reference.height,
-        size: measured.size,
+        mimeType, width: reference.width, height: reference.height, size: measured.size,
       },
       size: measured.size,
       mimeType: measured.mimeType ?? reference.mimeType,
     }
-  }
-
-  private async measureFavoriteAsset(
-    resId: string,
-    url: string,
-  ): Promise<{ url: string, size: number, mimeType?: string } | undefined> {
-    const measured = await this.client.probeRemoteSticker(url).catch(() => undefined)
-    if (!measured) return undefined
-    const entry = { url, ...measured }
-    this.favoriteAssets.set(resId, entry)
-    while (this.favoriteAssets.size > 512) {
-      this.favoriteAssets.delete(this.favoriteAssets.keys().next().value!)
-    }
-    return entry
-  }
-
-  private originalAsset(sticker: IMSticker, reference: QQStickerReference): IMStickerAsset {
-    return {
-      source: this.client.stickerSource(reference, sticker.size),
-      mimeType: reference.animated ? 'image/gif' : 'image/png',
-      size: sticker.size,
-      width: sticker.width,
-      height: sticker.height,
-    }
-  }
-}
-
-function stickerImageMimeType(
-  value: string | undefined,
-): 'image/gif' | 'image/apng' | 'image/png' | 'image/jpeg' | 'image/webp' | 'image/bmp' | undefined {
-  switch (value) {
-    case 'image/gif':
-    case 'image/apng':
-    case 'image/png':
-    case 'image/jpeg':
-    case 'image/webp':
-    case 'image/bmp':
-      return value
-    default:
-      return undefined
   }
 }
 
 /** 根据 `<uin>_...` 格式的 `resId` 构造 QQ 收藏表情 CDN URL。 */
 export function favoriteStickerUrl(resId: string): string | undefined {
   const [uin] = resId.split('_')
-  if (!uin || !/^\d+$/.test(uin)) return undefined
-  if (!/^[\w-]+$/.test(resId)) return undefined
+  if (!uin || !/^\d+$/.test(uin) || !/^[\w-]+$/.test(resId)) return
   return `https://p.qpic.cn/qq_expression/${uin}/${resId}/0`
-}
-
-function isHttpUrl(value: string | undefined): value is string {
-  if (!value) return false
-  try {
-    const protocol = new URL(value).protocol
-    return protocol === 'http:' || protocol === 'https:'
-  } catch {
-    return false
-  }
-}
-
-function emptyStickerAsset(sticker: IMSticker): IMStickerAsset {
-  return {
-    source: {
-      size: 0,
-      async *stream() {},
-    },
-    mimeType: sticker.mimeType,
-    size: 0,
-    width: sticker.width,
-    height: sticker.height,
-  }
-}
-
-interface QQStickerLogger {
-  warn(format: string, ...args: unknown[]): void
-}
-
-async function mapConcurrent<T, U>(
-  input: readonly T[],
-  concurrency: number,
-  transform: (item: T) => Promise<U>,
-): Promise<U[]> {
-  const output = new Array<U>(input.length)
-  let cursor = 0
-  const workers = Array.from({ length: Math.min(concurrency, input.length) }, async () => {
-    while (cursor < input.length) {
-      const index = cursor++
-      output[index] = await transform(input[index]!)
-    }
-  })
-  await Promise.all(workers)
-  return output
 }

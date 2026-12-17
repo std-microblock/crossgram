@@ -2,10 +2,8 @@ import { createHash } from 'node:crypto'
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { describe, expect, it, vi } from 'vitest'
 import { HighwayRequestHeadSchema, HighwayResponseHeadSchema } from './generated/qqnt/highway_pb.js'
-import {
-  decodeHighwayResponse, encodeHighwayFrame, QQHighwayUploadWriter, uploadHighway,
-  type QQHighwayUploadPlan,
-} from './highway.js'
+import { decodeHighwayResponse, encodeHighwayFrame, QQHighwayUploadWriter, uploadHighway } from './highway.js'
+import type { QQHighwayUploadPlan } from './protocol.js'
 
 const body = Buffer.from('payload')
 const plan: QQHighwayUploadPlan = {

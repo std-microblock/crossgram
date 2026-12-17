@@ -1,6 +1,6 @@
 import { Service, type Context } from 'cordis'
 import type { MessageStore } from './message-store.js'
-import { qqMessageSequenceFromMetadata } from './message-id.js'
+import { messageNativeSequence } from './message-id.js'
 import { PlatformDataService, type HistoryBackfillPage } from './platform-data.js'
 import type { ActivePlatformSession, IMPlatformService } from './platform-service.js'
 import type { IMConversationKind, IMHistoryQuery, JsonObject } from './platform.js'
@@ -43,8 +43,8 @@ export function isPassiveRpc(method: string | undefined): boolean {
   return !method || PASSIVE_RPC_METHODS.has(method) || PASSIVE_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
 }
 
-function toAnchor(message: { id: string, timestamp: number, metadata?: JsonObject }): StoredMessageAnchor {
-  const sequence = qqMessageSequenceFromMetadata(message.metadata)
+function toAnchor(message: { id: string, timestamp: number, nativeSequence?: string | number, metadata?: JsonObject }): StoredMessageAnchor {
+  const sequence = messageNativeSequence(message)
   return { id: message.id, timestamp: message.timestamp, ...(sequence !== undefined ? { sequence } : {}) }
 }
 

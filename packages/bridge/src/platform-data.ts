@@ -53,10 +53,11 @@ export class PlatformDataService {
   }
 
   private async _loadDialogsPage(query: IMPageQuery): Promise<IMDialogPage> {
-    const stored = await this._store.listDialogs(this._session.platformSessionId, {
+    const readStored = () => this._store.listDialogs(this._session.platformSessionId, {
       limit: query.limit, afterConversationId: query.afterId,
     })
     if (!this._platform.capabilities.history || !this._platform.getDialogs) {
+      const stored = await readStored()
       return { dialogs: stored, total: stored.length }
     }
     const pageLimit = query.limit ?? 100
@@ -77,6 +78,7 @@ export class PlatformDataService {
     try {
       upstreamPage = await this._platform.getDialogs(this._session, upstreamQuery)
     } catch (error) {
+      const stored = await readStored()
       if (!stored.length) throw error
       this._onTrace?.(
         'dialog upstream refresh failed; serving stored page session=%s dialogs=%d error=%s',
@@ -112,6 +114,8 @@ export class PlatformDataService {
   }
 
   private async _bridgeOwnedDialogs(): Promise<IMDialog[]> {
+    const conversations = await this._store.listConversations(this._session.platformSessionId)
+    if (!conversations.some((c) => c.metadata?.bridgeOwned === true)) return []
     const dialogs: IMDialog[] = []
     const seen = new Set<string>()
     await paginate(
@@ -133,7 +137,17 @@ export class PlatformDataService {
 
   private async _persistAndReconcile(upstream: readonly IMDialog[], stored: readonly IMDialog[]): Promise<void> {
     const persisted = new Map(stored.map((d) => [d.conversation.id, d]))
-    const changed = upstream.filter((d) => dialogNeedsPersistence(d, persisted.get(d.conversation.id)))
+    const changed = upstream.flatMap((d) => {
+      const prev = persisted.get(d.conversation.id)
+      if (!dialogNeedsPersistence(d, prev)) return []
+      return [{
+        ...d,
+        lastMessage: messageUnchanged(d.lastMessage, prev?.lastMessage) ? undefined : d.lastMessage,
+        readInboxMaxMessage: d.readInboxMaxMessage && d.readInboxMaxMessage.id === prev?.readInboxMaxMessage?.id
+          ? undefined
+          : d.readInboxMaxMessage,
+      }]
+    })
     if (changed.length) await this._store.ingestDialogs(this._session, changed)
     for (const dialog of upstream) {
       const prev = persisted.get(dialog.conversation.id)
@@ -314,17 +328,19 @@ const isLaterMessage = (candidate?: IMMessage, current?: IMMessage) =>
 
 const laterMessage = (a?: IMMessage, b?: IMMessage) => isLaterMessage(b, a) ? b : a
 
+function messageUnchanged(upstream?: IMMessage, stored?: IMMessage): boolean {
+  if (!upstream || !stored) return upstream === stored
+  return upstream.id === stored.id && upstream.timestamp === stored.timestamp && upstream.senderId === stored.senderId
+    && jsonEquals(upstream.content, stored.content) && jsonContains(stored.metadata ?? {}, upstream.metadata ?? {})
+}
+
 function dialogNeedsPersistence(upstream: IMDialog, stored?: IMDialog): boolean {
   if (!stored || upstream.unreadCount !== stored.unreadCount) return true
   const a = upstream.conversation
   const b = stored.conversation
   if (a.kind !== b.kind || a.title !== b.title || a.parentId !== b.parentId || a.spaceId !== b.spaceId
     || !jsonContains(b.metadata ?? {}, a.metadata ?? {})) return true
-  const am = upstream.lastMessage
-  const bm = stored.lastMessage
-  if (!am || !bm) return am !== bm
-  return am.id !== bm.id || am.timestamp !== bm.timestamp || am.senderId !== bm.senderId
-    || !jsonEquals(am.content, bm.content) || !jsonContains(bm.metadata ?? {}, am.metadata ?? {})
+  return !messageUnchanged(upstream.lastMessage, stored.lastMessage)
 }
 
 function uniqueDialogs(dialogs: readonly IMDialog[]): IMDialog[] {

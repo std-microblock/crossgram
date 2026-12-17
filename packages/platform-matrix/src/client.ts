@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { fetch as undiciFetch, ProxyAgent as UndiciProxyAgent } from 'undici'
+import { Readable } from 'node:stream'
+import { fetch as undiciFetch, ProxyAgent as UndiciProxyAgent, type RequestInit as UndiciRequestInit } from 'undici'
+import { isPlainObject, normalizeHttpUrl } from '@mtproto-relay/bridge'
 import type {
-  MatrixDirectAccountData, MatrixEvent, MatrixEventContextResponse, MatrixJoinedRoomsResponse, MatrixMembersResponse,
-  MatrixMessagesResponse, MatrixProfile, MatrixSyncResponse, MatrixWhoAmI,
+  MatrixEvent, MatrixEventContextResponse, MatrixMembersResponse, MatrixMessagesResponse,
+  MatrixProfile, MatrixSyncResponse, MatrixWhoAmI,
 } from './types.js'
 
 export interface MatrixClientOptions {
@@ -14,15 +16,24 @@ export interface MatrixClientOptions {
 }
 
 export class MatrixHttpError extends Error {
-  constructor(
-    readonly status: number,
-    readonly errcode: string | undefined,
-    message: string,
-  ) {
+  constructor(readonly status: number, readonly errcode: string | undefined, message: string) {
     super(message)
     this.name = 'MatrixHttpError'
   }
 }
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PUT'
+  query?: Record<string, string | number | boolean | undefined>
+  headers?: HeadersInit
+  body?: unknown
+  binaryBody?: BodyInit
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+const enc = encodeURIComponent
+const roomPath = (roomId: string, tail: string) => `/_matrix/client/v3/rooms/${enc(roomId)}/${tail}`
 
 export class MatrixClient {
   readonly homeserver: string
@@ -30,18 +41,19 @@ export class MatrixClient {
   private readonly requestTimeoutMs: number
   private readonly fetch: typeof globalThis.fetch
   private readonly proxyDispatcher?: UndiciProxyAgent
+  private closePromise?: Promise<void>
 
   constructor(options: MatrixClientOptions) {
     this.homeserver = options.homeserver.replace(/\/+$/, '')
     this.accessToken = options.accessToken
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
-    const proxy = normalizeHttpProxy(options.proxy)
+    const proxy = options.proxy?.trim() ? normalizeHttpUrl(options.proxy, 'Matrix proxy') : undefined
     if (options.fetch) {
       this.fetch = options.fetch
     } else if (proxy) {
       this.proxyDispatcher = new UndiciProxyAgent(proxy)
       this.fetch = ((input, init) => undiciFetch(input as string | URL, {
-        ...(init as import('undici').RequestInit),
+        ...(init as UndiciRequestInit),
         dispatcher: this.proxyDispatcher,
       }) as unknown as Promise<Response>) as typeof globalThis.fetch
     } else {
@@ -49,8 +61,8 @@ export class MatrixClient {
     }
   }
 
-  async close(): Promise<void> {
-    await this.proxyDispatcher?.close()
+  close(): Promise<void> {
+    return this.closePromise ??= this.proxyDispatcher?.close() ?? Promise.resolve()
   }
 
   whoAmI(): Promise<MatrixWhoAmI> {
@@ -58,70 +70,46 @@ export class MatrixClient {
   }
 
   getProfile(userId: string): Promise<MatrixProfile> {
-    return this.request(`/_matrix/client/v3/profile/${segment(userId)}`)
-  }
-
-  getJoinedRooms(): Promise<MatrixJoinedRoomsResponse> {
-    return this.request('/_matrix/client/v3/joined_rooms')
-  }
-
-  getDirectRooms(userId: string): Promise<MatrixDirectAccountData> {
-    return this.request(`/_matrix/client/v3/user/${segment(userId)}/account_data/m.direct`)
+    return this.request(`/_matrix/client/v3/profile/${enc(userId)}`)
   }
 
   getRoomState(roomId: string): Promise<MatrixEvent[]> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/state`)
+    return this.request(roomPath(roomId, 'state'))
   }
 
   getMembers(roomId: string): Promise<MatrixMembersResponse> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/members`, {
-      query: { membership: 'join' },
-    })
+    return this.request(roomPath(roomId, 'members'), { query: { membership: 'join' } })
   }
 
   getMessages(
     roomId: string,
     options: { from?: string, dir?: 'b' | 'f', limit?: number } = {},
   ): Promise<MatrixMessagesResponse> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/messages`, {
-      query: {
-        from: options.from,
-        dir: options.dir ?? 'b',
-        limit: options.limit ?? 20,
-      },
+    return this.request(roomPath(roomId, 'messages'), {
+      query: { from: options.from, dir: options.dir ?? 'b', limit: options.limit ?? 20 },
     })
   }
 
   getEvent(roomId: string, eventId: string): Promise<MatrixEvent> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/event/${segment(eventId)}`)
+    return this.request(roomPath(roomId, `event/${enc(eventId)}`))
   }
 
   getEventContext(roomId: string, eventId: string): Promise<MatrixEventContextResponse> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/context/${segment(eventId)}`, {
-      query: { limit: 0 },
-    })
+    return this.request(roomPath(roomId, `context/${enc(eventId)}`), { query: { limit: 0 } })
   }
 
-  sync(options: {
-    since?: string
-    timeout?: number
-    fullState?: boolean
-    signal?: AbortSignal
-  } = {}): Promise<MatrixSyncResponse> {
+  sync(options: { since?: string, timeout?: number, fullState?: boolean, signal?: AbortSignal } = {}): Promise<MatrixSyncResponse> {
+    const timeout = options.timeout ?? 0
     return this.request('/_matrix/client/v3/sync', {
-      query: {
-        since: options.since,
-        timeout: options.timeout ?? 0,
-        full_state: options.fullState,
-      },
+      query: { since: options.since, timeout, full_state: options.fullState },
       signal: options.signal,
-      timeoutMs: (options.timeout ?? 0) + this.requestTimeoutMs,
+      timeoutMs: timeout + this.requestTimeoutMs,
     })
   }
 
   async sendEvent(roomId: string, eventType: string, content: unknown, transactionId = randomUUID()): Promise<string> {
     const response = await this.request<{ event_id: string }>(
-      `/_matrix/client/v3/rooms/${segment(roomId)}/send/${segment(eventType)}/${segment(transactionId)}`,
+      roomPath(roomId, `send/${enc(eventType)}/${enc(transactionId)}`),
       { method: 'PUT', body: content },
     )
     return response.event_id
@@ -129,7 +117,7 @@ export class MatrixClient {
 
   async redactEvent(roomId: string, eventId: string, reason?: string): Promise<string> {
     const response = await this.request<{ event_id: string }>(
-      `/_matrix/client/v3/rooms/${segment(roomId)}/redact/${segment(eventId)}/${segment(randomUUID())}`,
+      roomPath(roomId, `redact/${enc(eventId)}/${enc(randomUUID())}`),
       { method: 'PUT', body: reason ? { reason } : {} },
     )
     return response.event_id
@@ -144,28 +132,14 @@ export class MatrixClient {
       onChunk?: (size: number) => void | Promise<void>
     } = {},
   ): Promise<string> {
-    const iterator = source[Symbol.asyncIterator]()
-    const body = new ReadableStream<Uint8Array>({
-      pull: async (controller) => {
-        if (options.signal?.aborted) {
-          controller.error(options.signal.reason ?? new Error('Matrix upload aborted'))
-          return
-        }
-        try {
-          const result = await iterator.next()
-          if (result.done) {
-            controller.close()
-            return
-          }
-          const chunk = result.value.slice()
-          await options.onChunk?.(chunk.length)
-          controller.enqueue(chunk)
-        } catch (error) {
-          controller.error(error)
-        }
-      },
-      cancel: async () => { await iterator.return?.() },
-    })
+    const body = Readable.toWeb(Readable.from((async function* () {
+      for await (const value of source) {
+        if (options.signal?.aborted) throw options.signal.reason ?? new Error('Matrix upload aborted')
+        const chunk = value.slice()
+        await options.onChunk?.(chunk.length)
+        yield chunk
+      }
+    })())) as unknown as BodyInit
     const response = await this.request<{ content_uri: string }>('/_matrix/media/v3/upload', {
       method: 'POST',
       query: { filename: options.filename },
@@ -176,16 +150,13 @@ export class MatrixClient {
     return response.content_uri
   }
 
-  async download(mxc: string, options: { signal?: AbortSignal, timeoutMs?: number } = {}): Promise<Response> {
+  download(mxc: string, options: { signal?: AbortSignal, timeoutMs?: number } = {}): Promise<Response> {
     const { serverName, mediaId } = parseMxc(mxc)
-    return this.rawRequest(`/_matrix/media/v3/download/${segment(serverName)}/${segment(mediaId)}`, {
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-    })
+    return this.rawRequest(`/_matrix/media/v3/download/${enc(serverName)}/${enc(mediaId)}`, options)
   }
 
   markRead(roomId: string, eventId: string): Promise<unknown> {
-    return this.request(`/_matrix/client/v3/rooms/${segment(roomId)}/read_markers`, {
+    return this.request(roomPath(roomId, 'read_markers'), {
       method: 'POST',
       body: { 'm.fully_read': eventId, 'm.read': eventId },
     })
@@ -193,8 +164,7 @@ export class MatrixClient {
 
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const response = await this.rawRequest(path, options)
-    if (response.status === 204) return undefined as T
-    return response.json() as Promise<T>
+    return response.status === 204 ? undefined as T : response.json() as Promise<T>
   }
 
   private async rawRequest(path: string, options: RequestOptions = {}): Promise<Response> {
@@ -206,10 +176,8 @@ export class MatrixClient {
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     const headers = new Headers(options.headers)
     headers.set('authorization', `Bearer ${this.accessToken}`)
-    let body: BodyInit | undefined
-    if (options.binaryBody !== undefined) {
-      body = options.binaryBody
-    } else if (options.body !== undefined) {
+    let body = options.binaryBody
+    if (body === undefined && options.body !== undefined) {
       headers.set('content-type', 'application/json')
       body = JSON.stringify(options.body)
     }
@@ -217,36 +185,14 @@ export class MatrixClient {
     if (body instanceof ReadableStream) init.duplex = 'half'
     const response = await this.fetch(url, init)
     if (response.ok) return response
-    const error = await response.json().catch(() => ({})) as { errcode?: string, error?: string }
+    const raw = await response.json().catch(() => undefined)
+    const error = isPlainObject(raw) ? raw : undefined
     throw new MatrixHttpError(
       response.status,
-      error.errcode,
-      error.error ?? `Matrix request failed with HTTP ${response.status}`,
+      typeof error?.errcode === 'string' ? error.errcode : undefined,
+      typeof error?.error === 'string' ? error.error : `Matrix request failed with HTTP ${response.status}`,
     )
   }
-}
-
-interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT'
-  query?: Record<string, string | number | boolean | undefined>
-  headers?: HeadersInit
-  body?: unknown
-  binaryBody?: BodyInit
-  signal?: AbortSignal
-  timeoutMs?: number
-}
-
-function segment(value: string): string {
-  return encodeURIComponent(value)
-}
-
-function normalizeHttpProxy(input?: string): string | undefined {
-  if (!input?.trim()) return undefined
-  const url = new URL(input.trim())
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error(`Matrix proxy must use http:// or https://: ${url.protocol}`)
-  }
-  return url.toString()
 }
 
 export function parseMxc(value: string): { serverName: string, mediaId: string } {

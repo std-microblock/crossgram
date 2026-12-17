@@ -5,6 +5,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
+import { CardThumbnailCache } from '../../bridge/src/card-thumbnail.js'
 import { DialogRpc } from '../../bridge/src/rpc/index.js'
 import { MessageStore } from '../../bridge/src/message-store.js'
 import { defineModels } from '../../bridge/src/models.js'
@@ -84,7 +85,9 @@ describe('QQNT card preview E2E', () => {
 
     const store = new MessageStore(ctx.database)
     const ingested = await store.ingest(session, conversation, history.messages[0], { allocation: 'history' })
-    const rpc = new DialogRpc(platform, session, store)
+    const rpc = new DialogRpc(platform, session, store, {
+      cardThumbnails: new CardThumbnailCache({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }),
+    })
     const result = await rpc.getMessages({
       _: 'messages.getMessages', id: [{ _: 'inputMessageID', id: ingested.projection[0].tlMessageId }],
     }) as tl.messages.RawMessages
@@ -120,7 +123,7 @@ describe('QQNT card preview E2E', () => {
       },
       offset: 0, limit: 1024,
     })
-    expect(fetchMock).toHaveBeenCalledWith('https://cdn.example.com/cover.jpg', expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledWith(new URL('https://cdn.example.com/cover.jpg'), expect.objectContaining({
       redirect: 'manual',
     }))
     expect(file).toMatchObject({ _: 'upload.file', type: { _: 'storage.fileJpeg' }, bytes: thumbnail })

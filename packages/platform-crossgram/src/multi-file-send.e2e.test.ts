@@ -47,8 +47,11 @@ describe('QQNT multiple file send E2E', () => {
     const preparedNames: string[] = []
     const messageManifests: Array<{
       originRequestId?: string
-      media?: Array<{ kind: string, name: string }>
-      uploadedMedia?: Array<{ kind: string, fileUuid: string }>
+      parts?: Array<{
+        type: 'media'
+        media: { kind: string, name: string }
+        prepared?: { kind: string, fileUuid: string }
+      }>
     }> = []
     const physicalMessages: Array<{
       id: string
@@ -82,8 +85,9 @@ describe('QQNT multiple file send E2E', () => {
         const manifest = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as typeof messageManifests[number]
         messageManifests.push(manifest)
         await collect(request)
-        const media = manifest.media?.[0]
-        if (!media || manifest.media?.length !== 1) throw new Error('expected exactly one QQ file')
+        const mediaParts = manifest.parts?.filter((part) => part.type === 'media') ?? []
+        const media = mediaParts[0]?.media
+        if (!media || mediaParts.length !== 1) throw new Error('expected exactly one QQ file')
         const id = `physical-${++messageSequence}`
         const message = {
           id, conversationId: '1:u', senderId: 'self', timestamp: 1_800_000_000 + messageSequence,
@@ -162,10 +166,10 @@ describe('QQNT multiple file send E2E', () => {
 
     expect(preparedNames).toEqual(['one.bin', 'two.txt'])
     expect(messageManifests).toHaveLength(2)
-    expect(messageManifests.map((manifest) => manifest.media?.map((media) => media.name))).toEqual([
+    expect(messageManifests.map((manifest) => manifest.parts?.map((part) => part.media.name))).toEqual([
       ['one.bin'], ['two.txt'],
     ])
-    expect(messageManifests.map((manifest) => manifest.uploadedMedia?.[0]?.fileUuid)).toEqual([
+    expect(messageManifests.map((manifest) => manifest.parts?.[0]?.prepared?.fileUuid)).toEqual([
       'one.bin-uuid', 'two.txt-uuid',
     ])
     expect(new Set(messageManifests.map((manifest) => manifest.originRequestId)).size).toBe(1)

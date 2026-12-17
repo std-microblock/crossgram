@@ -4,7 +4,8 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HighwayRequestHeadSchema, HighwayResponseHeadSchema } from './generated/qqnt/highway_pb.js'
-import { uploadHighway, type QQHighwayUploadPlan } from './highway.js'
+import { uploadHighway } from './highway.js'
+import type { QQHighwayUploadPlan } from './protocol.js'
 
 interface ReceivedFrame {
   body: Buffer

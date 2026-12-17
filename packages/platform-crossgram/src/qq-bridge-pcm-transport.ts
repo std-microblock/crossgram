@@ -1,6 +1,8 @@
 import net, { type Socket } from 'node:net'
 import {
+  DroppingQueue,
   QQ_VOICE_PCM_FORMAT,
+  QQ_VOICE_PCM_QUEUE_CAPACITY,
   QQVoiceMediaClosedError,
   type QQVoiceMediaConnectOptions,
   type QQVoiceMediaConnection,
@@ -17,10 +19,7 @@ const LEASE_ID_BYTES = 16
 const TOKEN_BYTES = 32
 const AUTH_BYTES = 1 + LEASE_ID_BYTES + TOKEN_BYTES
 const PCM_FRAME_BYTES = QQ_VOICE_PCM_FORMAT.bytesPerFrame
-const MAX_RETAINED_FRAMES = 4
-// Unix 流可能将网关的实时写入合并为单次突发读取，此处限制单次读取上限。
-const MAX_WIRE_BURST_FRAMES = 64
-const MAX_WIRE_BURST_BYTES = (5 + PCM_FRAME_BYTES) * MAX_WIRE_BURST_FRAMES
+const MAX_WIRE_BURST_BYTES = (5 + PCM_FRAME_BYTES) * 64
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000
 
 export interface QQBridgePcmTransportOptions {
@@ -40,11 +39,10 @@ export class QQBridgePcmTransport implements QQVoiceMediaTransport {
   private readonly connectTimeoutMs: number
   private readonly socketFactory: (socketPath: string) => Socket
 
-  constructor(
-    private readonly socketPath: string,
-    options: QQBridgePcmTransportOptions = {},
-  ) {
-    if (!isAbsoluteUnixPath(socketPath)) throw new RangeError('QQ Bridge PCM socket path is invalid')
+  constructor(private readonly socketPath: string, options: QQBridgePcmTransportOptions = {}) {
+    if (!socketPath.startsWith('/') || socketPath.includes('\0')) {
+      throw new RangeError('QQ Bridge PCM socket path is invalid')
+    }
     const timeout = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     if (!Number.isFinite(timeout) || timeout < 0) throw new RangeError('QQ Bridge PCM connect timeout is invalid')
     this.connectTimeoutMs = Math.trunc(timeout)
@@ -56,21 +54,19 @@ export class QQBridgePcmTransport implements QQVoiceMediaTransport {
     let socket: Socket | undefined
     try {
       if (options.signal.aborted) throw new QQVoiceMediaClosedError()
-      if (!isLeaseId(options.leaseId) || options.token.byteLength !== TOKEN_BYTES) throw new QQBridgePcmTransportError()
-
+      if (!/^[0-9a-f]{32}$/.test(options.leaseId) || options.token.byteLength !== TOKEN_BYTES) {
+        throw new QQBridgePcmTransportError()
+      }
       auth = Buffer.allocUnsafe(AUTH_BYTES)
       auth[0] = PROTOCOL_VERSION
       Buffer.from(options.leaseId, 'hex').copy(auth, 1)
       auth.set(options.token, 1 + LEASE_ID_BYTES)
       socket = this.socketFactory(this.socketPath)
-
       const pending = await connectAndAuthenticate(socket, auth, options.signal, this.connectTimeoutMs)
       return new QQBridgePcmConnection(socket, pending)
     } catch (error) {
       socket?.destroy()
-      if (error instanceof QQVoiceMediaClosedError || options.signal.aborted) {
-        throw new QQVoiceMediaClosedError()
-      }
+      if (error instanceof QQVoiceMediaClosedError || options.signal.aborted) throw new QQVoiceMediaClosedError()
       throw new QQBridgePcmTransportError()
     } finally {
       options.token.fill(0)
@@ -80,7 +76,11 @@ export class QQBridgePcmTransport implements QQVoiceMediaTransport {
 }
 
 class QQBridgePcmConnection implements QQVoiceMediaConnection {
-  private readonly received = new FrameQueue()
+  private readonly received = new DroppingQueue<Uint8Array>(QQ_VOICE_PCM_QUEUE_CAPACITY, {
+    onDrop: (buf) => buf.fill(0),
+    ignoreClosed: true,
+    abortError: () => new QQVoiceMediaClosedError(),
+  })
   private pending = Buffer.alloc(0)
   private closed = false
   private closePromise?: Promise<void>
@@ -93,13 +93,9 @@ class QQBridgePcmConnection implements QQVoiceMediaConnection {
   }
 
   async send(frame: QQVoicePcmFrame, options: { signal: AbortSignal }): Promise<void> {
-    if (options.signal.aborted) throw new QQVoiceMediaClosedError()
-    if (this.closed || this.socket.destroyed) throw new QQVoiceMediaClosedError()
+    if (options.signal.aborted || this.closed || this.socket.destroyed) throw new QQVoiceMediaClosedError()
     if (frame.data.byteLength !== PCM_FRAME_BYTES) throw new QQBridgePcmTransportError()
-
-    const payload = Buffer.from(frame.data)
-    const output = frameBuffer(UPLINK_FRAME_TYPE, payload)
-    payload.fill(0)
+    const output = frameBuffer(UPLINK_FRAME_TYPE, frame.data)
     try {
       await writeWithBackpressure(this.socket, output, options.signal)
     } finally {
@@ -108,9 +104,8 @@ class QQBridgePcmConnection implements QQVoiceMediaConnection {
   }
 
   async *receive(options: { signal: AbortSignal }): AsyncIterable<QQVoicePcmFrame> {
-    while (true) {
-      const value = await this.received.next(options.signal)
-      yield { format: QQ_VOICE_PCM_FORMAT, data: value }
+    for (;;) {
+      yield { format: QQ_VOICE_PCM_FORMAT, data: await this.received.next(options.signal) }
     }
   }
 
@@ -118,18 +113,14 @@ class QQBridgePcmConnection implements QQVoiceMediaConnection {
     if (this.closePromise) return this.closePromise
     this.closed = true
     this.received.close(new QQVoiceMediaClosedError())
-    this.closePromise = waitForClose(this.socket, () => this.socket.end())
-    return this.closePromise
+    return this.closePromise = waitForClose(this.socket, () => this.socket.end())
   }
 
   destroy(): Promise<void> {
     this.closed = true
     this.received.close(new QQVoiceMediaClosedError())
-    if (!this.closePromise) {
-      this.closePromise = waitForClose(this.socket, () => this.socket.destroy())
-    } else if (!this.socket.destroyed) {
-      this.socket.destroy()
-    }
+    if (!this.closePromise) this.closePromise = waitForClose(this.socket, () => this.socket.destroy())
+    else if (!this.socket.destroyed) this.socket.destroy()
     return this.closePromise
   }
 
@@ -151,105 +142,76 @@ class QQBridgePcmConnection implements QQVoiceMediaConnection {
 
   private readonly onError = () => this.fail()
 
-  private readonly onClose = () => {
-    this.removeSocketListeners()
-    this.closed = true
-    this.pending.fill(0)
-    this.pending = Buffer.alloc(0)
-    this.received.close(new QQVoiceMediaClosedError())
-  }
+  private readonly onClose = () => this.shutdown(new QQVoiceMediaClosedError(), false)
 
-  private fail(): void {
-    if (this.closed) return
-    this.removeSocketListeners()
-    this.closed = true
-    this.pending.fill(0)
-    this.pending = Buffer.alloc(0)
-    this.received.close(new QQBridgePcmTransportError())
-    this.socket.destroy()
-  }
+  private fail(): void { this.shutdown(new QQBridgePcmTransportError(), true) }
 
-  private removeSocketListeners(): void {
+  private shutdown(error: Error, destroy: boolean): void {
+    if (this.closed && destroy) return
     this.socket.off('data', this.onData)
     this.socket.off('error', this.onError)
     this.socket.off('close', this.onClose)
+    this.closed = true
+    this.pending.fill(0)
+    this.pending = Buffer.alloc(0)
+    this.received.close(error)
+    if (destroy) this.socket.destroy()
   }
 }
 
-async function connectAndAuthenticate(
-  socket: Socket,
-  auth: Buffer,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<Buffer> {
-  return await new Promise<Buffer>((resolve, reject) => {
+function connectAndAuthenticate(socket: Socket, auth: Buffer, signal: AbortSignal, timeoutMs: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
     let done = false
     let ready = false
     let authWritten = false
     let pending = Buffer.alloc(0)
     let authFrame: Buffer | undefined
-    let timer: NodeJS.Timeout | undefined
     const authWriteController = new AbortController()
-
+    const clearAuthFrame = () => { authFrame?.fill(0); authFrame = undefined }
     const finish = (reason?: unknown) => {
       if (done) return
       done = true
-      if (timer) clearTimeout(timer)
+      clearTimeout(timer)
       signal.removeEventListener('abort', abort)
-      socket.off('connect', connect)
-      socket.off('data', data)
-      socket.off('error', onError)
-      socket.off('close', close)
+      socket.off('connect', onConnect)
+      socket.off('data', onData)
+      socket.off('error', onFail)
+      socket.off('close', onFail)
       authWriteController.abort()
-      authFrame?.fill(0)
-      authFrame = undefined
+      clearAuthFrame()
       const remainder = reason ? undefined : Buffer.from(pending.subarray(6))
       pending.fill(0)
       pending = Buffer.alloc(0)
       if (reason) reject(reason)
       else resolve(remainder!)
     }
-    const complete = () => {
-      if (ready && authWritten) finish()
-    }
+    const complete = () => { if (ready && authWritten) finish() }
     const abort = () => finish(new QQVoiceMediaClosedError())
-    const connect = () => {
+    const onFail = () => finish(new QQBridgePcmTransportError())
+    const onConnect = () => {
       authFrame = frameBuffer(AUTH_FRAME_TYPE, auth)
       writeWithBackpressure(socket, authFrame, authWriteController.signal).then(
-        () => {
-          authFrame?.fill(0)
-          authFrame = undefined
-          authWritten = true
-          complete()
-        },
-        (error) => {
-          authFrame?.fill(0)
-          authFrame = undefined
-          finish(error)
-        },
+        () => { clearAuthFrame(); authWritten = true; complete() },
+        (error) => { clearAuthFrame(); finish(error) },
       )
     }
-    const data = (chunk: Buffer) => {
-      if (chunk.byteLength + pending.byteLength > 6 + MAX_WIRE_BURST_BYTES) return finish(new QQBridgePcmTransportError())
+    const onData = (chunk: Buffer) => {
+      if (chunk.byteLength + pending.byteLength > 6 + MAX_WIRE_BURST_BYTES) return onFail()
       pending = pending.byteLength ? Buffer.concat([pending, chunk]) : Buffer.from(chunk)
-      if (pending.byteLength < 5) return
-      const type = pending[0]!
-      const length = pending.readUInt32BE(1)
-      if (length !== 1 || pending.byteLength < 6 || type !== READY_FRAME_TYPE || pending[5] !== PROTOCOL_VERSION) {
-        return finish(new QQBridgePcmTransportError())
-      }
+      if (ready || pending.byteLength < 5) return
+      if (pending[0] !== READY_FRAME_TYPE || pending.readUInt32BE(1) !== 1) return onFail()
+      // 5 字节帧头与 1 字节版本负载可能分片到达，凑齐 6 字节后再校验版本。
+      if (pending.byteLength < 6) return
+      if (pending[5] !== PROTOCOL_VERSION) return onFail()
       ready = true
       complete()
     }
-    const onError = () => finish(new QQBridgePcmTransportError())
-    const close = () => finish(new QQBridgePcmTransportError())
-
     signal.addEventListener('abort', abort, { once: true })
-    socket.once('connect', connect)
-    socket.on('data', data)
-    socket.once('error', onError)
-    socket.once('close', close)
-    timer = setTimeout(() => finish(new QQBridgePcmTransportError()), timeoutMs)
+    socket.once('connect', onConnect)
+    socket.on('data', onData)
+    socket.once('error', onFail)
+    socket.once('close', onFail)
+    const timer = setTimeout(onFail, timeoutMs)
     timer.unref()
     if (signal.aborted) abort()
   })
@@ -258,56 +220,43 @@ async function connectAndAuthenticate(
 function writeWithBackpressure(socket: Socket, data: Buffer, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(new QQVoiceMediaClosedError())
   return new Promise<void>((resolve, reject) => {
-    let callbackDone = false
-    let drained = false
-    let writeReturned = false
-    let needsDrain = false
-    let settled = false
-
+    let callbackDone = false, drained = false, writeReturned = false, needsDrain = false, settled = false
     const finish = (error?: unknown) => {
       if (settled) return
       settled = true
-      signal.removeEventListener('abort', abort)
-      socket.off('error', fail)
-      socket.off('drain', drain)
-      socket.off('close', close)
+      signal.removeEventListener('abort', onClose)
+      socket.off('error', onFail)
+      socket.off('drain', onDrain)
+      socket.off('close', onClose)
       if (error) reject(error)
       else resolve()
     }
-    const complete = (error?: Error | null) => {
-      if (error) return finish(new QQBridgePcmTransportError())
-      callbackDone = true
-      if (writeReturned && (!needsDrain || drained)) finish()
-    }
-    const drain = () => {
-      drained = true
-      if (writeReturned && callbackDone) finish()
-    }
-    const fail = () => finish(new QQBridgePcmTransportError())
-    const close = () => finish(new QQVoiceMediaClosedError())
-    const abort = () => finish(new QQVoiceMediaClosedError())
-
-    signal.addEventListener('abort', abort, { once: true })
-    socket.once('error', fail)
-    socket.once('drain', drain)
-    socket.once('close', close)
+    const check = () => { if (writeReturned && callbackDone && (!needsDrain || drained)) finish() }
+    const onDrain = () => { drained = true; check() }
+    const onFail = () => finish(new QQBridgePcmTransportError())
+    const onClose = () => finish(new QQVoiceMediaClosedError())
+    signal.addEventListener('abort', onClose, { once: true })
+    socket.once('error', onFail)
+    socket.once('drain', onDrain)
+    socket.once('close', onClose)
     try {
-      needsDrain = !socket.write(data, complete)
+      needsDrain = !socket.write(data, (error) => {
+        if (error) return onFail()
+        callbackDone = true
+        check()
+      })
       writeReturned = true
-      if (callbackDone && (!needsDrain || drained)) finish()
-      else if (!needsDrain) socket.off('drain', drain)
+      if (!needsDrain) socket.off('drain', onDrain)
+      check()
     } catch {
-      finish(new QQBridgePcmTransportError())
+      onFail()
     }
   })
 }
 
 function waitForClose(socket: Socket, action: () => void): Promise<void> {
   if (socket.destroyed) return Promise.resolve()
-  return new Promise<void>((resolve) => {
-    socket.once('close', resolve)
-    action()
-  })
+  return new Promise((resolve) => { socket.once('close', resolve); action() })
 }
 
 function frameBuffer(type: number, payload: Uint8Array): Buffer {
@@ -316,53 +265,4 @@ function frameBuffer(type: number, payload: Uint8Array): Buffer {
   output.writeUInt32BE(payload.byteLength, 1)
   output.set(payload, 5)
   return output
-}
-
-function isLeaseId(value: string): boolean {
-  return /^[0-9a-f]{32}$/.test(value)
-}
-
-function isAbsoluteUnixPath(value: string): boolean {
-  return value.startsWith('/') && !value.includes('\0')
-}
-
-class FrameQueue {
-  private readonly values: Uint8Array[] = []
-  private readonly readers: Array<{ resolve(value: Uint8Array): void, reject(error: unknown): void }> = []
-  private error?: unknown
-
-  push(value: Uint8Array): void {
-    if (this.error) return
-    const reader = this.readers.shift()
-    if (reader) return reader.resolve(value)
-    if (this.values.length === MAX_RETAINED_FRAMES) this.values.shift()!.fill(0)
-    this.values.push(value)
-  }
-
-  next(signal: AbortSignal): Promise<Uint8Array> {
-    const value = this.values.shift()
-    if (value) return Promise.resolve(value)
-    if (this.error) return Promise.reject(this.error)
-    if (signal.aborted) return Promise.reject(new QQVoiceMediaClosedError())
-    return new Promise<Uint8Array>((resolve, reject) => {
-      const entry = {
-        resolve: (value: Uint8Array) => { signal.removeEventListener('abort', abort); resolve(value) },
-        reject: (error: unknown) => { signal.removeEventListener('abort', abort); reject(error) },
-      }
-      const abort = () => {
-        const index = this.readers.indexOf(entry)
-        if (index >= 0) this.readers.splice(index, 1)
-        reject(new QQVoiceMediaClosedError())
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      this.readers.push(entry)
-    })
-  }
-
-  close(error: unknown): void {
-    if (this.error) return
-    this.error = error
-    for (const value of this.values.splice(0)) value.fill(0)
-    for (const reader of this.readers.splice(0)) reader.reject(error)
-  }
 }

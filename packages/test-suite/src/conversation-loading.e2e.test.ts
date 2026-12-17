@@ -20,7 +20,7 @@ const session: PlatformSession = {
 
 const conversation: IMConversation = {
   id: '1002974327', kind: 'group', title: 'Performance room',
-  metadata: { qqPeerUid: '1002974327', qq: '1002974327', chatType: 2 },
+  metadata: { qqPeerUid: '1002974327', qq: '1002974327', chatType: 2, qqConversationId: '1002974327' },
 }
 const dialogConversations: IMConversation[] = [
   conversation,
@@ -32,6 +32,7 @@ const dialogConversations: IMConversation[] = [
       qqPeerUid: `performance-dialog-${index + 1}`,
       qq: `performance-dialog-${index + 1}`,
       chatType: index < 54 ? 1 : 2,
+      qqConversationId: `performance-dialog-${index + 1}`,
     },
   })),
 ]
@@ -95,6 +96,7 @@ describe('conversation loading performance', () => {
     const store = await createStore()
     const platform = new QQNTPlatform()
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
+    platform.client.getContacts = vi.fn(async () => ({ users: [] }))
     platform.client.subscribe = vi.fn(async (_handler, signal) => {
       await new Promise<void>((resolve) => signal.addEventListener('abort', resolve, { once: true }))
     })

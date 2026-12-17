@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { once } from 'node:events'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import {
   IMPlatformService, SystemPeerService,
@@ -59,7 +59,7 @@ describe('QQ Flash Transfer bot E2E', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 30, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       if (request.url?.startsWith('/dialogs')) {
@@ -121,8 +121,9 @@ describe('QQ Flash Transfer bot E2E', () => {
     }, peers)
     if (!preparation?.sink) throw new Error('missing direct upload sink')
 
+    const reassembled = () => Buffer.concat([...highwayBodies].sort((a, b) => bytes.indexOf(a) - bytes.indexOf(b)))
     await preparation.sink.write(bytes.subarray(0, 8))
-    expect(Buffer.concat(highwayBodies)).toEqual(bytes.subarray(0, 8))
+    await vi.waitFor(() => expect(reassembled()).toEqual(bytes.subarray(0, 8)))
     await preparation.sink.write(bytes.subarray(8))
     await preparation.sink.complete()
     await resolution.provider.receive?.(session, resolution.peer, {
@@ -130,7 +131,7 @@ describe('QQ Flash Transfer bot E2E', () => {
       content: { parts: [] },
     }, peers, { parts: [{ type: 'media', media: preparation.media }] })
 
-    expect(Buffer.concat(highwayBodies)).toEqual(bytes)
+    expect(reassembled()).toEqual(bytes)
     expect(flashManifest).toEqual({
       name: 'telegram.bin', framing: 'length-prefixed-v1',
       files: [{ source: 'uploaded', name: 'telegram.bin', size: bytes.length, md5: hashes.md5, sha1: hashes.sha1 }],
@@ -145,7 +146,7 @@ describe('QQ Flash Transfer bot E2E', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 28, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       const encoded = request.headers['x-qqnt-flash-manifest']

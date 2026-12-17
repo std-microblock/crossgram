@@ -37,12 +37,15 @@ describe('QQNT forward fallback HTTP E2E', () => {
       }
       if (request.method === 'POST' && request.url === '/v1/messages') {
         const encoded = request.headers['x-qqnt-manifest']
-        const manifest = JSON.parse(Buffer.from(String(encoded), 'base64url').toString()) as { text?: string }
-        requests.push({ path: request.url, text: manifest.text })
+        const manifest = JSON.parse(Buffer.from(String(encoded), 'base64url').toString()) as {
+          parts?: Array<{ type: string, text?: string }>
+        }
+        const text = manifest.parts?.find((part) => part.type === 'text')?.text
+        requests.push({ path: request.url, text })
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
           id: 'copied-message', conversationId: 'to', senderId: 'self',
-          timestamp: 2, outgoing: true, parts: [{ type: 'text', text: manifest.text }],
+          timestamp: 2, outgoing: true, parts: [{ type: 'text', text }],
         }))
         return
       }
@@ -122,7 +125,7 @@ describe('QQNT forward fallback HTTP E2E', () => {
         response.end(JSON.stringify(payload))
       }
       if (request.method === 'GET' && url.pathname === '/v1/status') {
-        json({ protocolVersion: 35, ready: true, selfUid: 'self', selfUin: '10000' })
+        json({ protocolVersion: 36, ready: true, selfUid: 'self', selfUin: '10000' })
         return
       }
       if (request.method === 'GET' && url.pathname === '/v1/reactions/catalog') {

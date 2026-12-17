@@ -52,7 +52,7 @@ describe('QQNT direct playable-video upload E2E', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/v1/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 24, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       if (request.url === '/v1/uploads/prepare') {
@@ -136,12 +136,18 @@ describe('QQNT direct playable-video upload E2E', () => {
     expect(Buffer.concat(highwayFrames.slice(3).map(highwayBody))).toEqual(thumbnail)
     expect(sentBody).toEqual(Buffer.alloc(0))
     expect(sentManifest).toMatchObject({
-      conversationId: '2:group', text: 'caption',
-      media: [{
-        kind: 'video', name: 'clip.mp4', md5: videoMd5,
-        sha1: videoSha1, sha1Checkpoints: [videoSha1],
-      }],
-      uploadedMedia: [{ kind: 'video', fileUuid: 'video-uuid' }],
+      conversationId: '2:group',
+      parts: [
+        { type: 'text', text: 'caption' },
+        {
+          type: 'media',
+          media: {
+            kind: 'video', name: 'clip.mp4', md5: videoMd5,
+            sha1: videoSha1, sha1Checkpoints: [videoSha1],
+          },
+          prepared: { kind: 'video', fileUuid: 'video-uuid' },
+        },
+      ],
     })
   })
 
@@ -162,7 +168,7 @@ describe('QQNT direct playable-video upload E2E', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/v1/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 24, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
         return
       }
       if (request.url === '/v1/uploads/prepare') {
@@ -210,6 +216,6 @@ describe('QQNT direct playable-video upload E2E', () => {
     }])
 
     expect(preparedRequest?.media.sha1Checkpoints).toEqual(expected)
-    expect(sentManifest?.media[0].sha1Checkpoints).toEqual(expected)
+    expect(sentManifest?.parts[0].media.sha1Checkpoints).toEqual(expected)
   })
 })

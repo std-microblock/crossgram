@@ -1,9 +1,16 @@
-/** Lark 媒体定位器：下载走 `im/v1/messages/{message_id}/resources/{file_key}`。 */
+import { toUnixSeconds, unixNow } from '@mtproto-relay/bridge'
+
+export interface LarkIdSet {
+  open_id?: string
+  union_id?: string
+  user_id?: string
+}
+
+/** Lark 媒体定位器：下载走 `im/v1/messages/{message_id}/resources/{file_key}`，或 CDN 直链 `url`。 */
 export interface LarkMediaLocator {
   messageId?: string
   fileKey?: string
   type?: 'image' | 'file'
-  /** CDN 直链资源（群头像等签名 URL），下载时不走消息资源接口。 */
   url?: string
 }
 
@@ -34,26 +41,8 @@ export interface LarkChat {
   external?: boolean
 }
 
-/** 事件与 REST 共用的消息形状；`messageType` 统一两个接口的不同字段名（事件 message_type / REST msg_type）。 */
-export interface LarkMessage {
-  message_id: string
-  chat_id: string
-  chat_type?: 'p2p' | 'group'
-  messageType: string
-  /** JSON 字符串，结构随 msg_type 变化；REST 返回时嵌套在 body.content。 */
-  content: string
-  body?: { content?: string }
-  /** REST 为毫秒字符串，事件为秒字符串。 */
-  create_time: string
-  root_id?: string
-  parent_id?: string
-  deleted?: boolean
-  sender: LarkMessageSender
-  mentions?: LarkMention[]
-}
-
 export interface LarkMessageSender {
-  sender_id?: { open_id?: string, union_id?: string, user_id?: string }
+  sender_id?: LarkIdSet
   /** REST 列表接口的 sender 形状。 */
   id?: string
   id_type?: string
@@ -62,27 +51,26 @@ export interface LarkMessageSender {
 
 export interface LarkMention {
   key: string
-  id?: { open_id?: string, union_id?: string, user_id?: string }
+  id?: LarkIdSet
   name?: string
 }
 
-export function larkSenderOpenId(sender: LarkMessageSender): string | undefined {
-  return sender.sender_id?.open_id ?? sender.id
+/** 事件与 REST 共用的消息形状；`messageType` 统一事件 message_type 与 REST msg_type。 */
+export interface LarkMessage {
+  message_id: string
+  chat_id: string
+  chat_type?: 'p2p' | 'group'
+  messageType: string
+  content: string
+  body?: { content?: string }
+  create_time: string
+  root_id?: string
+  parent_id?: string
+  deleted?: boolean
+  sender: LarkMessageSender
+  mentions?: LarkMention[]
 }
 
-/** 统一 REST（毫秒）与事件（秒）的 create_time。 */
-export function larkMessageTimestamp(message: Pick<LarkMessage, 'create_time'>): number {
-  const raw = Number(message.create_time)
-  if (!Number.isFinite(raw) || raw <= 0) return Math.floor(Date.now() / 1000)
-  // REST create_time 是毫秒字符串
-  return raw > 1e12 ? Math.floor(raw / 1000) : raw
-}
-
-export function larkMessageType(message: { messageType?: string }): string {
-  return message.messageType ?? 'unknown'
-}
-
-/** WS 事件体；SDK 已把 header 平铺进同一对象（event_id 等来自 header）。 */
 export interface LarkMessageReceiveEvent {
   event_id?: string
   sender: LarkMessageSender
@@ -101,8 +89,19 @@ export interface LarkMessageReceiveEvent {
 }
 
 export interface LarkMessageRecalledEvent {
+  event_id?: string
   message_id: string
   chat_id: string
-  operator_id?: { open_id?: string, union_id?: string, user_id?: string }
+  operator_id?: LarkIdSet
   recall_time?: string
+}
+
+export function larkSenderOpenId(sender: LarkMessageSender): string | undefined {
+  return sender.sender_id?.open_id ?? sender.id
+}
+
+/** 统一 REST（毫秒）与事件（秒）的 create_time；无效或非正值回退 `fallback`。 */
+export function larkMessageTimestamp(createTime: string | undefined, fallback = unixNow()): number {
+  const ts = toUnixSeconds(createTime, 0)
+  return ts > 0 ? ts : fallback
 }

@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { IMEvent, PlatformSession } from '@mtproto-relay/bridge'
-import { LarkClient } from './client.js'
+import { Context } from 'cordis'
+import { IMPlatformService, type IMEvent, type PlatformSession } from '@mtproto-relay/bridge'
+import { LarkApiError, LarkClient } from './client.js'
 import type { LarkReceiveEventData } from './events.js'
+import * as larkPlugin from './index.js'
 import { LarkPlatform } from './index.js'
 import { TokenStore, type LarkCredentialBackend } from './token-store.js'
 
@@ -385,6 +387,182 @@ describe('LarkPlatform', () => {
     }
     expect(chunks).toEqual([2, 3, 4])
   })
+
+  it('paginates reaction sync using page_token across multiple pages', async () => {
+    const tokensSeen: Array<string | null> = []
+    const harness = await createBotHarness((url) => {
+      if (url.pathname === '/open-apis/im/v1/messages/om_1/reactions') {
+        const pageToken = url.searchParams.get('page_token')
+        tokensSeen.push(pageToken)
+        if (!pageToken) {
+          return json({
+            code: 0,
+            data: {
+              has_more: true,
+              page_token: 'pt_r2',
+              items: [{ reaction_id: 'r1', operator: { operator_id: 'ou_1', operator_type: 'user' }, reaction_type: { emoji_type: 'THUMBSUP' } }],
+            },
+          })
+        }
+        return json({
+          code: 0,
+          data: {
+            has_more: false,
+            items: [{ reaction_id: 'r2', operator: { operator_id: 'ou_2', operator_type: 'user' }, reaction_type: { emoji_type: 'THUMBSUP' } }],
+          },
+        })
+      }
+      return defaultBotRoutes(url)
+    })
+    const events: IMEvent[] = []
+    const unsubscribe = await harness.platform.subscribe(session, (event) => {
+      if (event.type === 'message-reactions') events.push(event)
+    })
+    await harness.dispatchReaction({
+      event_id: 'ev_rp', message_id: 'om_1', chat_id: 'oc_1',
+      operator: { operator_id: { open_id: 'ou_3' }, operator_type: 'user' },
+      reaction: { emoji_key: 'LOVE' },
+    }, true)
+    await vi.waitFor(() => expect(events).toHaveLength(1))
+    expect(tokensSeen).toEqual([null, 'pt_r2'])
+    expect(events[0]).toMatchObject({
+      context: { reactions: [{ key: '👍', count: 2 }, { key: '❤️', count: 1 }] },
+    })
+    await unsubscribe()
+  })
+
+  it('rejects error 230027 (permission denied) when adding a reaction instead of treating it as success', async () => {
+    const harness = await createBotHarness((url, init) => {
+      if (url.pathname === '/open-apis/im/v1/messages/om_1/reactions') {
+        if ((init?.method ?? 'GET') === 'GET') return json({ code: 0, data: { items: [] } })
+        return json({ code: 230027, msg: 'no permission' }, { status: 403 })
+      }
+      return defaultBotRoutes(url)
+    })
+    await harness.platform.getAccount()
+    await expect(harness.platform.setMessageReactions(session, {
+      conversationId: 'oc_1', messageId: 'om_1', targetId: 'om_1',
+    }, ['👍'])).rejects.toMatchObject({ name: 'LarkApiError', code: 230027 } satisfies Partial<LarkApiError>)
+  })
+
+  it('reads audio and file upload sources only once', async () => {
+    let audioReads = 0
+    let fileReads = 0
+    const harness = await createUserHarness(async (url) => {
+      if (url.pathname.endsWith('/im/v1/audios')) return json({ code: 0, data: { file_key: 'fk_audio' } })
+      if (url.pathname.endsWith('/im/v1/files')) return json({ code: 0, data: { file_key: 'fk_file' } })
+      if (url.pathname.endsWith('/im/v1/messages')) return json({ code: 0, data: { message_id: 'om_m' } })
+      throw new Error(`unexpected request: ${url}`)
+    })
+    await harness.platform.sendMessage(session, { id: 'oc_1' }, {
+      parts: [
+        { type: 'media', media: { kind: 'file', voice: true, name: 'v.opus', source: { size: 2, async *stream() { audioReads++; yield Uint8Array.of(1, 2) } } } },
+        { type: 'media', media: { kind: 'file', name: 'd.bin', source: { size: 2, async *stream() { fileReads++; yield Uint8Array.of(3, 4) } } } },
+      ],
+    })
+    expect(audioReads).toBe(1)
+    expect(fileReads).toBe(1)
+  })
+
+  it('skips probeGroupMessageScope on p2p chats even when group_msg is denied', async () => {
+    const probedContainers: string[] = []
+    const harness = await createBotHarness((url) => {
+      if (url.pathname === '/open-apis/im/v1/chats') {
+        return json({
+          code: 0,
+          data: { items: [{ chat_id: 'oc_dm', chat_type: 'p2p' }, { chat_id: 'oc_grp', chat_type: 'group' }], has_more: false },
+        })
+      }
+      if (url.pathname === '/open-apis/im/v1/chats/oc_dm') {
+        return json({ code: 0, data: { chat_id: 'oc_dm', chat_type: 'p2p' } })
+      }
+      if (url.pathname === '/open-apis/im/v1/chats/oc_grp') {
+        return json({ code: 0, data: { chat_id: 'oc_grp', chat_type: 'group' } })
+      }
+      if (url.pathname === '/open-apis/im/v1/messages') {
+        const containerId = url.searchParams.get('container_id')!
+        if (url.searchParams.get('page_size') === '1') probedContainers.push(containerId)
+        if (containerId === 'oc_grp') return json({ code: 230027, msg: 'no permission' }, { status: 403 })
+        return json({ code: 0, data: { items: [], has_more: false } })
+      }
+      return defaultBotRoutes(url)
+    })
+    const unsubscribe = await harness.platform.subscribe(session, () => {})
+    await vi.waitFor(() => expect(probedContainers).toEqual(['oc_grp']))
+    await expect(harness.platform.getHistory(session, { id: 'oc_dm' }, { limit: 10 })).resolves.toEqual({ messages: [], nextCursor: undefined })
+    await expect(harness.platform.getHistory(session, { id: 'oc_grp' }, { limit: 10 })).rejects.toThrow(/im:message\.group_msg/)
+    expect(probedContainers).toEqual(['oc_grp'])
+    await unsubscribe()
+  })
+
+  it('rejects downloadMedia when non-url locator omits a valid type', async () => {
+    const harness = await createBotHarness((url) => defaultBotRoutes(url))
+    await expect(async () => {
+      for await (const _chunk of harness.platform.downloadMedia(session, {
+        id: 'bad', kind: 'file', locator: { messageId: 'om_1', fileKey: 'fk_1' },
+      })) { /* drain */ }
+    }).rejects.toThrow(/resource locator/)
+  })
+
+  it('does not permanently cache failed user avatar lookups and surfaces unexpected getChat errors', async () => {
+    let contactCalls = 0
+    const harness = await createBotHarness((url) => {
+      if (url.pathname === '/open-apis/im/v1/chats/oc_err') return json({ code: 500, msg: 'boom' }, { status: 400 })
+      if (url.pathname === '/open-apis/im/v1/chats/oc_1') return json({ code: 0, data: { chat_id: 'oc_1', chat_type: 'group' } })
+      if (url.pathname === '/open-apis/im/v1/chats/oc_1/members') {
+        return json({ code: 0, data: { items: [{ member_id: 'ou_u', name: 'U' }], member_total: 1 } })
+      }
+      if (url.pathname === '/open-apis/contact/v3/users/ou_u') {
+        contactCalls++
+        if (contactCalls === 1) return json({ code: 99991401, msg: 'temp error' }, { status: 400 })
+        return json({ code: 0, data: { user: { avatar: { avatar_240: 'https://cdn.example/u.png' } } } })
+      }
+      return defaultBotRoutes(url)
+    })
+    await expect(harness.platform.getConversation(session, 'oc_err')).rejects.toMatchObject({ code: 500 })
+    const first = await harness.platform.getConversationMembers(session, { id: 'oc_1' })
+    expect(first.members[0]!.user.avatar).toBeUndefined()
+    const second = await harness.platform.getConversationMembers(session, { id: 'oc_1' })
+    expect(second.members[0]!.user.avatar?.locator).toEqual({ url: 'https://cdn.example/u.png' })
+    expect(contactCalls).toBe(2)
+  })
+
+  it('plugin apply: bot mode runs without server/database and user mode falls back from empty publicUrl', async () => {
+    expect(larkPlugin.inject).toEqual(['imPlatform'])
+    const botCtx = new Context()
+    const botSvc = botCtx.plugin((c) => { new IMPlatformService(c) })
+    await botSvc
+    const botFiber = botCtx.plugin(larkPlugin, { appId: 'cli_a', appSecret: 'sec', mode: 'bot' })
+    await botFiber
+    expect(botCtx.imPlatform.ids).toEqual(['lark'])
+    await botFiber.dispose()
+    expect(botCtx.imPlatform.ids).toEqual([])
+    await botSvc.dispose()
+
+    const logs: string[] = []
+    const routes: string[] = []
+    const userCtx = {
+      fiber: { entry: { options: { id: 'lark-u' } } },
+      logger: () => ({ info: (fmt: string, ...args: unknown[]) => logs.push([fmt, ...args].join(' ')), warn: () => {} }),
+      effect: () => () => {},
+      imPlatform: { register: vi.fn() },
+      inject: (_deps: string[], fn: (scope: unknown) => void) => {
+        fn({
+          effect: () => () => {},
+          imPlatform: { register: vi.fn() },
+          database: { prepared: async () => {}, get: async () => [], set: async () => {} },
+          server: { baseUrl: 'http://127.0.0.1:5140/', get: (path: string) => { routes.push(path) } },
+        })
+      },
+    }
+    larkPlugin.apply(userCtx as unknown as Context, {
+      appId: 'cli_u', appSecret: 'sec', baseUrl: 'https://open.feishu.cn', mode: 'user',
+      publicUrl: '', pollIntervalMs: 60_000,
+    })
+    await vi.waitFor(() => expect(logs.some((line) => line.includes('redirect_uri='))).toBe(true))
+    expect(routes).toEqual(['/lark/lark-u/oauth/callback'])
+    expect(logs.join('\n')).toContain(encodeURIComponent('http://127.0.0.1:5140/lark/lark-u/oauth/callback'))
+  })
 })
 
 interface Harness {
@@ -399,7 +577,7 @@ function basePlatform(
   deps: ConstructorParameters<typeof LarkPlatform>[1],
   logger?: ConstructorParameters<typeof LarkPlatform>[2],
 ) {
-  let handlers: Record<string, (data: never) => unknown> = {}
+  let handlers: Record<string, (data: unknown) => unknown> = {}
   const platform = new LarkPlatform(client, {
     ...deps,
     createWsClient: () => ({
@@ -407,7 +585,7 @@ function basePlatform(
       close: () => {},
     }),
     createEventDispatcher: () => ({
-      register: (map: Record<string, (data: never) => unknown>) => {
+      register: (map: Record<string, (data: unknown) => unknown>) => {
         handlers = map
         return {}
       },
@@ -416,14 +594,14 @@ function basePlatform(
   return {
     platform,
     dispatchReceive: async (data: LarkReceiveEventData) => {
-      await handlers['im.message.receive_v1']!(data as never)
+      await handlers['im.message.receive_v1']!(data)
     },
     dispatchReaction: async (data: unknown, created: boolean) => {
       const handler = handlers[created ? 'im.message.reaction.created_v1' : 'im.message.reaction.deleted_v1']
-      await handler!(data as never)
+      await handler!(data)
     },
     dispatchRecalled: async (data: { event_id?: string, message_id: string, chat_id: string }) => {
-      await handlers['im.message.message-recalled_v1']!(data as never)
+      await handlers['im.message.message-recalled_v1']!(data)
     },
   }
 }
@@ -450,14 +628,14 @@ function defaultBotRoutes(url: URL): Response {
 }
 
 async function createBotHarness(
-  handler: (url: URL) => Response | Promise<Response>,
+  handler: (url: URL, init?: RequestInit) => Response | Promise<Response>,
   logger?: ConstructorParameters<typeof LarkPlatform>[2],
 ): Promise<Harness> {
   const client = new LarkClient({
     baseUrl: 'https://open.feishu.cn',
     appId: 'cli_test',
     appSecret: 'secret',
-    fetch: async (input) => handler(new URL(String(input))),
+    fetch: async (input, init) => handler(new URL(String(input)), init),
   })
   return basePlatform(client, {
     mode: 'bot',

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type Server } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
-import { uploadHighway, type QQHighwayUploadPlan } from './highway.js'
+import { uploadHighway } from './highway.js'
+import type { QQHighwayUploadPlan } from './protocol.js'
 
 describe('QQ Highway server selection E2E', () => {
   const servers: Server[] = []

@@ -20,11 +20,10 @@ import {
 import { defineModels } from '../../bridge/src/models.js'
 import { ReactionRpc } from '../../bridge/src/reaction-rpc.js'
 import { UploadManager } from '../../bridge/src/upload-manager.js'
-import { defineQQNTEventCheckpointModel } from './event-checkpoint.js'
+import { defineQQMediaPreviewModel, defineQQNTEventCheckpointModel } from './models.js'
 import type { WireMessage } from './protocol.js'
-import { defineLegacyQQMediaSchema } from './legacy-media-schema.js'
 import { QQNTPlatform } from './index.js'
-import { defineQQMediaPreviewModel, QQMediaPreviewer } from './media-preview.js'
+import { QQMediaPreviewer } from './media-preview.js'
 import { QQStickerProvider } from './sticker-provider.js'
 
 const session: PlatformSession = {
@@ -499,20 +498,17 @@ describe('QQNT same-second message ordering E2E', () => {
 
     const exclusiveSession = { ...session, platformSessionId: 'qqnt-exclusive-websocket-e2e' }
     const endpoint = `ws://127.0.0.1:${address.port}/events`
-    const first = new QQNTPlatform({ endpoint: 'http://127.0.0.1:1/v1', webSocketEndpoint: endpoint })
-    const second = new QQNTPlatform({ endpoint: 'http://127.0.0.1:1/v1', webSocketEndpoint: endpoint })
-    for (const platform of [first, second]) {
-      platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
-      platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
-    }
+    const platform = new QQNTPlatform({ endpoint: 'http://127.0.0.1:1/v1', webSocketEndpoint: endpoint })
+    platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
+    platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     const store = new MessageStore(ctx.database)
     const delivered: string[] = []
     let unsubscribeFirst: Unsubscribe | undefined
     let unsubscribeSecond: Unsubscribe | undefined
     try {
-      unsubscribeFirst = await first.subscribe(exclusiveSession, () => {})
+      unsubscribeFirst = await platform.subscribe(exclusiveSession, () => {})
       await vi.waitFor(() => expect(lifecycle).toContain('open-1'))
-      unsubscribeSecond = await second.subscribe(exclusiveSession, async (event) => {
+      unsubscribeSecond = await platform.subscribe(exclusiveSession, async (event) => {
         if (event.type !== 'message') return
         await store.ingest(exclusiveSession, event.conversation, event.message)
         delivered.push(event.message.id)
@@ -570,16 +566,6 @@ describe('QQNT zero-peer quarantine E2E', () => {
 
     const quarantineSession = { ...session, platformSessionId: 'qqnt-zero-peer-e2e' }
     const store = new MessageStore(ctx.database)
-    await store.ingest(quarantineSession, {
-      id: '0', kind: 'group', title: '0',
-      metadata: { qqPeerUid: '0', qq: '0', chatType: 2 },
-    }, {
-      id: 'persisted-zero-peer', conversationId: '0', senderId: '810303476',
-      timestamp: 1_800_000_000, outgoing: false, content: { parts: [] },
-    })
-    await expect(ctx.database.get('mtproto_im_conversation', {
-      platformSessionId: quarantineSession.platformSessionId,
-    })).resolves.toMatchObject([{ platformConversationId: '0' }])
 
     const webSocketServer = new WebSocketServer({ noServer: true })
     const server = createServer()
@@ -635,9 +621,11 @@ describe('QQNT zero-peer quarantine E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: 'http://127.0.0.1:1/v1',
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined, {
-      debug: () => {}, info: () => {}, warn: (...args: unknown[]) => warnings.push(args), error: () => {},
-    } as never, ctx.database)
+      logger: {
+        debug: () => {}, info: () => {}, warn: (...args: unknown[]) => warnings.push(args), error: () => {},
+      } as never,
+      database: ctx.database,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({
       available: [], reactions: [], maxSelected: 20,
     }))
@@ -767,7 +755,8 @@ describe('QQNT durable event checkpoint E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: 'http://127.0.0.1:1/v1',
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined, undefined, ctx.database)
+      database: ctx.database,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({
       available: [{ key: 'like', presentation: { type: 'emoji' as const, emoticon: '👍' } }],
       reactions: [], maxSelected: 20,
@@ -879,7 +868,8 @@ describe('QQNT durable event checkpoint E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: 'http://127.0.0.1:1/v1',
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined, undefined, ctx.database)
+      database: ctx.database,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({
       available: [], reactions: [], maxSelected: 20,
     }))
@@ -997,9 +987,11 @@ describe('QQNT durable event checkpoint E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: 'http://127.0.0.1:1/v1',
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined, {
-      info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: (...args: unknown[]) => errors.push(args),
-    } as never, ctx.database)
+      logger: {
+        info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: (...args: unknown[]) => errors.push(args),
+      } as never,
+      database: ctx.database,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({
       available: [], reactions: [], maxSelected: 20,
     }))
@@ -1108,10 +1100,9 @@ describe('QQNT durable event checkpoint E2E', () => {
     const checkpointSession = { ...session, platformSessionId: 'qqnt-event-checkpoint-e2e' }
     const endpoint = `ws://127.0.0.1:${address.port}/events`
     const createPlatform = () => {
-      const platform = new QQNTPlatform(
-        { endpoint: 'http://127.0.0.1:1/v1', webSocketEndpoint: endpoint },
-        'qqnt:stickers', undefined, undefined, ctx.database,
-      )
+      const platform = new QQNTPlatform({
+        endpoint: 'http://127.0.0.1:1/v1', webSocketEndpoint: endpoint, database: ctx.database,
+      })
       platform.client.getReactionCatalog = vi.fn(async () => ({
         available: [], reactions: [], maxSelected: 20,
       }))
@@ -1418,7 +1409,8 @@ describe('QQNT file-sent video E2E', () => {
       endpoint: `http://127.0.0.1:${address.port}/v1`,
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
       generatePreviews: true,
-    }, 'qqnt:stickers', previewer)
+      mediaPreviews: previewer,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     const store = new MessageStore(ctx.database)
@@ -1826,16 +1818,16 @@ describe('QQNT remote media routing E2E', () => {
 
     const platform = new QQNTPlatform({
       endpoint: `http://127.0.0.1:${address.port}/v1`, token: 'bridge-token',
-    }, 'qqnt:stickers', undefined)
+    })
     const catalog = await platform.getMessageReactions(session, {
-      conversationId: '2:group', messageId: 'message', targetId: 'message', nativeSequence: '571',
+      conversationId: '10001', messageId: 'message', targetId: 'message', nativeSequence: '571',
     })
     expect(catalog.reactions).toEqual([{ key: '1:265', count: 2, selected: true }])
     const definition = catalog.available[0]!
     if (definition.presentation.type !== 'custom') throw new Error('expected custom reaction')
     const resource = definition.presentation.resource
     const reactionRpc = new ReactionRpc(platform, session, undefined as never)
-    const reaction = reactionRpc.toTlReaction('2:group', definition)
+    const reaction = reactionRpc.toTlReaction('10001', definition)
     if (reaction._ !== 'reactionCustomEmoji') throw new Error('expected custom reaction document')
     const [document] = reactionRpc.getCustomEmojiDocuments([reaction.documentId])
     const file = await reactionRpc.getFile(reaction.documentId.toNumber(), 3, 7)
@@ -1864,7 +1856,6 @@ describe('QQNT history media without placeholder edits E2E', () => {
     await Promise.all(fibers)
     await new Promise((resolve) => setTimeout(resolve, 25))
     defineModels(ctx)
-    defineLegacyQQMediaSchema(ctx)
     await ctx.database.prepared()
     disposals.push(async () => {
       for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
@@ -1952,7 +1943,7 @@ describe('QQNT history media without placeholder edits E2E', () => {
     temporaryDirectories.push(cachePath)
     const platform = new QQNTPlatform({
       endpoint: `http://127.0.0.1:${address.port}/v1`,
-    }, 'qqnt:stickers', undefined)
+    })
     const conversation = { id: '2:history', kind: 'group' as const, title: 'History' }
     const wireMessage = {
       id: 'history-image', conversationId: conversation.id, senderId: 'alice', timestamp: 1, outgoing: false,
@@ -2058,7 +2049,6 @@ describe('QQNT history media without placeholder edits E2E', () => {
     })
     expect(await collect(platform.downloadMedia(session, ready!.media as any))).toEqual(jpeg)
     expect(await ctx.database.get('mtproto_im_media', {})).toHaveLength(1)
-    expect(await ctx.database.get('mtproto_qqnt_media_preview', {})).toHaveLength(0)
     expect(edits).toEqual([])
     await unsubscribe()
   })
@@ -2072,7 +2062,6 @@ describe('QQNT history media without placeholder edits E2E', () => {
     await Promise.all(fibers)
     await new Promise((resolve) => setTimeout(resolve, 25))
     defineModels(ctx)
-    defineLegacyQQMediaSchema(ctx)
     defineQQMediaPreviewModel(ctx)
     await ctx.database.prepared()
     disposals.push(async () => {
@@ -2088,7 +2077,7 @@ describe('QQNT history media without placeholder edits E2E', () => {
     const previewer = new QQMediaPreviewer({
       enabled: true, concurrency: 1, database: ctx.database,
     })
-    const platform = new QQNTPlatform({ generatePreviews: true }, 'qqnt:stickers', previewer)
+    const platform = new QQNTPlatform({ generatePreviews: true, mediaPreviews: previewer })
     const conversation = { id: '2:lazy-preview', kind: 'group' as const, title: 'Lazy preview' }
     const wireMessage = {
       id: 'lazy-preview-message', conversationId: conversation.id,
@@ -2181,7 +2170,6 @@ describe('QQNT history media without placeholder edits E2E', () => {
     await Promise.all(fibers)
     await new Promise((resolve) => setTimeout(resolve, 25))
     defineModels(ctx)
-    defineLegacyQQMediaSchema(ctx)
     await ctx.database.prepared()
     disposals.push(async () => {
       for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
@@ -2220,8 +2208,8 @@ describe('QQNT history media without placeholder edits E2E', () => {
     const cache = undefined
     const platform = new QQNTPlatform({
       endpoint: `http://127.0.0.1:${address.port}/v1`,
-    }, 'qqnt:stickers', cache)
-    const provider = new QQStickerProvider(platform.client, 'qqnt:stickers', cache)
+    })
+    const provider = new QQStickerProvider(platform.client, 'qqnt:stickers')
     const conversation = { id: '2:sticker-history', kind: 'group' as const, title: 'Sticker history' }
     const wireMessage = {
       id: 'history-sticker', conversationId: conversation.id, senderId: 'alice', timestamp: 1, outgoing: false,
@@ -2266,7 +2254,6 @@ describe('QQNT history media without placeholder edits E2E', () => {
     )).source.stream())
     expect(readyBytes).toEqual(png)
     expect(assetRequests).toBe(1)
-    expect(await ctx.database.get('mtproto_qqnt_media_preview', {})).toHaveLength(0)
     expect(initial.projection[0].tlMessageId).toBeGreaterThan(0)
     expect(edits).toEqual([])
     await unsubscribe()
@@ -2283,7 +2270,6 @@ describe('QQNT animated media initial projection E2E', () => {
     await Promise.all(fibers)
     await new Promise((resolve) => setTimeout(resolve, 25))
     defineModels(ctx)
-    defineLegacyQQMediaSchema(ctx)
     await ctx.database.prepared()
     disposals.push(async () => {
       for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
@@ -2376,7 +2362,7 @@ describe('QQNT animated media initial projection E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: `http://127.0.0.1:${address.port}/v1`,
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined)
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     const store = new MessageStore(ctx.database)
@@ -2402,8 +2388,6 @@ describe('QQNT animated media initial projection E2E', () => {
     expect(await ctx.database.get('mtproto_im_media', {})).toMatchObject([
       { id: mediaId, platformMediaId: 'animated-media:original-v1', mimeType: 'image/png' },
     ])
-    expect(await ctx.database.get('mtproto_qqnt_media_preview', {})).toHaveLength(0)
-    expect(await ctx.database.get('mtproto_qqnt_media_animation', {})).toHaveLength(0)
 
     const raw = await store.getMedia(session.platformSessionId, mediaId)
     expect(raw).toBeDefined()
@@ -2424,7 +2408,6 @@ describe('QQNT animated system-face E2E', () => {
     await Promise.all(fibers)
     await new Promise((resolve) => setTimeout(resolve, 25))
     defineModels(ctx)
-    defineLegacyQQMediaSchema(ctx)
     await ctx.database.prepared()
     disposals.push(async () => {
       for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
@@ -2510,7 +2493,7 @@ describe('QQNT animated system-face E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: `http://127.0.0.1:${address.port}/v1`,
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', cache)
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     const store = new MessageStore(ctx.database)
@@ -2568,7 +2551,6 @@ describe('QQNT animated system-face E2E', () => {
     expect(media.document.attributes).not.toEqual(expect.arrayContaining([
       expect.objectContaining({ _: 'documentAttributeAnimated' }),
     ]))
-    expect(await ctx.database.get('mtproto_qqnt_media_preview', {})).toHaveLength(0)
     expect(assetRequests).toBe(0)
     expect(assetReference).toBeUndefined()
   }, 30_000)
@@ -2793,7 +2775,8 @@ describe('QQNT unstorable text E2E', () => {
     const platform = new QQNTPlatform({
       endpoint: 'http://127.0.0.1:1/v1',
       webSocketEndpoint: `ws://127.0.0.1:${address.port}/events`,
-    }, 'qqnt:stickers', undefined, undefined, ctx.database)
+      database: ctx.database,
+    })
     platform.client.getReactionCatalog = vi.fn(async () => ({
       available: [], reactions: [], maxSelected: 20,
     }))

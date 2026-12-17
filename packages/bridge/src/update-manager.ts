@@ -6,7 +6,7 @@ import Long from 'long'
 import type { BlockedPeerStore } from './blocked-peers.js'
 import type { CardThumbnailCache } from './card-thumbnail.js'
 import type { LinkPreviewService } from './link-preview.js'
-import { qqReplySequenceFromMetadata } from './message-id.js'
+import { messageReplyNativeSequence } from './message-id.js'
 import {
   ACCOUNT_UPDATE_SCOPE, isPlaceholderUser, toUser,
   type DeleteResult, type IngestResult, type MessageStore, type ProjectedMessage, type ReactionResult, type ReadResult,
@@ -600,10 +600,10 @@ export class UpdateManager {
   private async _resolveReplyTarget(session: PlatformSession, platform: IMPlatform, conversation: IMConversation, source: IMMessage) {
     const { store, onTrace } = this._opts
     const sid = session.platformSessionId
-    const qqSeq = qqReplySequenceFromMetadata(source.metadata)
-    const nativeReplyTo = qqSeq === undefined ? telegramReplyToMessageId(source) : undefined
+    const nativeSeq = messageReplyNativeSequence(source)
+    const nativeReplyTo = nativeSeq === undefined ? telegramReplyToMessageId(source) : undefined
     let replied = source.replyToId ? await store.findProjectedByPlatformId(sid, conversation.id, source.replyToId) : undefined
-    if (!replied && qqSeq !== undefined) replied = await store.findProjectedByNativeSequence(sid, conversation.id, qqSeq)
+    if (!replied && nativeSeq !== undefined) replied = await store.findProjectedByNativeSequence(sid, conversation.id, nativeSeq)
     if (!replied && nativeReplyTo) replied = await store.findProjectedByTlId(sid, nativeReplyTo, conversation.id)
     if (!replied && source.replyToId && platform.getMessage) {
       try {

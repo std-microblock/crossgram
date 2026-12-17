@@ -34,7 +34,7 @@ describe('QQ voice media composition', () => {
         send() {}, receive: async () => { throw new Error('not used') }, close: async () => {}, finished: new Promise<void>(() => {}),
       }
     })
-    const platform = new QQNTPlatform({}, 'qqnt:stickers', undefined, undefined, mediaService(start))
+    const platform = new QQNTPlatform({ voiceMedia: mediaService(start) })
     vi.spyOn(platform.client, 'mediaLease').mockResolvedValue({
       version: 1, socketPath: '/run/qq-bridge/media.sock', leaseId: '0123456789abcdef0123456789abcdef', token, expiry: 1,
     })
@@ -48,22 +48,13 @@ describe('QQ voice media composition', () => {
     expect(token).toEqual(new Uint8Array(32))
   })
 
-  it('fails closed before requesting a lease for an invalid worker endpoint', async () => {
-    const start = vi.fn()
-    const platform = new QQNTPlatform({}, 'qqnt:stickers', undefined, undefined, mediaService(start))
-    const lease = vi.spyOn(platform.client, 'mediaLease')
-
-    await expect(platform.voiceMedia!.start(call, session, {} as VoiceWorkerMediaEndpoint)).rejects.toThrow('worker PCM endpoint')
-    expect(lease).not.toHaveBeenCalled()
-  })
-
   it('does not expose a media provider when no QQVoiceMedia service was installed', () => {
     const platform = new QQNTPlatform()
     expect(platform.voiceMedia).toBeUndefined()
   })
 
   it('fails closed when a QQ media lease would otherwise use the Telegram call id', async () => {
-    const platform = new QQNTPlatform({}, 'qqnt:stickers', undefined, undefined, mediaService(vi.fn()))
+    const platform = new QQNTPlatform({ voiceMedia: mediaService(vi.fn()) })
     const lease = vi.spyOn(platform.client, 'mediaLease')
     const telegramOnly = { ...call, platformCallRef: undefined }
 

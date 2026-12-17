@@ -25,13 +25,16 @@ describe('ComWeChatClient', () => {
     )
   })
 
-  it('reports a non-success HTTP response with its request type', async () => {
+  it('reports a non-success HTTP response with its request type and body snippet without parsing JSON', async () => {
+    const response = new Response('service unavailable', { status: 503 })
+    const jsonSpy = vi.spyOn(response, 'json')
     const client = new ComWeChatClient({
       endpoint: 'http://127.0.0.1:18888/api/',
-      fetch: async () => json({ error: 'unavailable' }, 503),
+      fetch: async () => response,
     })
 
-    await expect(client.getContacts()).rejects.toThrow('ComWeChat request type 15 returned HTTP 503')
+    await expect(client.getContacts()).rejects.toThrow('ComWeChat request type 15 returned HTTP 503: service unavailable')
+    expect(jsonSpy).not.toHaveBeenCalled()
   })
 
   it('wraps timeout aborts from the HTTP transport', async () => {
