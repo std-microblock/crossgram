@@ -125,7 +125,7 @@ describe('QQNT forward fallback HTTP E2E', () => {
         response.end(JSON.stringify(payload))
       }
       if (request.method === 'GET' && url.pathname === '/v1/status') {
-        json({ protocolVersion: 36, ready: true, selfUid: 'self', selfUin: '10000' })
+        json({ protocolVersion: 37, ready: true, selfUid: 'self', selfUin: '10000' })
         return
       }
       if (request.method === 'GET' && url.pathname === '/v1/reactions/catalog') {

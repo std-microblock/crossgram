@@ -22,8 +22,8 @@ export interface SubscriptionHost {
   readonly database?: Database
   readonly logger?: Logger
   readonly originSessions: ReadonlyMap<string, string>
-  readonly localMarkReadTimestamps: Map<string, number>
   ensureReactionCatalog(): Promise<unknown>
+  onFavoriteStickersChanged?(): void
   isFilteredGrayTip(message: WireMessage): boolean
   mapEvent(event: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator>
   mapMessage(message: WireMessage, conversationId?: string): IMMessage<QQMediaLocator>
@@ -93,10 +93,11 @@ export class QQNTSubscriptionManager {
     }
     const knownLastIds = new Map<string, string | undefined>()
     const knownUnread = new Map<string, number>()
+    const knownStates = new Map<string, string>()
     const inFlight = new Set<string>()
     running = Promise.all([
-      this.streamLoop(session, handler, knownLastIds, knownUnread, inFlight, controller.signal),
-      this.dialogsLoop(session, handler, knownLastIds, knownUnread, inFlight, controller.signal),
+      this.streamLoop(session, handler, knownLastIds, knownUnread, knownStates, inFlight, controller.signal),
+      this.dialogsLoop(session, handler, knownLastIds, knownUnread, knownStates, inFlight, controller.signal),
     ])
     started.resolve()
     return async () => {
@@ -110,6 +111,7 @@ export class QQNTSubscriptionManager {
     handler: EventHandler,
     knownLastIds: Map<string, string | undefined>,
     knownUnread: Map<string, number>,
+    knownStates: Map<string, string>,
     inFlight: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
@@ -135,7 +137,9 @@ export class QQNTSubscriptionManager {
           streamFailures = 0
           try {
             if (event.type === 'call-signal' && !isWireCallSignalEvent(event)) return
-            if (event.type !== 'call-signal' && event.type !== 'request' && isInvalidZeroPeerConversationId(event.conversation.id)) {
+            if (event.type !== 'call-signal' && event.type !== 'request'
+              && event.type !== 'folders-snapshot' && event.type !== 'block' && event.type !== 'favorite-stickers-changed'
+              && isInvalidZeroPeerConversationId(event.conversation.id)) {
               if (event.type === 'message') knownLastIds.set(event.conversation.id, event.message.id)
               this.host.logger?.warn('WebSocket event filtered session=%s reason=invalid-zero-peer streamEventId=%s conversation=%s',
                 sid, eventId ?? '<none>', event.conversation.id)
@@ -163,10 +167,14 @@ export class QQNTSubscriptionManager {
               if (await this.dispatchMessage(session, handler, mapped, inFlight)) {
                 knownLastIds.set(mapped.conversation.id, mapped.message.id)
                 if (!mapped.message.outgoing) knownUnread.set(mapped.conversation.id, (knownUnread.get(mapped.conversation.id) ?? 0) + 1)
-                this.host.localMarkReadTimestamps.delete(`${sid}\0${mapped.conversation.id}`)
               }
             } else {
-              if (mapped.type === 'read') knownUnread.set(mapped.conversationId, 0)
+              if (mapped.type === 'read') knownUnread.set(mapped.conversationId, mapped.unreadCount ?? 0)
+              else if (mapped.type === 'conversation-state' && mapped.conversation && event.type === 'conversation-state') {
+                knownStates.delete(mapped.conversationId)
+              } else if (mapped.type === 'favorite-stickers-changed') {
+                this.host.onFavoriteStickersChanged?.()
+              }
               await handler(mapped)
             }
             this.host.logger?.debug('WebSocket event handled session=%s streamEventId=%s %s', sid, eventId ?? '<none>', mappedSummary)
@@ -238,6 +246,7 @@ export class QQNTSubscriptionManager {
     handler: EventHandler,
     knownLastIds: Map<string, string | undefined>,
     knownUnread: Map<string, number>,
+    knownStates: Map<string, string>,
     inFlight: Set<string>,
     signal: AbortSignal,
   ): Promise<void> {
@@ -255,41 +264,64 @@ export class QQNTSubscriptionManager {
               for (const dialog of page.dialogs) {
                 knownLastIds.set(dialog.conversation.id, dialog.lastMessage?.id)
                 knownUnread.set(dialog.conversation.id, dialog.unreadCount)
+                if (dialog.state !== undefined) knownStates.set(dialog.conversation.id, JSON.stringify(dialog.state))
               }
             },
           )
           hasBaseline = true
         } else {
-          const page = await this.host.prepareDialogPage(session, await this.host.fetchDialogsPage(session, { limit: 100 }, signal))
-          for (const dialog of page.dialogs) {
-            const cid = dialog.conversation.id
-            const known = knownLastIds.has(cid)
-            const previousId = knownLastIds.get(cid)
-            const previousUnread = knownUnread.get(cid) ?? 0
-            if (!dialog.lastMessage) {
-              if (!known) knownLastIds.set(cid, undefined)
-              knownUnread.set(cid, dialog.unreadCount)
-              continue
-            }
-            if (!known || previousId !== dialog.lastMessage.id) {
-              for (const message of await this.recoverMessages(session, dialog.conversation, previousId, dialog.lastMessage)) {
-                const origin = message.metadata?.qqOriginRequestId
-                if (typeof origin === 'string' && this.host.originSessions.get(origin) === sid) {
-                  knownLastIds.set(cid, message.id)
-                  continue
+          await paginate<IMDialogPage<QQMediaLocator>>(
+            async (cursor) => signal.aborted
+              ? { dialogs: [] }
+              : this.host.prepareDialogPage(session, await this.host.fetchDialogsPage(session, { cursor, limit: 100 }, signal)),
+            async (page) => {
+              for (const dialog of page.dialogs) {
+                const cid = dialog.conversation.id
+                const known = knownLastIds.has(cid)
+                const previousId = knownLastIds.get(cid)
+                const previousUnread = knownUnread.get(cid) ?? 0
+                if (dialog.lastMessage && (!known || previousId !== dialog.lastMessage.id)) {
+                  for (const message of await this.recoverMessages(session, dialog.conversation, previousId, dialog.lastMessage)) {
+                    const origin = message.metadata?.qqOriginRequestId
+                    if (typeof origin === 'string' && this.host.originSessions.get(origin) === sid) {
+                      knownLastIds.set(cid, message.id)
+                      continue
+                    }
+                    if (await this.dispatchMessage(session, handler, { type: 'message', conversation: dialog.conversation, message }, inFlight)) {
+                      knownLastIds.set(cid, message.id)
+                    }
+                  }
+                } else if (!dialog.lastMessage && !known) {
+                  knownLastIds.set(cid, undefined)
                 }
-                if (await this.dispatchMessage(session, handler, { type: 'message', conversation: dialog.conversation, message }, inFlight)) {
-                  knownLastIds.set(cid, message.id)
-                  this.host.localMarkReadTimestamps.delete(`${sid}\0${cid}`)
+                if (dialog.state !== undefined) {
+                  const stateDigest = JSON.stringify(dialog.state)
+                  const prevDigest = knownStates.get(cid)
+                  knownStates.set(cid, stateDigest)
+                  if (prevDigest !== undefined && prevDigest !== stateDigest) {
+                    await handler({
+                      type: 'conversation-state',
+                      conversationId: cid,
+                      conversation: dialog.conversation,
+                      patch: dialog.state,
+                    })
+                  }
                 }
+                if (dialog.unreadCount < previousUnread) {
+                  const upTo = dialog.unreadCount === 0 ? dialog.lastMessage : dialog.readInboxMaxMessage
+                  await handler({
+                    type: 'read',
+                    conversationId: cid,
+                    ...(upTo ? { upToMessageId: upTo.id } : {}),
+                    unreadCount: dialog.unreadCount,
+                    clearMentions: dialog.unreadCount === 0,
+                    clearUnreadMark: dialog.unreadCount === 0,
+                  })
+                }
+                knownUnread.set(cid, dialog.unreadCount)
               }
-            }
-            const localReadAt = this.host.localMarkReadTimestamps.get(`${sid}\0${cid}`)
-            if (previousUnread > 0 && dialog.unreadCount === 0 && !(localReadAt !== undefined && Date.now() - localReadAt < 30_000)) {
-              await handler({ type: 'read', conversationId: cid, upToMessageId: dialog.lastMessage.id, clearMentions: true })
-            }
-            knownUnread.set(cid, dialog.unreadCount)
-          }
+            },
+          )
         }
       } catch {
         if (signal.aborted) return
@@ -359,7 +391,11 @@ function wireEventSummary(event: WireEvent): string {
   switch (event.type) {
     case 'call-signal': return `type=call-signal version=${event.version} signal=${event.signal} media=${event.media} conversation=${event.conversation.id}`
     case 'voice-transcript': return `type=voice-transcript conversation=${event.conversation.id} message=${event.messageId}`
-    case 'read': return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId} unread=${event.unreadCount}`
+    case 'read': return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId ?? ''} seq=${event.nativeSequence ?? ''} unread=${event.unreadCount}`
+    case 'conversation-state': return `type=conversation-state conversation=${event.conversation.id} keys=${Object.keys(event.patch).join(',')}`
+    case 'folders-snapshot': return `type=folders-snapshot count=${event.folders.length}`
+    case 'block': return `type=block user=${event.userId} blocked=${event.blocked}`
+    case 'favorite-stickers-changed': return `type=favorite-stickers-changed pack=${event.packId ?? ''}`
     case 'message':
     case 'message-edit': return `type=${event.type} conversation=${event.conversation.id} message=${event.message.id} sender=${event.message.senderId} outgoing=${Boolean(event.message.outgoing)} parts=${event.message.parts.length}`
     case 'request': return `type=request request=${event.request.id} kind=${event.request.kind}`
@@ -376,7 +412,12 @@ export function imEventSummary(event: IMEvent<QQMediaLocator>): string {
     case 'message-reactions': return `type=message-reactions conversation=${event.conversation.id} eventId=${event.eventId} message=${event.target.messageId} reactions=${event.context.reactions.length}`
     case 'voice-transcript': return `type=voice-transcript conversation=${event.conversation.id} eventId=${event.eventId} message=${event.messageId}`
     case 'voice-call': return `type=voice-call signal=${event.signal} media=${event.media} conversation=${event.conversation.id}`
-    case 'read': return `type=read conversation=${event.conversationId} upToMessage=${event.upToMessageId}`
+    case 'read': return `type=read conversation=${event.conversationId} upToMessage=${event.upToMessageId ?? ''} unread=${event.unreadCount ?? ''}`
+    case 'conversation-state': return `type=conversation-state conversation=${event.conversationId} keys=${Object.keys(event.patch).join(',')}`
+    case 'folders-snapshot': return `type=folders-snapshot count=${event.folders.length}`
+    case 'block': return `type=block user=${event.userId} blocked=${event.blocked}`
+    case 'blocks-snapshot': return `type=blocks-snapshot count=${event.userIds.length}`
+    case 'favorite-stickers-changed': return `type=favorite-stickers-changed pack=${event.packId ?? ''}`
     case 'request': return `type=request request=${event.request.id} kind=${event.request.kind}`
     case 'conversation': return `type=conversation conversation=${event.conversation.id}`
   }

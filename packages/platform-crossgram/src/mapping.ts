@@ -1,12 +1,12 @@
 import {
   isPlainObject,
-  type IMConversation, type IMConversationPermissions, type IMInlineKeyboard, type IMInlineKeyboardButton,
+  type IMConversation, type IMConversationPermissions, type IMConversationState, type IMInlineKeyboard, type IMInlineKeyboardButton,
   type IMMedia, type IMMessage, type IMReactionContext, type IMReactionDefinition, type IMRequest,
   type IMTextEntity, type IMUser, type JsonObject,
 } from '@mtproto-relay/bridge'
 import { parseQQMarkdownWithKeys, qqRichMarkdown, renditionKey, type ParsedQQMarkdown } from './markdown.js'
 import type {
-  QQMediaLocator, WireCard, WireConversation, WireMedia, WireMessage, WireMultiForwardLocator,
+  QQMediaLocator, WireCard, WireConversation, WireConversationStatePatch, WireMedia, WireMessage, WireMultiForwardLocator,
   WireRequest, WireRole, WireUser,
 } from './protocol.js'
 import type { QQOutboundMedia } from './upload.js'
@@ -70,6 +70,56 @@ export function mapConversation(input: WireConversation): IMConversation<QQMedia
       ...(input.groupMsgMask === undefined ? {} : { qqGroupMsgMask: input.groupMsgMask }),
       ...(input.participantCount === undefined ? {} : { participantsCount: input.participantCount }),
     },
+  }
+}
+
+export function mapConversationState(
+  input: Pick<WireConversation | WireConversationStatePatch, 'groupMsgMask' | 'muted' | 'pinned' | 'pinnedAt' | 'unreadMark' | 'unreadMentions' | 'draft'>,
+  kind: 'direct' | 'group',
+): IMConversationState | undefined {
+  let mute: IMConversationState['mute']
+  let archived: boolean | undefined
+  let remoteShield: boolean | undefined
+  if (kind === 'group' && input.groupMsgMask !== undefined) {
+    if (input.groupMsgMask === 1) {
+      mute = { muted: false }
+      archived = false
+    } else if (input.groupMsgMask === 2) {
+      mute = { muted: true }
+      archived = true
+    } else if (input.groupMsgMask === 3) {
+      mute = { muted: true }
+      archived = true
+      remoteShield = true
+    } else if (input.groupMsgMask === 4) {
+      mute = { muted: true }
+      archived = false
+    }
+  } else if (kind === 'direct' && input.muted !== undefined) {
+    mute = { muted: input.muted }
+  }
+  const draft = input.draft === undefined
+    ? undefined
+    : input.draft === null
+      ? null
+      : {
+          text: input.draft.text,
+          ...(input.draft.replyToSeq ? { replyToNativeSequence: input.draft.replyToSeq } : {}),
+          date: input.draft.date,
+        }
+  const hasAny = mute !== undefined || archived !== undefined || remoteShield !== undefined
+    || input.pinned !== undefined || input.pinnedAt !== undefined
+    || input.unreadMark !== undefined || input.unreadMentions !== undefined || draft !== undefined
+  if (!hasAny) return undefined
+  return {
+    ...(mute !== undefined ? { mute } : {}),
+    ...(archived !== undefined ? { archived } : {}),
+    ...(remoteShield !== undefined ? { remoteShield } : {}),
+    ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+    ...(input.pinnedAt !== undefined ? { pinnedAt: input.pinnedAt } : {}),
+    ...(input.unreadMark !== undefined ? { unreadMark: input.unreadMark } : {}),
+    ...(input.unreadMentions !== undefined ? { unreadMentions: input.unreadMentions } : {}),
+    ...(draft !== undefined ? { draft } : {}),
   }
 }
 

@@ -74,7 +74,7 @@ describe('QQ administrator management E2E', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/v1/status') {
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true, selfUid: 'self', selfUin: '10000' }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true, selfUid: 'self', selfUin: '10000' }))
         return
       }
       if (request.url?.startsWith('/v1/dialogs')) {

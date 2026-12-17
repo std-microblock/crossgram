@@ -59,7 +59,7 @@ describe('QQ Flash Transfer bot E2E', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       if (request.url?.startsWith('/dialogs')) {
@@ -146,7 +146,7 @@ describe('QQ Flash Transfer bot E2E', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       const encoded = request.headers['x-qqnt-flash-manifest']

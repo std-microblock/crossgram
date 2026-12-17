@@ -202,7 +202,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       response.setHeader('content-type', 'application/json')
       if (request.url === '/status') {
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       const encoded = request.headers['x-qqnt-flash-manifest']
@@ -264,7 +264,7 @@ describe('QQNTClient streaming transport', () => {
       endpoint: 'http://bridge.invalid/v1',
       fetch: vi.fn(async (input, init) => {
         const url = String(input)
-        if (url.endsWith('/status')) return Response.json({ protocolVersion: 36, ready: true })
+        if (url.endsWith('/status')) return Response.json({ protocolVersion: 37, ready: true })
         if (url.endsWith('/uploads/prepare')) {
           expect(JSON.parse(String(init?.body))).toMatchObject({
             conversationId: 'saved-device', media: { kind: 'file', name: 'direct.bin', ...hashes },
@@ -386,7 +386,7 @@ describe('QQNTClient streaming transport', () => {
           return Response.json({ fileSetId: 'set', shareLink: 'https://qfile.qq.com/q/code' })
         }
         return Response.json({
-          protocolVersion: 36, ready: true, flashTransferSupported: false,
+          protocolVersion: 37, ready: true, flashTransferSupported: false,
         })
       }),
     })
@@ -571,7 +571,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36 }))
+        response.end(JSON.stringify({ protocolVersion: 37 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -692,7 +692,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36 }))
+        response.end(JSON.stringify({ protocolVersion: 37 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -748,7 +748,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36 }))
+        response.end(JSON.stringify({ protocolVersion: 37 }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -817,7 +817,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       if (request.url === '/uploads/prepare') {
@@ -1871,7 +1871,7 @@ describe('QQNTClient streaming transport', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       prepared++

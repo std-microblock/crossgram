@@ -655,7 +655,7 @@ describe('QQNTPlatform mapping', () => {
     const authorizations: Array<string | null> = []
     const fetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       authorizations.push(new Headers(init?.headers).get('authorization'))
-      return Response.json({ ready: false, protocolVersion: 36 })
+      return Response.json({ ready: false, protocolVersion: 37 })
     }) as typeof globalThis.fetch
 
     await new QQNTPlatform({ fetch }).client.status()
@@ -667,7 +667,7 @@ describe('QQNTPlatform mapping', () => {
   it('keeps the protocol flash-transfer provider despite an obsolete capability flag', async () => {
     const platform = new QQNTPlatform({
       fetch: vi.fn(async () => Response.json({
-        ready: true, protocolVersion: 36, flashTransferSupported: false,
+        ready: true, protocolVersion: 37, flashTransferSupported: false,
       })),
     })
     expect(platform.flashTransfer).toBeDefined()
@@ -918,7 +918,7 @@ describe('QQNTPlatform mapping', () => {
   it('loads history by sequence and keeps the raw sequence range as coverage', async () => {
     const platform = new QQNTPlatform()
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
-    platform.client.status = vi.fn(async () => ({ ready: true, protocolVersion: 36 })) as never
+    platform.client.status = vi.fn(async () => ({ ready: true, protocolVersion: 37 })) as never
     platform.client.getHistory = vi.fn(async () => ({
       messages: [{
         id: 'seq-41', conversationId: '2:group', senderId: 'alice', timestamp: 10, outgoing: false,
@@ -1022,7 +1022,7 @@ describe('QQNTPlatform mapping', () => {
     }
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getHistory = vi.fn(async () => ({ messages: [reactionTip, memberTip] }))
-    platform.client.status = vi.fn(async () => ({ ready: true, protocolVersion: 36 })) as never
+    platform.client.status = vi.fn(async () => ({ ready: true, protocolVersion: 37 })) as never
     platform.client.getMessage = vi.fn(async () => reactionTip)
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [{
       id: '2:group', kind: 'group' as const, title: 'Group', peerUid: 'group', peerUin: 'group',
@@ -1067,7 +1067,7 @@ describe('QQNTPlatform mapping', () => {
   it('prefers a numeric status.selfUin for the current QQ account identity', async () => {
     const platform = new QQNTPlatform()
     platform.client.status = vi.fn(async () => ({
-      protocolVersion: 36, ready: true, selfUin: '1234567890', selfUid: 'u_self',
+      protocolVersion: 37, ready: true, selfUin: '1234567890', selfUid: 'u_self',
     }))
     platform.client.getUser = vi.fn(async () => ({
       id: 'u_self', numericId: '9876543210', name: 'Platform Alice',
@@ -1094,7 +1094,7 @@ describe('QQNTPlatform mapping', () => {
   it('falls back to a numeric user.numericId when status.selfUin is invalid', async () => {
     const platform = new QQNTPlatform()
     platform.client.status = vi.fn(async () => ({
-      protocolVersion: 36, ready: true, selfUin: 'not-a-number', selfUid: 'u_self',
+      protocolVersion: 37, ready: true, selfUin: 'not-a-number', selfUid: 'u_self',
     }))
     platform.client.getUser = vi.fn(async () => ({
       id: 'u_self', numericId: '1234567890', name: 'Platform Alice',
@@ -1108,7 +1108,7 @@ describe('QQNTPlatform mapping', () => {
   it('rejects the current account when neither QQ identity is numeric', async () => {
     const platform = new QQNTPlatform()
     platform.client.status = vi.fn(async () => ({
-      protocolVersion: 36, ready: true, selfUin: 'not-a-number', selfUid: 'u_self',
+      protocolVersion: 37, ready: true, selfUin: 'not-a-number', selfUid: 'u_self',
     }))
     platform.client.getUser = vi.fn(async () => ({
       id: 'u_self', numericId: 'also-not-a-number', name: 'Platform Alice',
@@ -1117,10 +1117,10 @@ describe('QQNTPlatform mapping', () => {
     await expect(platform.getAccount()).rejects.toThrow('numeric selfUin or user.numericId')
   })
 
-  it('accepts bridge protocol 36', async () => {
+  it('accepts bridge protocol 37', async () => {
     const platform = new QQNTPlatform()
     platform.client.status = vi.fn(async () => ({
-      protocolVersion: 36, ready: true, selfUin: '10001', selfUid: 'u_self',
+      protocolVersion: 37, ready: true, selfUin: '10001', selfUid: 'u_self',
     }))
     platform.client.getUser = vi.fn(async () => ({ id: 'u_self', name: 'Platform Alice' }))
 
@@ -1135,7 +1135,7 @@ describe('QQNTPlatform mapping', () => {
   })
 
   it('rejects a bridge older than the minimum protocol, or one that reports nothing usable', async () => {
-    for (const protocolVersion of [18, 35, 36.5, Number.NaN, '36', undefined]) {
+    for (const protocolVersion of [18, 36, 37.5, Number.NaN, '37', undefined]) {
       const platform = new QQNTPlatform()
       const status = {
         protocolVersion, ready: true, selfUin: '10001', selfUid: 'u_self',
@@ -1143,7 +1143,7 @@ describe('QQNTPlatform mapping', () => {
       platform.client.status = vi.fn(async () => status)
       platform.client.getUser = vi.fn()
 
-      await expect(platform.getAccount()).rejects.toThrow('protocol 36 or newer is required')
+      await expect(platform.getAccount()).rejects.toThrow('protocol 37 or newer is required')
       expect(platform.client.getUser).not.toHaveBeenCalled()
     }
   })
@@ -1185,7 +1185,7 @@ describe('QQNTPlatform mapping', () => {
     }] }))
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getHistory = vi.fn(async () => ({ messages: [] }))
-    platform.client.markRead = vi.fn(async () => {})
+    platform.client.markRead = vi.fn(async () => ({ ok: true as const, unreadCount: 0 }))
     await platform.getDialogs(session)
 
     await platform.markRead(session, { conversationId: '2:group', messageId: 'opaque/message' })
@@ -2568,10 +2568,10 @@ describe('QQNTPlatform mapping', () => {
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     const status = vi.spyOn(platform.client, 'status')
-      .mockResolvedValueOnce({ protocolVersion: 36, ready: false })
-      .mockResolvedValueOnce({ protocolVersion: 36, ready: false })
-      .mockResolvedValueOnce({ protocolVersion: 36, ready: false })
-      .mockResolvedValue({ protocolVersion: 36, ready: true, selfUin: '10000' })
+      .mockResolvedValueOnce({ protocolVersion: 37, ready: false })
+      .mockResolvedValueOnce({ protocolVersion: 37, ready: false })
+      .mockResolvedValueOnce({ protocolVersion: 37, ready: false })
+      .mockResolvedValue({ protocolVersion: 37, ready: true, selfUin: '10000' })
     const subscribe = vi.spyOn(platform.client, 'subscribe')
       .mockRejectedValueOnce(new Error('Unexpected server response: 503'))
       .mockImplementation(async (_handler, signal) => {
@@ -2611,7 +2611,7 @@ describe('QQNTPlatform mapping', () => {
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
     platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
     vi.spyOn(platform.client, 'status').mockResolvedValue({
-      protocolVersion: 36, ready: true, selfUin: '10000',
+      protocolVersion: 37, ready: true, selfUin: '10000',
     })
     const subscribe = vi.spyOn(platform.client, 'subscribe')
       .mockRejectedValue(new Error('socket closed before the opening handshake'))
@@ -4934,34 +4934,71 @@ describe('QQNTPlatform dialogs polling', () => {
     expect(platform.client.getDialogs).toHaveBeenCalledTimes(1)
   })
 
-  it('forwards setConversationNotificationMask to the QQNT bridge with chatType and peerUin', async () => {
+  it('updates v37 conversation state, combines group archive/mute mask, and works without warm cache', async () => {
     const platform = new QQNTPlatform()
-    platform.client.getConversation = vi.fn(async () => ({
-      id: '2:group', kind: 'group' as const, title: 'Group',
-      peerUid: '1058754719', peerUin: '1058754719', chatType: 2 as const,
-    }))
-    await platform.getConversation(session, '2:group')
+    const updateState = vi.fn(async () => ({ ok: true as const, conversation: conversation('1058754719') }))
+    platform.client.updateConversationState = updateState
 
-    platform.client.setNotificationMask = vi.fn(async () => {})
-    await platform.setConversationNotificationMask!(session, '2:group', 4)
-    expect(platform.client.setNotificationMask).toHaveBeenCalledWith(2, '1058754719', 4)
+    // Cold-start (uncached) numeric group ID still sends directly
+    await platform.updateConversationState(session, '1058754719', { archived: true })
+    expect(updateState).toHaveBeenLastCalledWith('1058754719', { groupMsgMask: 2 })
 
-    // unknown conversation id → no platform call
-    platform.client.setNotificationMask = vi.fn(async () => {})
-    await platform.setConversationNotificationMask!(session, 'unknown', 1)
-    expect(platform.client.setNotificationMask).not.toHaveBeenCalled()
-  })
+    // Duplicate archive=true is skipped once mask is already 2
+    updateState.mockClear()
+    await platform.updateConversationState(session, '1058754719', { archived: true })
+    expect(updateState).not.toHaveBeenCalled()
 
-  it('skips setConversationNotificationMask when conversation metadata lacks a numeric peerUin', async () => {
-    const platform = new QQNTPlatform()
-    platform.client.getConversation = vi.fn(async () => ({
-      id: 'bare-group', kind: 'group' as const, title: 'Bare',
-      peerUid: 'bare', peerUin: '', chatType: 2 as const,
-    }))
-    await platform.getConversation(session, 'bare-group')
-    platform.client.setNotificationMask = vi.fn(async () => {})
-    await platform.setConversationNotificationMask!(session, 'bare-group', 4)
-    expect(platform.client.setNotificationMask).not.toHaveBeenCalled()
+    // Muting while already in assistant (2) keeps 2 (no downgrade to 4)
+    await platform.updateConversationState(session, '1058754719', { mute: { muted: true } })
+    expect(updateState).not.toHaveBeenCalled()
+
+    // Unarchiving without prior non-assistant mask defaults to 4 (receive silently)
+    await platform.updateConversationState(session, '1058754719', { archived: false })
+    expect(updateState).toHaveBeenLastCalledWith('1058754719', { groupMsgMask: 4 })
+
+    // Explicit unmute (1), archive (2), then unarchive without mute restores remembered 1
+    await platform.updateConversationState(session, '1058754719', { mute: { muted: false } })
+    expect(updateState).toHaveBeenLastCalledWith('1058754719', { groupMsgMask: 1 })
+    await platform.updateConversationState(session, '1058754719', { archived: true })
+    expect(updateState).toHaveBeenLastCalledWith('1058754719', { groupMsgMask: 2 })
+    await platform.updateConversationState(session, '1058754719', { archived: false })
+    expect(updateState).toHaveBeenLastCalledWith('1058754719', { groupMsgMask: 1 })
+
+    // Direct chat mute, pin, unreadMark, and draft
+    await platform.updateConversationState(session, 'u_friend', { mute: { muted: true }, pinned: true, unreadMark: true })
+    expect(updateState).toHaveBeenLastCalledWith('u_friend', { muted: true, pinned: true, unreadMark: true })
+    await platform.setDraft(session, 'u_friend', { text: 'wip', replyToNativeSequence: '12', date: 100 })
+    expect(updateState).toHaveBeenLastCalledWith('u_friend', { draft: { text: 'wip', replyToSeq: '12' } })
+    await platform.setDraft(session, 'u_friend', null)
+    expect(updateState).toHaveBeenLastCalledWith('u_friend', { draft: null })
+
+    // Folders, blocked users, and favorite-stickers-changed
+    const touched = vi.fn()
+    const platformWithHook = new QQNTPlatform({ onFavoriteStickersChanged: touched })
+    platformWithHook.client.getBlockedUsers = vi.fn(async () => ({ userIds: ['u_bad'] }))
+    platformWithHook.client.getFolders = vi.fn(async () => ({ folders: [{ id: '0', title: '我的好友', memberIds: ['u_friend'], order: 0, system: true }] }))
+    expect(await platformWithHook.getBlockedUsers()).toEqual(['u_bad'])
+    expect(await platformWithHook.getFolders()).toMatchObject([{ id: '0', title: '我的好友', system: true }])
+
+    let emitWire!: (event: import('./protocol.js').WireEvent) => Promise<void>
+    platformWithHook.client.subscribe = vi.fn(async (onEvent, signal) => {
+      emitWire = async (event) => { await onEvent(event, 'evt-fav') }
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve()
+        else signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    })
+    platformWithHook.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
+    const received: import('@mtproto-relay/bridge').IMEvent[] = []
+    const unsub = await platformWithHook.subscribe(session, (e) => { received.push(e) })
+    await emitWire({ type: 'favorite-stickers-changed', packId: 'qq-favorites', timestamp: 1 })
+    await emitWire({ type: 'block', userId: 'u_bad', blocked: true, timestamp: 2 })
+    expect(touched).toHaveBeenCalledTimes(1)
+    expect(received).toEqual([
+      { type: 'favorite-stickers-changed', packId: 'qq-favorites' },
+      { type: 'block', userId: 'u_bad', blocked: true },
+    ])
+    await unsub()
   })
 
   it('maps upstream QQ read events and mention-all entities with QQ face offset preservation', async () => {
@@ -5030,40 +5067,46 @@ describe('QQNTPlatform dialogs polling', () => {
       type: 'read',
       conversationId: 'group-1',
       upToMessageId: 'm-all',
+      unreadCount: 0,
       clearMentions: true,
+      clearUnreadMark: true,
     })
     await unsubscribe()
   })
 
-  it('emits an upstream read event when dialog polling observes unreadCount dropping to zero unless suppressed by local markRead', async () => {
+  it('emits partial and full read plus conversation-state events when dialog polling observes changes', async () => {
     vi.useFakeTimers()
     const platform = new QQNTPlatform()
     mockSubscribe(platform)
-    platform.client.markRead = vi.fn(async () => {})
-    let externalUnread = 2
-    let localUnread = 1
+    let externalUnread = 5
+    let pinned = false
     platform.client.getDialogs = vi.fn(async () => ({
       conversations: [
-        { ...conversation('dm-external'), unreadCount: externalUnread },
-        { ...conversation('dm-local'), unreadCount: localUnread },
+        { ...conversation('dm-external'), unreadCount: externalUnread, pinned },
       ],
     }))
     const events: import('@mtproto-relay/bridge').IMEvent[] = []
     const unsubscribe = await platform.subscribe(session, (event) => { events.push(event) })
     await vi.advanceTimersByTimeAsync(0)
 
-    // dm-local 由 Crossgram 自身调 markRead，轮询看到归零时不应冒充外部 QQ 已读；dm-external 应推送 read。
-    await platform.markRead(session, { conversationId: 'dm-local', messageId: 'm-dm-local' })
-    externalUnread = 0
-    localUnread = 0
+    externalUnread = 2
+    pinned = true
     await vi.advanceTimersByTimeAsync(15_000)
 
-    expect(events).toEqual([{
-      type: 'read',
-      conversationId: 'dm-external',
-      upToMessageId: 'dm-external-message',
-      clearMentions: true,
-    }])
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: 'conversation-state',
+        conversationId: 'dm-external',
+        patch: expect.objectContaining({ pinned: true }),
+      }),
+      {
+        type: 'read',
+        conversationId: 'dm-external',
+        unreadCount: 2,
+        clearMentions: false,
+        clearUnreadMark: false,
+      },
+    ])
     await unsubscribe()
   })
 

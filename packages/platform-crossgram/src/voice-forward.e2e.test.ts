@@ -42,7 +42,7 @@ describe('QQNT voice forward E2E', () => {
     server = createServer(async (request, response) => {
       if (request.method === 'GET' && request.url === '/v1/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true, selfUid: 'u_self', selfUin: '10001' }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true, selfUid: 'u_self', selfUin: '10001' }))
         return
       }
       if (request.method === 'POST' && request.url === '/v1/messages/forward') {

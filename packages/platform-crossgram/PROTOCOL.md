@@ -6,7 +6,7 @@
 2. **WebSocket 事件流**（`/v1/events/ws`）
 3. **Unix Socket PCM 语音通道**（48 kHz 单声道 s16le 音频帧）
 
-协议版本由 `/v1/status` 的 `protocolVersion` 返回（当前版本 `PROTOCOL_VERSION = 36`，适配器最低支持版本 `MIN_PROTOCOL_VERSION = 36`）。类型定义分别见 `packages/platform-crossgram/src/protocol.ts`（`Wire*`）与 `qqnt-bridge/src/protocol.ts`（`QQ*`）。
+协议版本由 `/v1/status` 的 `protocolVersion` 返回（当前版本 `PROTOCOL_VERSION = 37`，适配器最低支持版本 `MIN_PROTOCOL_VERSION = 37`）。类型定义分别见 `packages/platform-crossgram/src/protocol.ts`（`Wire*`）与 `qqnt-bridge/src/protocol.ts`（`QQ*`）。
 
 ---
 
@@ -38,12 +38,19 @@
 | `POST` | `/v1/conversations/:id/pokes` | 发送戳一戳（`{ userId, count? }`，`userId` 必填，`count` 为 `1..10`） |
 | `POST` | `/v1/conversations/:id/members/:userId/role` | 设置或取消群管理员（`{ role: 'administrator' \| 'member' }`） |
 | `POST` | `/v1/conversations/:id/members/:userId/moderate` | 群成员管理（`type`: `mute` / `unmute` / `kick`） |
-| `POST` | `/v1/conversations/:chatType/:peerUin/notification-mask` | 设置群消息通知策略（仅支持 `chatType=2`，`msgMask: 0..4`） |
+| `POST` | `/v1/conversations/:id/state` | 统一更新会话状态（v37：`{ groupMsgMask?, muted?, pinned?, unreadMark?, draft? }`；`muted` 仅用于私聊，`groupMsgMask` 仅用于群聊，`draft: null` 清空草稿） |
+| `POST` | `/v1/conversations/:chatType/:peerUin/notification-mask` | （旧版兼容）设置群消息通知策略（仅支持 `chatType=2`，`msgMask: 0..4`） |
 | `POST` | `/v1/group-invites/accept` | 接受群邀请卡片（`{ groupCode, msgSeq }`） |
 | `GET` / `POST` | `/v1/groups/:id/join-option` | 查询或设置加群验证方式（`addOption: 1..5`） |
 | `GET` / `POST` | `/v1/groups/:id/bulletin` | 列出或发布群公告 |
 | `POST` | `/v1/groups/:id/bulletin/delete` | 删除群公告（`{ feedsIds? }`） |
 | `POST` | `/v1/users/:userId/block` | 拉黑或解除拉黑用户（`{ blocked }`） |
+| `GET` | `/v1/blocked-users` | 获取当前已知被拉黑的用户 UID 列表（v37：`{ userIds }`） |
+| `GET` | `/v1/folders` | 获取 QQ 好友分组列表（v37：`{ folders }`） |
+| `POST` | `/v1/folders` | 创建好友分组并移动成员（v37：`{ title, memberIds }`） |
+| `PUT` | `/v1/folders/:id` | 重命名好友分组或调整成员（v37：`{ title, memberIds }`） |
+| `DELETE` | `/v1/folders/:id` | 删除好友分组（v37；默认分组 `0` 返回 `400`） |
+| `POST` | `/v1/folders/reorder` | 调整好友分组排序（v37：`{ folderIds }`） |
 | `POST` | `/v1/uploads/prepare` | 预检媒体上传（秒传判定与 Highway 计划；被拒返回 `422`） |
 | `POST` | `/v1/flash-transfers` | 创建 QQ 闪传文件集（请求头 `x-qqnt-flash-manifest` 传 base64url JSON；已有媒体秒传 / 新文件流式上传） |
 | `POST` | `/v1/messages` | 发送消息（请求头 `x-qqnt-manifest` 传 base64url JSON；语音超限返回 `413`，上传/发送被拒返回 `422`，不返回 `403`） |
@@ -51,7 +58,7 @@
 | `POST` | `/v1/messages/get` | 按 ID 获取单条消息 |
 | `POST` | `/v1/messages/forward` | 逐条或合并转发消息 |
 | `POST` | `/v1/messages/multi-forward` | 展开合并转发聊天记录 |
-| `POST` | `/v1/messages/read` | 标记会话已读 |
+| `POST` | `/v1/messages/read` | 标记会话已读（v37 支持 `{ conversationId, messageId?, markAll? }`，返回 `{ ok, unreadCount?, readMessageId?, firstUnread? }`） |
 | `POST` | `/v1/messages/voice/transcribe` | 语音转文字（请求体为 `QQMediaLocator`） |
 | `POST` | `/v1/messages/inline-keyboard/click` | 触发机器人内联按钮回调 |
 | `GET` | `/v1/reactions/catalog` | 可用表情回应目录 |
@@ -118,6 +125,8 @@
 ```json
 { "id": "<eventId>", "event": { "type": "...", ... } }
 ```
+
+v37 新增事件类型（`event.type`）：`conversation-state`（会话状态增量变更：`groupMsgMask`/`muted`/`pinned`/`pinnedAt`/`unreadMark`/`unreadMentions`/`draft`）、`folders-snapshot`（好友分组全量快照）、`block`（拉黑状态变更）、`favorite-stickers-changed`（收藏表情变化通知）。`read` 事件新增 `nativeSequence`、`unreadMentions`、`clearMentions`、`clearUnreadMark` 字段，并支持部分已读（`unreadCount > 0`）。
 
 事件类型包括：
 - `message`：新消息（含完整 `conversation` 与 `message`）

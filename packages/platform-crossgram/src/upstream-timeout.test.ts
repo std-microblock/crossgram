@@ -180,9 +180,9 @@ describe('BoundedResponse', () => {
   it('reads json and text bodies without leaving the deadline armed', async () => {
     const deadline = new UpstreamDeadline()
     const bounded = new BoundedResponse(
-      Response.json({ protocolVersion: 36 }), deadline, 1_000, () => nativeMediaBodyStalledError(1_000),
+      Response.json({ protocolVersion: 37 }), deadline, 1_000, () => nativeMediaBodyStalledError(1_000),
     )
-    await expect(bounded.json<{ protocolVersion: number }>()).resolves.toEqual({ protocolVersion: 36 })
+    await expect(bounded.json<{ protocolVersion: number }>()).resolves.toEqual({ protocolVersion: 37 })
     bounded.dispose()
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(deadline.timedOutError).toBeUndefined()

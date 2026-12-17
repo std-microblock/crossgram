@@ -343,6 +343,52 @@ export interface WireSendOptions {
   replyToSequence?: string
 }
 
+export interface WireUnreadMentions {
+  count: number
+  messageSequences?: string[]
+}
+
+export interface WireDraft {
+  text: string
+  replyToSeq?: string
+  date: number
+}
+
+export interface WireFolder {
+  id: string
+  title: string
+  memberIds: string[]
+  order: number
+  system?: boolean
+}
+
+export interface WireConversationStatePatch {
+  groupMsgMask?: 0 | 1 | 2 | 3 | 4
+  muted?: boolean
+  pinned?: boolean
+  pinnedAt?: number
+  unreadMark?: boolean
+  unreadCount?: number
+  unreadMentions?: WireUnreadMentions
+  draft?: WireDraft | null
+  firstUnread?: { msgSeq: string, msgTime: string } | null
+}
+
+export interface WireConversationStateUpdate {
+  groupMsgMask?: 0 | 1 | 2 | 3 | 4
+  muted?: boolean
+  pinned?: boolean
+  unreadMark?: boolean
+  draft?: { text: string, replyToSeq?: string } | null
+}
+
+export interface WireMarkReadResult {
+  ok: true
+  unreadCount?: number
+  readMessageId?: string
+  firstUnread?: { msgSeq: string, msgTime: string } | null
+}
+
 export interface WireConversation {
   id: string
   kind: 'direct' | 'group'
@@ -352,6 +398,12 @@ export interface WireConversation {
   chatType: QQChatType
   /** QQ 群消息提醒策略：0 未指定；1 接收并提醒；2 收进群助手；3 屏蔽；4 接收不提醒。 */
   groupMsgMask?: 0 | 1 | 2 | 3 | 4
+  muted?: boolean
+  pinned?: boolean
+  pinnedAt?: number
+  unreadMark?: boolean
+  unreadMentions?: WireUnreadMentions
+  draft?: WireDraft | null
   avatarUrl?: string
   avatar?: WireMedia
   participantCount?: number
@@ -400,8 +452,38 @@ export interface WirePokeResult {
 export interface WireReadEvent {
   type: 'read'
   conversation: WireConversation
-  upToMessageId: string
+  upToMessageId?: string
+  nativeSequence?: string
   unreadCount: number
+  unreadMentions?: WireUnreadMentions
+  clearMentions?: boolean
+  clearUnreadMark?: boolean
+  timestamp: number
+}
+
+export interface WireConversationStateEvent {
+  type: 'conversation-state'
+  conversation: WireConversation
+  patch: WireConversationStatePatch
+  timestamp: number
+}
+
+export interface WireFoldersSnapshotEvent {
+  type: 'folders-snapshot'
+  folders: WireFolder[]
+  timestamp: number
+}
+
+export interface WireBlockEvent {
+  type: 'block'
+  userId: string
+  blocked: boolean
+  timestamp: number
+}
+
+export interface WireFavoriteStickersChangedEvent {
+  type: 'favorite-stickers-changed'
+  packId?: string
   timestamp: number
 }
 
@@ -412,6 +494,10 @@ export type WireEvent =
   | WireCallSignalEvent
   | { type: 'voice-transcript', eventId: string, conversation: WireConversation, messageId: string, transcript: string, timestamp: number }
   | WireReadEvent
+  | WireConversationStateEvent
+  | WireFoldersSnapshotEvent
+  | WireBlockEvent
+  | WireFavoriteStickersChangedEvent
   | { type: 'message-delete', eventId: string, conversation: WireConversation, messageIds: string[], timestamp: number }
   | {
       type: 'message-reactions'

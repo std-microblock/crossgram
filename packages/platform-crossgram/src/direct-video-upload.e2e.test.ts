@@ -52,7 +52,7 @@ describe('QQNT direct playable-video upload E2E', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/v1/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       if (request.url === '/v1/uploads/prepare') {
@@ -168,7 +168,7 @@ describe('QQNT direct playable-video upload E2E', () => {
     server = createServer(async (request, response) => {
       if (request.url === '/v1/status') {
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ protocolVersion: 36, ready: true }))
+        response.end(JSON.stringify({ protocolVersion: 37, ready: true }))
         return
       }
       if (request.url === '/v1/uploads/prepare') {

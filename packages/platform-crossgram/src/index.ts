@@ -5,32 +5,32 @@ import z from 'schemastery'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import {
-  BoundedMap, IMMediaUnavailableError, KeyedQueue, MUTE_FOREVER, Semaphore, SingleFlight,
-  formatError, isPlainObject, resolvePlatformPluginId, serviceActionText,
-  type IMConversation, type IMConversationMember, type IMConversationMemberModeration,
-  type IMConversationMemberPage, type IMConversationRef, type IMDeleteMessagesOptions,
-  type IMDialogPage, type IMDirectDownload, type IMDownloadOptions, type IMEvent,
+  BoundedMap, IMMediaUnavailableError, KeyedQueue, Semaphore, SingleFlight,
+  createSyncConfigSchema, formatError, isPlainObject, resolvePlatformPluginId, serviceActionText,
+  type IMConversation, type IMConversationFolder, type IMConversationMember, type IMConversationMemberModeration,
+  type IMConversationMemberPage, type IMConversationRef, type IMConversationState, type IMDeleteMessagesOptions,
+  type IMDialogPage, type IMDirectDownload, type IMDownloadOptions, type IMDraft, type IMEvent,
   type IMFlashTransferProvider, type IMForwardMessagesOptions, type IMGroupFilePage,
-  type IMHistoryPage, type IMHistoryQuery, type IMInlineKeyboardButton, type IMMedia,
+  type IMHistoryPage, type IMHistoryQuery, type IMInlineKeyboardButton, type IMMarkReadResult, type IMMedia,
   type IMMessage, type IMMessageInput, type IMMessageTarget, type IMMediaUploadPreparation,
   type IMMediaUploadProbe, type IMPageQuery, type IMPlatform, type IMReactionActorPage,
   type IMReactionActorPageRequest, type IMReactionContext, type IMReactionResource,
   type IMReactionTarget, type IMReadTarget, type IMRequest, type IMRequestAction,
   type IMRequestPage, type IMRequestQuery, type IMTransferOptions, type IMUser,
   type IMUserPage, type JsonValue, type PlatformCapabilities, type PlatformSession,
-  type Unsubscribe, type VoiceCallMediaProvider, type VoiceWorkerCall,
+  type SyncConfig, type Unsubscribe, type VoiceCallMediaProvider, type VoiceWorkerCall,
 } from '@mtproto-relay/bridge'
 import { QQNTClient, qqAvatarUrl, type QQNTClientOptions } from './client.js'
 import {
   isDeviceConversation, isInvalidZeroPeerConversationId, isQQNTDownloadPastEnd,
-  isQQNTMediaUnavailable, isVideoFramePreviewCandidate, isVideoMime, mapConversation, mapMedia,
+  isQQNTMediaUnavailable, isVideoFramePreviewCandidate, isVideoMime, mapConversation, mapConversationState, mapMedia,
   mapMessage, mapRequest, mapUser, needsUserAvatarRefresh, numericSequence, permissions,
   rangedSize, wireMessageHasQQFace,
 } from './mapping.js'
 import { QQMediaPreviewer, mediaPreviewKey } from './media-preview.js'
 import { defineQQMediaPreviewModel, defineQQNTEventCheckpointModel } from './models.js'
 import { QQMultiForwardCache, parseMultiForwardLocator } from './multi-forward.js'
-import type { QQMediaLocator, WireConversation, WireEvent, WireMessage } from './protocol.js'
+import type { QQMediaLocator, WireConversation, WireConversationStateUpdate, WireEvent, WireMessage } from './protocol.js'
 import { QQBridgePcmTransport } from './qq-bridge-pcm-transport.js'
 import { QQReactionManager, waitAtMost } from './reactions.js'
 import {
@@ -43,7 +43,7 @@ import { DEFAULT_QQNT_CLIENT_TIMEOUTS, QQNTUpstreamTimeoutError, isQQNTUpstreamT
 import { extractRemoteVideoFrame, type RemoteVideoFrameExtractor } from './video-frame.js'
 import { QQVoiceMedia } from './voice-media.js'
 
-const MIN_PROTOCOL_VERSION = 36
+const MIN_PROTOCOL_VERSION = 37
 const QQ_POKE_MAX_COUNT = 10
 const READ_MARKER_WINDOW = 4
 const READ_MARKER_CONCURRENCY = 3
@@ -57,6 +57,7 @@ export interface Config extends QQNTClientOptions {
   grayTipFilters?: string[]
   generatePreviews?: boolean
   previewConcurrency?: number
+  sync?: Partial<SyncConfig>
 }
 
 export interface QQNTPlatformOptions extends Config {
@@ -65,6 +66,7 @@ export interface QQNTPlatformOptions extends Config {
   logger?: Logger
   database?: Database
   voiceMedia?: QQVoiceMedia
+  onFavoriteStickersChanged?: () => void
 }
 
 export const Config = z.object({
@@ -88,6 +90,7 @@ export const Config = z.object({
       .description('bridge 侧长任务（语音转写等）的总超时。')
       .default(DEFAULT_QQNT_CLIENT_TIMEOUTS.longBridgeMs),
   }).description('QQ 富媒体与 bridge 上游 IO 的有界超时预算；不允许为 0，否则会退化成无界等待。'),
+  sync: createSyncConfigSchema(),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-qqnt'
@@ -106,11 +109,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     database: ctx.database,
   })
   const platform = new QQNTPlatform({
-    ...config, stickerProviderId, mediaPreviews, logger, database: ctx.database, voiceMedia,
+    ...config,
+    stickerProviderId,
+    mediaPreviews,
+    logger,
+    database: ctx.database,
+    voiceMedia,
+    onFavoriteStickersChanged: () => { ctx.imSticker.touch(stickerProviderId) },
   })
   // 在单个 ctx.effect 内按确定顺序完成注销与资源释放，避免 Cordis 并发处置产生竞态。
   ctx.effect(() => {
-    const unregisterPlatform = ctx.imPlatform.register(platform, id)
+    const unregisterPlatform = ctx.imPlatform.register(platform, id, { sync: config.sync })
     const unregisterSpeech = ctx.on('bridge/speech/transcribe', async (input, next) => {
       if (input.platform !== platform || !input.media.voice || !input.media.locator) return next()
       const { transcript } = await platform.client.transcribeVoice(input.media.locator as QQMediaLocator, input.signal)
@@ -134,7 +143,18 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   readonly platformKind = 'qq'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    sync: { readState: { read: true, write: true, events: true } },
+    sync: {
+      readState: { read: true, write: true, events: true, partial: true, markAll: true },
+      unreadMentions: { read: true, events: true },
+      unreadMark: { read: true, write: true, events: true },
+      mute: { read: true, write: true, events: true, direct: true, group: true },
+      archive: { read: true, write: true, events: true, group: true, couplesArchiveWithMute: true },
+      pin: { read: true, write: true, events: true, ordered: false },
+      folders: { read: true, write: true, events: true, memberKinds: ['direct'], mutuallyExclusive: true },
+      block: { read: true, write: true, events: true },
+      favoriteStickers: { read: true, write: true, events: true },
+      drafts: { read: true, write: true, events: true },
+    },
     sequenceHistory: 'group',
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 20_000, maxMedia: 9 },
     conversations: { groups: true, channels: false, subchannels: false },
@@ -170,7 +190,9 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   private readonly conversations = new Map<string, IMConversation<QQMediaLocator>>()
   private readonly savedMessagesIds = new Map<string, string>()
   private readonly firstUnreadSeq = new Map<string, string>()
-  private readonly localMarkReadTimestamps = new Map<string, number>()
+  private readonly lastGroupMask = new Map<string, number>()
+  private readonly lastNonAssistantMask = new Map<string, 1 | 4>()
+  private readonly stateQueues = new KeyedQueue()
   private readonly readMarkers = new Map<string, { seq: string, message?: IMMessage<QQMediaLocator> }>()
   private readonly readMarkerFlight = new SingleFlight<string, void>()
   private readonly readMarkerSlots = new Semaphore(READ_MARKER_CONCURRENCY)
@@ -211,8 +233,8 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
       database: options.database,
       logger: this.logger,
       originSessions: this.originSessions,
-      localMarkReadTimestamps: this.localMarkReadTimestamps,
       ensureReactionCatalog: () => this.reactions.ensureCatalog(),
+      onFavoriteStickersChanged: options.onFavoriteStickersChanged,
       isFilteredGrayTip: (msg) => this.isFilteredGrayTip(msg),
       mapEvent: (event, session) => this.mapEvent(event, session),
       mapMessage: (msg, cid) => this.mapMessage(msg, cid),
@@ -255,14 +277,6 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
       ])
       this.inlinePreviewJobs.clear()
     })()
-  }
-
-  resolveNotificationPolicy(conversation: IMConversation): { muteUntil: number, folderId: 0 | 1 } | undefined {
-    if (conversation.kind !== 'group') return
-    const mask = conversation.metadata?.qqGroupMsgMask
-    if (mask === 1) return { muteUntil: 0, folderId: 0 }
-    if (mask === 2) return { muteUntil: MUTE_FOREVER, folderId: 1 }
-    if (mask === 4) return { muteUntil: MUTE_FOREVER, folderId: 0 }
   }
 
   private async startVoiceMedia(call: VoiceWorkerCall) {
@@ -411,17 +425,89 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     return { message: result.promptText || undefined, alert: result.promptType === 1 }
   }
 
-  async markRead(session: PlatformSession, target: IMReadTarget): Promise<void> {
+  async markRead(session: PlatformSession, target: IMReadTarget): Promise<IMMarkReadResult | void> {
     if (isInvalidZeroPeerConversationId(target.conversationId)) return
-    this.localMarkReadTimestamps.set(`${session.platformSessionId}\0${target.conversationId}`, Date.now())
-    await this.client.markRead(await this.wireConversationId(session, target.conversationId), target.messageId)
-    this.firstUnreadSeq.delete(target.conversationId)
+    const wireId = await this.wireConversationId(session, target.conversationId)
+    const result = await this.client.markRead(wireId, target.markAll ? { messageId: target.messageId, markAll: true } : (target.messageId ?? { markAll: true }))
+    if (result?.firstUnread?.msgSeq) {
+      this.firstUnreadSeq.set(target.conversationId, result.firstUnread.msgSeq)
+    } else if (result?.unreadCount === 0 || target.markAll || result === undefined) {
+      this.firstUnreadSeq.delete(target.conversationId)
+    }
+    if (!result || (result.unreadCount === undefined && result.readMessageId === undefined)) return
+    return {
+      ...(result.unreadCount !== undefined ? { unreadCount: result.unreadCount } : {}),
+      ...(result.readMessageId !== undefined ? { readMessageId: result.readMessageId } : {}),
+    }
   }
 
-  async setConversationNotificationMask(_session: PlatformSession, conversationId: string, mask: number): Promise<void> {
-    const metadata = this.conversations.get(conversationId)?.metadata
-    if (typeof metadata?.chatType !== 'number' || typeof metadata?.qq !== 'string' || !metadata.qq) return
-    await this.client.setNotificationMask(metadata.chatType, metadata.qq, mask)
+  updateConversationState(
+    session: PlatformSession,
+    conversationId: string,
+    patch: Pick<IMConversationState, 'mute' | 'archived' | 'pinned' | 'pinOrder' | 'unreadMark'>,
+  ): Promise<void> {
+    if (isInvalidZeroPeerConversationId(conversationId)) return Promise.resolve()
+    return this.stateQueues.run(`${session.platformSessionId}\0${conversationId}`, async () => {
+      const wireId = await this.wireConversationId(session, conversationId)
+      const isGroup = this.isGroupConversation(conversationId) || this.isGroupConversation(wireId)
+      const wirePatch: WireConversationStateUpdate = {}
+      let nextMask: 1 | 2 | 4 | undefined
+      if (isGroup && (patch.archived !== undefined || patch.mute !== undefined)) {
+        const curMask = this.lastGroupMask.get(conversationId) ?? this.lastGroupMask.get(wireId)
+        if (patch.archived === true) {
+          nextMask = 2
+        } else if (patch.archived === false) {
+          nextMask = patch.mute !== undefined
+            ? (patch.mute.muted ? 4 : 1)
+            : (this.lastNonAssistantMask.get(conversationId) ?? this.lastNonAssistantMask.get(wireId) ?? 4)
+        } else if (patch.mute !== undefined) {
+          nextMask = patch.mute.muted ? (curMask === 2 ? 2 : 4) : 1
+        }
+        if (nextMask !== undefined && nextMask !== curMask) {
+          wirePatch.groupMsgMask = nextMask
+        }
+      } else if (!isGroup && patch.mute !== undefined) {
+        wirePatch.muted = patch.mute.muted
+      }
+      if (patch.pinned !== undefined) wirePatch.pinned = patch.pinned
+      if (patch.unreadMark !== undefined) wirePatch.unreadMark = patch.unreadMark
+      if (!Object.keys(wirePatch).length) return
+      await this.client.updateConversationState(wireId, wirePatch)
+      if (nextMask !== undefined) {
+        this.recordGroupMask(conversationId, nextMask)
+        this.recordGroupMask(wireId, nextMask)
+      }
+    })
+  }
+
+  async setDraft(session: PlatformSession, conversationId: string, draft: IMDraft | null): Promise<void> {
+    if (isInvalidZeroPeerConversationId(conversationId)) return
+    const wireId = await this.wireConversationId(session, conversationId)
+    await this.client.updateConversationState(wireId, {
+      draft: draft
+        ? { text: draft.text, ...(draft.replyToNativeSequence ? { replyToSeq: draft.replyToNativeSequence } : {}) }
+        : null,
+    })
+  }
+
+  async getBlockedUsers(): Promise<string[]> {
+    return (await this.client.getBlockedUsers()).userIds
+  }
+
+  async getFolders(): Promise<IMConversationFolder[]> {
+    return (await this.client.getFolders()).folders
+  }
+
+  async upsertFolder(_session: PlatformSession, input: { id?: string, title: string, memberIds: readonly string[] }): Promise<IMConversationFolder> {
+    return (await this.client.upsertFolder(input)).folder
+  }
+
+  deleteFolder(_session: PlatformSession, folderId: string): Promise<void> {
+    return this.client.deleteFolder(folderId)
+  }
+
+  reorderFolders(_session: PlatformSession, folderIds: readonly string[]): Promise<void> {
+    return this.client.reorderFolders(folderIds)
   }
 
   async getConversationMembers(_session: PlatformSession, conversation: IMConversationRef, query: IMPageQuery = {}): Promise<IMConversationMemberPage<QQMediaLocator>> {
@@ -586,9 +672,11 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
         const mapped = this.mapConversation(c, session)
         if (c.firstUnread?.msgSeq) this.firstUnreadSeq.set(mapped.id, c.firstUnread.msgSeq)
         else this.firstUnreadSeq.delete(mapped.id)
+        const state = mapConversationState(c, c.kind)
         return {
           conversation: mapped,
           unreadCount: c.unreadCount ?? 0,
+          ...(state ? { state } : {}),
           lastMessage: c.lastMessage && !this.isFilteredGrayTip(c.lastMessage) ? this.mapMessage(c.lastMessage, mapped.id) : undefined,
           readInboxMaxMessage: c.readInboxMaxMessage
             ? this.mapMessage(c.readInboxMaxMessage, mapped.id)
@@ -773,7 +861,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   private isGroupConversation(conversationId: string): boolean {
     if (isInvalidZeroPeerConversationId(conversationId)) return false
     const known = this.conversations.get(conversationId)
-    return known ? known.kind === 'group' : /^\d+$/.test(conversationId)
+    return known ? known.kind === 'group' : /^\d+$/.test(conversationId) || conversationId.startsWith('2:')
   }
 
   private conversationFor(conversationId: string): IMConversation<QQMediaLocator> {
@@ -803,11 +891,23 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
       metadata: { ...current?.metadata, ...mapped.metadata, qqConversationId: input.id },
     }
     this.conversations.set(conversation.id, conversation)
+    if (input.kind === 'group' && input.groupMsgMask !== undefined) {
+      this.recordGroupMask(conversation.id, input.groupMsgMask)
+      this.recordGroupMask(input.id, input.groupMsgMask)
+    }
     return conversation
+  }
+
+  private recordGroupMask(id: string, mask: number): void {
+    this.lastGroupMask.set(id, mask)
+    if (mask === 1 || mask === 4) this.lastNonAssistantMask.set(id, mask)
   }
 
   private mapEvent(input: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator> {
     if (input.type === 'request') return { type: 'request', request: mapRequest(input.request) }
+    if (input.type === 'folders-snapshot') return { type: 'folders-snapshot', folders: input.folders }
+    if (input.type === 'block') return { type: 'block', userId: input.userId, blocked: input.blocked }
+    if (input.type === 'favorite-stickers-changed') return { type: 'favorite-stickers-changed', packId: input.packId }
     const wireConversation = input.type === 'call-signal'
       ? { id: input.conversation.id, kind: 'direct' as const, title: input.conversation.title, peerUid: input.conversation.peerUid, peerUin: input.conversation.peerUin, chatType: 1 as const }
       : input.conversation
@@ -818,7 +918,28 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
       case 'message-edit': return { type: 'message-edit', eventId: input.eventId, conversation, message: this.mapMessage(input.message, conversation.id) }
       case 'call-signal': return { type: 'voice-call', callRef: input.callId, signal: input.signal, media: input.media, conversation, timestamp: input.timestamp }
       case 'voice-transcript': return { type: 'voice-transcript', eventId: input.eventId, conversation, messageId: input.messageId, transcript: input.transcript, timestamp: input.timestamp }
-      case 'read': return { type: 'read', conversationId: conversation.id, upToMessageId: input.upToMessageId, clearMentions: true }
+      case 'read': return {
+        type: 'read',
+        conversationId: conversation.id,
+        ...(input.upToMessageId ? { upToMessageId: input.upToMessageId } : {}),
+        ...(input.nativeSequence ? { nativeSequence: input.nativeSequence } : {}),
+        unreadCount: input.unreadCount,
+        ...(input.unreadMentions !== undefined ? { unreadMentions: input.unreadMentions } : {}),
+        clearMentions: input.clearMentions ?? (input.unreadCount === 0),
+        clearUnreadMark: input.clearUnreadMark ?? (input.unreadCount === 0),
+      }
+      case 'conversation-state': {
+        if (conversation.kind === 'group' && input.patch.groupMsgMask !== undefined) {
+          this.recordGroupMask(conversation.id, input.patch.groupMsgMask)
+          this.recordGroupMask(wireConversation.id, input.patch.groupMsgMask)
+        }
+        return {
+          type: 'conversation-state',
+          conversationId: conversation.id,
+          conversation,
+          patch: mapConversationState(input.patch, wireConversation.kind) ?? {},
+        }
+      }
       case 'message-delete': return { type: 'message-delete', eventId: input.eventId, conversation, messageIds: input.messageIds, timestamp: input.timestamp }
       case 'message-reactions': return {
         type: 'message-reactions', eventId: input.eventId, conversation, target: input.target, timestamp: input.timestamp,

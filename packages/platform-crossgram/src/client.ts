@@ -9,9 +9,10 @@ import {
 } from './direct-media.js'
 import { createHighwayDispatcher } from './highway.js'
 import type {
-  BridgeStatus, QQMediaLocator, QQMediaUploadPlan, QQStickerReference, WireConversation, WireEvent,
-  WireFlashTransferResult, WireGroupFilePage, WireMemberPage, WireMessage, WireMultiForwardLocator,
-  WirePokeResult, WireReactionActorPage, WireReactionAssetMeta, WireReactionContext, WireReactionState,
+  BridgeStatus, QQMediaLocator, QQMediaUploadPlan, QQStickerReference, WireConversation,
+  WireConversationStateUpdate, WireEvent, WireFlashTransferResult, WireFolder, WireGroupFilePage,
+  WireMarkReadResult, WireMemberPage, WireMessage, WireMultiForwardLocator, WirePokeResult,
+  WireReactionActorPage, WireReactionAssetMeta, WireReactionContext, WireReactionState,
   WireRequest, WireRequestPage, WireSendOptions, WireSticker, WireStickerAssetMeta, WireStickerPack,
   WireStickerPackSummary, WireUploadMedia, WireUser,
 } from './protocol.js'
@@ -196,6 +197,31 @@ export class QQNTClient {
     await this.postJson(`/users/${encodeURIComponent(userId)}/block`, { blocked })
   }
 
+  getBlockedUsers(): Promise<{ userIds: string[] }> {
+    return this.json('/blocked-users')
+  }
+
+  getFolders(): Promise<{ folders: WireFolder[] }> {
+    return this.json('/folders')
+  }
+
+  upsertFolder(input: { id?: string, title: string, memberIds: readonly string[] }): Promise<{ folder: WireFolder }> {
+    const body = { title: input.title, memberIds: [...input.memberIds] }
+    return input.id !== undefined
+      ? this.json(`/folders/${encodeURIComponent(input.id)}`, false, {
+          method: 'PUT', headers: this.headers({ 'content-type': 'application/json' }), body: JSON.stringify(body),
+        })
+      : this.postJson('/folders', body)
+  }
+
+  async deleteFolder(folderId: string): Promise<void> {
+    await this.json(`/folders/${encodeURIComponent(folderId)}`, false, { method: 'DELETE', headers: this.headers() })
+  }
+
+  async reorderFolders(folderIds: readonly string[]): Promise<void> {
+    await this.postJson('/folders/reorder', { folderIds: [...folderIds] })
+  }
+
   getUser(id: string): Promise<WireUser | null> { return this.json(`/users/${encodeURIComponent(id)}`, true) }
 
   getStickerPacks(query: { cursor?: string, limit?: number } = {}): Promise<{ packs: WireStickerPackSummary[], nextCursor?: string }> {
@@ -236,12 +262,19 @@ export class QQNTClient {
     await this.postJson('/messages/delete', { conversationId, messageIds, forEveryone })
   }
 
-  async markRead(conversationId: string, messageId: string): Promise<void> {
-    await this.postJson('/messages/read', { conversationId, messageId })
+  markRead(conversationId: string, target: string | { messageId?: string, markAll?: boolean }): Promise<WireMarkReadResult> {
+    const body = typeof target === 'string'
+      ? { conversationId, messageId: target }
+      : {
+          conversationId,
+          ...(target.messageId ? { messageId: target.messageId } : {}),
+          ...(target.markAll ? { markAll: true } : {}),
+        }
+    return this.postJson('/messages/read', body)
   }
 
-  async setNotificationMask(chatType: number, peerUin: string, msgMask: number): Promise<void> {
-    await this.postJson(`/conversations/${chatType}/${encodeURIComponent(peerUin)}/notification-mask`, { msgMask })
+  updateConversationState(conversationId: string, patch: WireConversationStateUpdate): Promise<{ ok: true, conversation: WireConversation }> {
+    return this.postJson(`/conversations/${encodeURIComponent(conversationId)}/state`, patch)
   }
 
   getMessage(conversationId: string, messageId: string): Promise<WireMessage | null> {
