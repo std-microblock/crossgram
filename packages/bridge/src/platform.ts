@@ -9,12 +9,73 @@ export interface JsonObject {
 
 export type IMConversationKind = 'direct' | 'group' | 'channel'
 
+export interface PlatformSyncCapabilities {
+  readState?: { read?: boolean, write?: boolean, events?: boolean, partial?: boolean, markAll?: boolean }
+  unreadMentions?: { read?: boolean, clear?: boolean, events?: boolean }
+  unreadMark?: { read?: boolean, write?: boolean, events?: boolean }
+  mute?: { read?: boolean, write?: boolean, events?: boolean, timed?: boolean, direct?: boolean, group?: boolean, topic?: boolean }
+  archive?: { read?: boolean, write?: boolean, events?: boolean, direct?: boolean, group?: boolean, couplesArchiveWithMute?: boolean }
+  pin?: { read?: boolean, write?: boolean, events?: boolean, ordered?: boolean }
+  folders?: {
+    read?: boolean
+    write?: boolean
+    events?: boolean
+    memberKinds?: IMConversationKind[]
+    mutuallyExclusive?: boolean
+    maxTitleLength?: number
+  }
+  block?: { read?: boolean, write?: boolean, events?: boolean }
+  favoriteStickers?: { read?: boolean, write?: boolean, events?: boolean }
+  drafts?: { read?: boolean, write?: boolean, events?: boolean }
+}
+
+export interface IMMuteState {
+  muted: boolean
+  /** 仅当 `muted === true` 且为限时静音时提供 Unix 秒级时间戳；缺省表示永久静音。 */
+  until?: number
+}
+
+export interface IMUnreadMentionsState {
+  count: number
+  messageIds?: string[]
+  messageSequences?: string[]
+}
+
+export interface IMDraft {
+  text: string
+  replyToId?: string
+  replyToNativeSequence?: string
+  date: number
+}
+
+export interface IMConversationState {
+  mute?: IMMuteState
+  archived?: boolean
+  pinned?: boolean
+  /** 平台置顶时间戳（秒）。 */
+  pinnedAt?: number
+  /** 平台显式置顶排序权重（数值越小越靠前）。 */
+  pinOrder?: number
+  unreadMark?: boolean
+  unreadMentions?: IMUnreadMentionsState
+  draft?: IMDraft | null
+  /** 平台侧额外屏蔽标记（如 QQ 群 `msgMask === 3`），仅在用户主动修改时解除。 */
+  remoteShield?: boolean
+}
+
+export interface IMConversationFolder {
+  id: string
+  title: string
+  memberIds: string[]
+  order?: number
+  /** 系统内置默认分组（如 QQ 「我的好友」）：不可删除。 */
+  system?: boolean
+  readOnly?: boolean
+}
+
 export interface PlatformCapabilities {
   history: boolean
-  readState?: {
-    markRead: boolean
-    events: boolean
-  }
+  sync?: PlatformSyncCapabilities
   /**
    * 平台原生消息序号的连续性：`'group'` 表示群聊 msgSeq 连续，可按序号检测并回填历史空洞，
    * 且 `getHistory` 支持 `beforeSequence`。
@@ -561,7 +622,13 @@ export class IMMediaUnavailableError extends Error {
 
 export interface IMReadTarget {
   conversationId: string
-  messageId: string
+  messageId?: string
+  markAll?: boolean
+}
+
+export interface IMMarkReadResult {
+  unreadCount?: number
+  readMessageId?: string
 }
 
 export interface IMDeleteMessagesOptions {
@@ -591,6 +658,7 @@ export interface IMDialog<TMediaLocator = unknown> {
   unreadCount: number
   lastMessage?: IMMessage<TMediaLocator>
   readInboxMaxMessage?: IMMessage<TMediaLocator>
+  state?: IMConversationState
 }
 
 export interface IMPageQuery {
@@ -717,9 +785,36 @@ export type IMEvent<TMediaLocator = unknown> =
   | {
       type: 'read'
       conversationId: string
-      upToMessageId: string
+      upToMessageId?: string
+      unreadCount?: number
+      nativeSequence?: string
+      unreadMentions?: IMUnreadMentionsState
       /** 上游平台（如 QQ 侧）发起的整会话已读时，同步清理该边界及之前的未读 @ 提及。 */
       clearMentions?: boolean
+      clearUnreadMark?: boolean
+    }
+  | {
+      type: 'conversation-state'
+      conversationId: string
+      conversation?: IMConversation<TMediaLocator>
+      patch: IMConversationState
+    }
+  | {
+      type: 'folders-snapshot'
+      folders: IMConversationFolder[]
+    }
+  | {
+      type: 'block'
+      userId: string
+      blocked: boolean
+    }
+  | {
+      type: 'blocks-snapshot'
+      userIds: string[]
+    }
+  | {
+      type: 'favorite-stickers-changed'
+      packId?: string
     }
   | {
       type: 'message-reactions'
@@ -828,20 +923,31 @@ export interface IMPlatform<TMediaLocator = unknown> {
   markRead?(
     session: PlatformSession,
     target: IMReadTarget,
+  ): Promise<IMMarkReadResult | void>
+  clearUnreadMentions?(
+    session: PlatformSession,
+    conversationId: string,
   ): Promise<void>
+  updateConversationState?(
+    session: PlatformSession,
+    conversationId: string,
+    patch: Pick<IMConversationState, 'mute' | 'archived' | 'pinned' | 'pinOrder' | 'unreadMark'>,
+  ): Promise<void>
+  getFolders?(session: PlatformSession): Promise<IMConversationFolder[]>
+  upsertFolder?(
+    session: PlatformSession,
+    input: { id?: string, title: string, memberIds: readonly string[] },
+  ): Promise<IMConversationFolder>
+  deleteFolder?(session: PlatformSession, folderId: string): Promise<void>
+  reorderFolders?(session: PlatformSession, folderIds: readonly string[]): Promise<void>
+  getBlockedUsers?(session: PlatformSession): Promise<string[]>
+  setDraft?(session: PlatformSession, conversationId: string, draft: IMDraft | null): Promise<void>
   sendPoke?(
     session: PlatformSession,
     conversation: IMConversationRef,
     target: { userId: string },
     count: number,
   ): Promise<IMMessage<TMediaLocator> | undefined>
-
-  resolveNotificationPolicy?(conversation: IMConversation): { muteUntil: number, folderId: 0 | 1 } | undefined
-  setConversationNotificationMask?(
-    session: PlatformSession,
-    conversationId: string,
-    mask: number,
-  ): Promise<void>
   getUser?(session: PlatformSession, userId: string): Promise<IMUser<TMediaLocator> | null>
   getConversationMember?(
     session: PlatformSession,

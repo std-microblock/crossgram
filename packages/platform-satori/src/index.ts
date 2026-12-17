@@ -1,6 +1,6 @@
 import type { Context } from 'cordis'
 import z from 'schemastery'
-import { resolvePlatformPluginId, type Unsubscribe } from '@mtproto-relay/bridge'
+import { createSyncConfigSchema, resolvePlatformPluginId, type SyncConfig, type Unsubscribe } from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import { SatoriPlatform } from './platform.js'
@@ -8,10 +8,12 @@ import { SatoriPlatform } from './platform.js'
 export interface Config {
   /** Satori Bot SID (`platform:selfId`). Optional only when exactly one Bot exists. */
   bot?: string
+  sync?: Partial<SyncConfig>
 }
 
 export const Config = z.object({
   bot: z.string(),
+  sync: createSyncConfigSchema(),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-satori'
@@ -38,7 +40,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (activeSid && activeSid !== bot.sid) detach()
     if (!unregister) {
       activeSid = bot.sid
-      unregister = ctx.imPlatform.register(platform, id)
+      unregister = ctx.imPlatform.register(platform, id, { sync: config.sync })
     }
   }
   sync()

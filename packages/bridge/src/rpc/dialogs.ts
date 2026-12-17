@@ -3,11 +3,13 @@ import { RpcError } from '@mtproto-relay/mtproto'
 import { decodeDialogFilterTitle, encodeDialogFilterTitle, type StoredDialogFilter } from '../dialog-folders.js'
 import type { StoredDraft } from '../draft-store.js'
 import { telegramMessageId, type IMConversation, type IMDialog, type IMDialogPage, type IMMessage } from '../platform.js'
+import { isSyncableManualFilter } from '../sync-engine.js'
+import { isMutedAt } from '../sync-policy.js'
 import { profileMs, unixNow } from '../util/async.js'
 import { formatError } from '../util/json.js'
 import { mainDrafts } from './drafts.js'
 import { preloadUnreadMentionCounts, syncMentionStates, visibleDialog } from './history.js'
-import { effectiveFolderId, folderMask, peerNotifySettings, syncConversationNotificationMask } from './notifications.js'
+import { effectiveFolderId, peerNotifySettings } from './notifications.js'
 import { ensureContactsHydrated } from './peers.js'
 import {
   clampPageLimit, dialogReferencedUserIds, materializeProjected, messageReferencedUserIds, pushTo, uniqueById,
@@ -47,24 +49,38 @@ export async function getDialogs(state: RpcState, req: tl.messages.RawGetDialogs
   const customMatcher = requestedFolderId !== undefined && requestedFolderId > 1 ? await customFolderMatcher(state, requestedFolderId, archived) : undefined
   const folderId = customMatcher ? undefined : requestedFolderId as 0 | 1 | undefined
   // 置顶会话不混入分页流；按置顶数多拉一些避免剔除后短页被客户端误判为到底。
-  const pinnedIds = new Set(await state.options.dialogFolders?.pinnedPeerIds(state.sid) ?? [])
+  const pinnedIds = new Set(await state.options.dialogFolders?.pinnedPeerIds(state.sid, folderId) ?? [])
   const firstPage = req.offsetPeer._ === 'inputPeerEmpty' && !req.offsetId && !req.offsetDate
   const loadAt = performance.now()
   const query = { limit: clampPageLimit(req.limit) + pinnedIds.size + 1, afterId: requestedOffsetPeer }
   const unscoped = folderId === undefined && !customMatcher ? await state.loadDialogPage(query) : undefined
-  const initialMain = !unscoped && !customMatcher && !state.platform.resolveNotificationPolicy && folderId === 0 && !archived.size
+  const initialMain = !unscoped && !customMatcher && folderId === 0 && !archived.size
     ? await state.loadDialogPage(query) : undefined
-  const needsFilter = initialMain?.dialogs.some((d) => effectiveFolderId(state, d.conversation, archived) !== 0)
+  const latestArchived = initialMain ? await archivedSet(state) : archived
+  if (initialMain) {
+    archived.clear()
+    for (const id of latestArchived) archived.add(id)
+  }
+  const needsFilter = initialMain?.dialogs.some((d) => effectiveFolderId(state, d.conversation, latestArchived) !== 0)
   const countAll = state.platform.capabilities.countFilteredFolderTotals === true && firstPage
   const loaded = unscoped ?? (initialMain && !needsFilter ? initialMain
     : await scanDialogPages(state, {
         ...query, countAll,
-        matches: customMatcher ?? ((conv) => effectiveFolderId(state, conv, archived) === (folderId as 0 | 1)),
+        onPageLoaded: state.sync ? async () => {
+          const fresh = await archivedSet(state)
+          archived.clear()
+          for (const id of fresh) archived.add(id)
+          latestArchived.clear()
+          for (const id of fresh) latestArchived.add(id)
+        } : undefined,
+        matches: customMatcher ?? ((conv) => effectiveFolderId(state, conv, latestArchived) === (folderId as 0 | 1)),
       }))
+  const finalArchived = await archivedSet(state)
+  const finalPinnedIds = new Set(await state.options.dialogFolders?.pinnedPeerIds(state.sid, folderId) ?? [])
   const loadMs = performance.now() - loadAt
-  const folderPinned = pinnedIds.size ? await pinnedDialogs(state, folderId, archived, loaded.dialogs, customMatcher) : []
+  const folderPinned = finalPinnedIds.size ? await pinnedDialogs(state, folderId, finalArchived, loaded.dialogs, customMatcher) : []
   const leadingPinned = firstPage && !req.excludePinned ? folderPinned : []
-  const all = [...leadingPinned, ...loaded.dialogs.filter((d) => !pinnedIds.has(d.conversation.id))]
+  const all = [...leadingPinned, ...loaded.dialogs.filter((d) => !finalPinnedIds.has(d.conversation.id))]
 
   const usersAt = performance.now()
   await state.persistDirectUsers(all.map((d) => d.conversation))
@@ -87,7 +103,7 @@ export async function getDialogs(state: RpcState, req: tl.messages.RawGetDialogs
   const projectionsMs = performance.now() - projectionsAt
 
   const materializeAt = performance.now()
-  const materialized = await materializeDialogBatch(state, all, archived, pinnedIds, dialogProjections)
+  const materialized = await materializeDialogBatch(state, all, finalArchived, finalPinnedIds, dialogProjections)
   const materializeMs = performance.now() - materializeAt
 
   let start = 0
@@ -125,9 +141,11 @@ export async function getPeerDialogs(state: RpcState, req: tl.messages.RawGetPee
     const id = state.resolveKnownInputPeer(p.peer)
     return id === undefined ? [] : [id]
   })
-  const [loaded, additions, archived, pinned] = await Promise.all([
+  const [loaded, additions] = await Promise.all([
     includesFolder ? loadAllDialogs(state) : Promise.resolve([]),
     requestedPeerIds.length ? state.store.readDialogs(state.sid, requestedPeerIds) : Promise.resolve([]),
+  ])
+  const [archived, pinned] = await Promise.all([
     archivedSet(state),
     state.options.dialogFolders?.pinnedPeerIds(state.sid) ?? Promise.resolve([]),
   ])
@@ -181,25 +199,87 @@ export async function channelDifferenceTooLong(state: RpcState, channelId: numbe
 
 export async function getDialogFilters(state: RpcState): Promise<tl.messages.RawDialogFilters> {
   const filters = await state.options.dialogFolders?.listFilters(state.sid) ?? [{ filterId: 0 }]
+  const referenced = [...new Set(filters.flatMap((e) => e.filter
+    ? [...e.filter.pinnedPeerIds, ...e.filter.includePeerIds, ...e.filter.excludePeerIds]
+    : []).filter((id) => id !== SELF_FOLDER_PEER))]
+  if (referenced.length) {
+    await state.syncStoredUsers(referenced)
+    const missingDirect = referenced.filter((id) => state.conversation(id).kind === 'direct' && !state.index.userToTl.has(id))
+    if (missingDirect.length) {
+      await state.persistUsers(missingDirect.map((id) => ({ id, firstName: state.conversation(id).title })))
+    }
+  }
   return { _: 'messages.dialogFilters', filters: filters.map((e): tl.TypeDialogFilter => e.filter ? makeDialogFilter(state, e.filterId, e.filter) : { _: 'dialogFilterDefault' }) }
 }
 
-export async function updateDialogFilter(state: RpcState, req: tl.messages.RawUpdateDialogFilterRequest): Promise<tl.RawUpdateDialogFilter> {
+export async function updateDialogFilter(
+  state: RpcState,
+  req: tl.messages.RawUpdateDialogFilterRequest,
+  onExtraUpdate?: (update: tl.RawUpdateDialogFilter) => void,
+): Promise<tl.RawUpdateDialogFilter> {
   const folders = requireFolders(state)
   await state.hydratePeers()
   validateCustomFilterId(req.id)
-  if (!req.filter) { await folders.removeFilter(state.sid, req.id); return { _: 'updateDialogFilter', id: req.id } }
+  const prev = await folders.getFilterEntry(state.sid, req.id)
+  if (!req.filter) {
+    if (prev?.platformFolderId && prev.system && state.sync?.canPush(state.session, 'folders', { folderId: req.id })) {
+      throw new RpcError(400, 'FILTER_NOT_SUPPORTED')
+    }
+    await folders.removeFilter(state.sid, req.id)
+    if (prev?.platformFolderId) {
+      await state.sync?.onLocalFolderDeleted(state.session, req.id, prev.platformFolderId)
+    }
+    return { _: 'updateDialogFilter', id: req.id }
+  }
   if (req.filter._ === 'dialogFilterDefault' || req.filter.id !== req.id) throw new RpcError(400, 'FILTER_ID_INVALID')
   const stored = storeDialogFilter(state, req.filter)
   await folders.putFilter(state.sid, req.id, stored)
+  if (
+    state.sync?.canPush(state.session, 'folders', { folderId: req.id })
+    && !prev?.readOnly
+    && isSyncableManualFilter(state.platform, stored, (pid) => state.conversation(pid).kind)
+  ) {
+    const memberIds = [...new Set([...stored.pinnedPeerIds, ...stored.includePeerIds])]
+    if (state.platform.capabilities.sync?.folders?.mutuallyExclusive === true && memberIds.length) {
+      const moved = new Set(memberIds)
+      for (const other of await folders.listFilters(state.sid)) {
+        if (other.filterId === req.id || !other.platformFolderId || !other.filter) continue
+        const nextInclude = other.filter.includePeerIds.filter((id) => !moved.has(id))
+        const nextPinned = other.filter.pinnedPeerIds.filter((id) => !moved.has(id))
+        if (nextInclude.length === other.filter.includePeerIds.length && nextPinned.length === other.filter.pinnedPeerIds.length) continue
+        const updatedOther: StoredDialogFilter = { ...other.filter, includePeerIds: nextInclude, pinnedPeerIds: nextPinned }
+        await folders.putFilter(state.sid, other.filterId, updatedOther, {
+          lastSyncedPeerIds: [...new Set([...nextPinned, ...nextInclude])],
+        })
+        onExtraUpdate?.({ _: 'updateDialogFilter', id: other.filterId, filter: makeDialogFilter(state, other.filterId, updatedOther) })
+      }
+    }
+    const titleText = decodeDialogFilterTitle(stored.title).text
+    await state.sync.onLocalFolderUpserted(state.session, req.id, {
+      platformFolderId: prev?.platformFolderId ?? undefined,
+      title: titleText,
+      memberIds,
+      prevEntry: prev,
+    })
+  }
   return { _: 'updateDialogFilter', id: req.id, filter: makeDialogFilter(state, req.id, stored) }
 }
 
 export async function updateDialogFiltersOrder(state: RpcState, req: tl.messages.RawUpdateDialogFiltersOrderRequest): Promise<tl.RawUpdateDialogFilterOrder> {
-  return { _: 'updateDialogFilterOrder', order: await requireFolders(state).reorderFilters(state.sid, req.order) }
+  const folders = requireFolders(state)
+  const order = await folders.reorderFilters(state.sid, req.order)
+  if (state.sync?.canPush(state.session, 'folders')) {
+    const byId = new Map((await folders.listFilters(state.sid)).map((e) => [e.filterId, e]))
+    const platformIds = order.flatMap((id) => {
+      const pid = byId.get(id)?.platformFolderId
+      return pid ? [pid] : []
+    })
+    if (platformIds.length) await state.sync.onLocalFoldersReordered(state.session, platformIds)
+  }
+  return { _: 'updateDialogFilterOrder', order }
 }
 
-export const editPeerFolders = (state: RpcState, req: tl.folders.RawEditPeerFoldersRequest): Promise<tl.RawUpdates> =>
+export const editPeerFolders = (state: RpcState, req: tl.folders.RawEditPeerFoldersRequest, excludeAuthKeyId?: string): Promise<tl.RawUpdates> =>
   state.index.folderEditQueue.run('folder', async () => {
     const folders = requireFolders(state)
     await state.hydratePeers()
@@ -209,18 +289,37 @@ export const editPeerFolders = (state: RpcState, req: tl.folders.RawEditPeerFold
       if (peerId === SELF_FOLDER_PEER) throw new RpcError(400, 'PEER_ID_INVALID')
       return { peerId, folderId: entry.folderId as 0 | 1 }
     })
-    const changed = await folders.setPeerFolders(state.sid, peers)
-    if (state.platform.resolveNotificationPolicy) {
+    const prevFolders = await folders.getPeerFolders(state.sid, peers.map((p) => p.peerId))
+    const changed = await folders.setPeerFolders(state.sid, peers, { explicit: true })
+    const extraUpdates: tl.TypeUpdate[] = []
+    if (state.sync) {
       for (const [peerId, folderId] of new Map(peers.map((p) => [p.peerId, p.folderId]))) {
-        await syncConversationNotificationMask(state, peerId, folderMask(folderId), !changed.has(peerId))
+        if (!changed.has(peerId)) continue
+        const prev = prevFolders.get(peerId)
+        const wasPinnedInMain = prev?.folderId !== 1 && prev?.pinnedOrder != null
+        const currentMuted = isMutedAt((await peerNotifySettings(state, peerId)).muteUntil)
+        const notifyUpdate = await state.sync.onLocalArchiveUpdated(state.session, state.conversation(peerId), folderId === 1, {
+          wasPinnedInMain,
+          currentMuted,
+        })
+        if (notifyUpdate) extraUpdates.push(notifyUpdate)
       }
+    }
+    const folderPeers: tl.RawFolderPeer[] = peers.map((e) => ({
+      _: 'folderPeer', peer: state.conversationPeer(state.conversation(e.peerId)), folderId: e.folderId,
+    }))
+    if (state.options.publishFolderPeers) {
+      const result = await state.options.publishFolderPeers(state.session, folderPeers, changed.size, {
+        excludeAuthKeyId, deliveredViaRpc: true,
+      })
+      return extraUpdates.length ? { ...result, updates: [...result.updates, ...extraUpdates] } : result
     }
     const date = unixNow()
     const updateState = await state.store.getUpdateState(state.sid)
     const pts = changed.size ? await state.reservePts(changed.size, date) : updateState.pts
     return {
       _: 'updates', users: [], chats: [], date, seq: updateState.seq,
-      updates: [{ _: 'updateFolderPeers', folderPeers: peers.map((e) => ({ _: 'folderPeer', peer: state.conversationPeer(state.conversation(e.peerId)), folderId: e.folderId })), pts, ptsCount: changed.size }],
+      updates: [{ _: 'updateFolderPeers', folderPeers, pts, ptsCount: changed.size }, ...extraUpdates],
     }
   })
 
@@ -233,9 +332,10 @@ export const toggleDialogPin = (state: RpcState, req: tl.messages.RawToggleDialo
     const peerId = state.resolvePeer(req.peer.peer)
     const pinned = req.pinned === true
     if (!await folders.setPeerPinned(state.sid, peerId, pinned)) return
-    const archived = await folders.archivedPeerIds(state.sid)
+    const peerFolder = (await folders.getPeerFolder(state.sid, peerId))?.folderId ?? 0
     const conv = state.conversation(peerId)
-    return { _: 'updateDialogPinned', pinned, folderId: effectiveFolderId(state, conv, archived) || undefined, peer: { _: 'dialogPeer', peer: state.conversationPeer(conv) } }
+    if (peerFolder === 0) await state.sync?.onLocalPinUpdated(state.session, conv, pinned)
+    return { _: 'updateDialogPinned', pinned, folderId: peerFolder || undefined, peer: { _: 'dialogPeer', peer: state.conversationPeer(conv) } }
   })
 
 export const reorderPinnedDialogs = (state: RpcState, req: tl.messages.RawReorderPinnedDialogsRequest): Promise<tl.RawUpdatePinnedDialogs> =>
@@ -252,12 +352,14 @@ export const reorderPinnedDialogs = (state: RpcState, req: tl.messages.RawReorde
       if (entry._ !== 'inputDialogPeer') throw new RpcError(400, 'PEER_ID_INVALID')
       return [state.resolvePeer(entry.peer)]
     })
+    const scopedFolderId = customMatcher ? undefined : req.folderId as 0 | 1
     const previous: string[] = []
-    for (const peerId of await folders.pinnedPeerIds(state.sid)) {
+    for (const peerId of await folders.pinnedPeerIds(state.sid, scopedFolderId)) {
       const conv = state.conversation(peerId)
       if (customMatcher ? await customMatcher(conv, 0) : effectiveFolderId(state, conv, archived) === req.folderId) previous.push(peerId)
     }
     const next = await folders.reorderPinnedPeers(state.sid, order, previous, req.force === true)
+    if (req.folderId === 0) await state.sync?.onLocalPinsReordered(state.session, previous, next)
     return {
       _: 'updatePinnedDialogs', folderId: req.folderId || undefined,
       order: [
@@ -267,13 +369,57 @@ export const reorderPinnedDialogs = (state: RpcState, req: tl.messages.RawReorde
     }
   })
 
+export async function markDialogUnread(
+  state: RpcState,
+  req: tl.messages.RawMarkDialogUnreadRequest,
+): Promise<tl.RawUpdateDialogUnreadMark | undefined> {
+  if (req.parentPeer || req.peer._ === 'inputDialogPeerFolder') return
+  if (req.peer._ !== 'inputDialogPeer') throw new RpcError(400, 'PEER_ID_INVALID')
+  await state.hydratePeers()
+  const peerId = state.resolvePeer(req.peer.peer)
+  const unread = req.unread === true
+  const changed = await state.store.setUnreadMark(state.sid, peerId, unread)
+  if (!changed) return
+  const conv = state.conversation(peerId)
+  await state.sync?.onLocalUnreadMark(state.session, conv, unread)
+  return {
+    _: 'updateDialogUnreadMark',
+    unread: unread || undefined,
+    peer: { _: 'dialogPeer', peer: state.conversationPeer(conv) },
+  }
+}
+
+export async function getDialogUnreadMarks(
+  state: RpcState,
+  req?: tl.messages.RawGetDialogUnreadMarksRequest,
+): Promise<tl.RawDialogPeer[]> {
+  if (req?.parentPeer) return []
+  const ids = await state.store.listUnreadMarks(state.sid)
+  if (!ids.length) return []
+  await state.syncStoredUsers(ids)
+  const peers: tl.RawDialogPeer[] = []
+  for (const id of ids) {
+    const conv = state.conversation(id)
+    if (conv.kind === 'direct' && !state.index.userToTl.has(id)) continue
+    peers.push({ _: 'dialogPeer', peer: state.conversationPeer(conv) })
+  }
+  return peers
+}
+
 async function materializeDialogBatch(
   state: RpcState, selected: readonly IMDialog[], archived: ReadonlySet<string>, pinned: ReadonlySet<string>,
   projections?: ReadonlyMap<string, MaterializedMessage[]>,
 ) {
-  const [drafts, unreadMentions] = await Promise.all([mainDrafts(state), preloadUnreadMentionCounts(state, selected.map((d) => d.conversation.id))])
+  const ids = selected.map((d) => d.conversation.id)
+  const [drafts, unreadMentions, unreadMarks, mentionHints] = await Promise.all([
+    mainDrafts(state),
+    preloadUnreadMentionCounts(state, ids),
+    state.store.readUnreadMarks(state.sid, ids),
+    state.sync?.canPull(state.session, 'unreadMentions') ? state.sync.getUnreadMentionHints(state.sid, ids) : Promise.resolve(undefined),
+  ])
   const materialized = await Promise.all(selected.map((d) => materializeDialog(
-    state, d, drafts.get(d.conversation.id), effectiveFolderId(state, d.conversation, archived) || undefined, projections?.get(d.conversation.id), unreadMentions,
+    state, d, drafts.get(d.conversation.id), effectiveFolderId(state, d.conversation, archived) || undefined,
+    projections?.get(d.conversation.id), unreadMentions, unreadMarks.has(d.conversation.id), mentionHints?.get(d.conversation.id),
   )))
   for (const item of materialized) if (pinned.has(item.source.conversation.id)) item.dialog.pinned = true
   return materialized
@@ -296,7 +442,7 @@ async function peerDialogsResult(
 async function pinnedDialogs(
   state: RpcState, folderId: 0 | 1 | undefined, archived: ReadonlySet<string>, loaded: readonly IMDialog[] = [], customMatcher?: DialogFilterMatcher,
 ): Promise<IMDialog[]> {
-  const pinnedIds = await state.options.dialogFolders?.pinnedPeerIds(state.sid) ?? []
+  const pinnedIds = await state.options.dialogFolders?.pinnedPeerIds(state.sid, customMatcher ? undefined : folderId) ?? []
   if (!pinnedIds.length) return []
   const byId = new Map(loaded.map((d) => [d.conversation.id, d]))
   const missing = pinnedIds.filter((id) => !byId.has(id))
@@ -340,7 +486,7 @@ function dialogFilterKindMatches(state: RpcState, conv: IMConversation, kinds: D
 }
 
 async function scanDialogPages(
-  state: RpcState, opts: { limit?: number, afterId?: string, matches?: DialogFilterMatcher, countAll?: boolean, batchLimit?: number },
+  state: RpcState, opts: { limit?: number, afterId?: string, matches?: DialogFilterMatcher, countAll?: boolean, batchLimit?: number, onPageLoaded?: () => Promise<void> },
 ): Promise<IMDialogPage> {
   const limit = Math.max(1, opts.limit ?? 100_000)
   const batchLimit = opts.batchLimit ?? Math.max(100, limit)
@@ -351,6 +497,7 @@ async function scanDialogPages(
     visited.add(afterId)
     const page = await state.loadDialogPage({ limit: batchLimit, afterId })
     if (!page.dialogs.length) { exhausted = true; break }
+    await opts.onPageLoaded?.()
     scanned += page.dialogs.length
     for (const d of page.dialogs) {
       if (opts.matches && !await opts.matches(d.conversation, d.unreadCount)) continue
@@ -376,8 +523,11 @@ const loadAllDialogs = async (state: RpcState): Promise<IMDialog[]> =>
 async function archiveFolderDialog(state: RpcState, loaded?: readonly IMDialog[], includeEmpty = false): Promise<ArchiveFolderResult | undefined> {
   await state.hydrateUsers()
   const archivedIds = await archivedSet(state)
-  if (!loaded && !state.platform.resolveNotificationPolicy && !archivedIds.size) return
-  const archived = (loaded ?? await loadAllDialogs(state)).filter((d) => effectiveFolderId(state, d.conversation, archivedIds) === 1)
+  const supportsArchiveSync = state.platform.capabilities.sync?.archive?.read === true
+  if (!loaded && !supportsArchiveSync && !archivedIds.size) return
+  const allDialogs = loaded ?? await loadAllDialogs(state)
+  const finalArchivedIds = loaded ? archivedIds : await archivedSet(state)
+  const archived = allDialogs.filter((d) => effectiveFolderId(state, d.conversation, finalArchivedIds) === 1)
   const folder = { _: 'folder' as const, id: 1, title: 'Archived Chats' }
   if (!archived.length) {
     if (!includeEmpty) return
@@ -424,6 +574,7 @@ async function projectDialogPreview(state: RpcState, peerId: string, conv: IMCon
 async function materializeDialog(
   state: RpcState, source: IMDialog, storedDraft?: StoredDraft, folderId?: number,
   requestProjections: readonly MaterializedMessage[] = [], preloadedUnreadMentions?: ReadonlyMap<string, number>,
+  unreadMark?: boolean, mentionHint?: number,
 ) {
   source = await visibleDialog(state, source)
   const peerId = source.conversation.id
@@ -451,7 +602,14 @@ async function materializeDialog(
   const topItem = top ?? (source.lastMessage && topMessage > 0 ? { source: source.lastMessage, tlId: topMessage, ordinal: 0 } : undefined)
   const preloaded = preloadedUnreadMentions?.get(peerId)
   const created = topItem ? await syncMentionStates(state, peerId, [topItem], source.unreadCount > 0 ? 1 : 0, preloaded) : 0
-  const unreadMentionsCount = preloaded === undefined ? await state.store.countUnreadMentions(state.sid, peerId) : Math.max(0, preloaded + created)
+  const baseMentions = preloaded === undefined ? await state.store.countUnreadMentions(state.sid, peerId) : Math.max(0, preloaded + created)
+  const effectiveHint = mentionHint !== undefined
+    ? mentionHint
+    : (state.sync?.canPull(state.session, 'unreadMentions', { conversationId: peerId, conversationKind: source.conversation.kind })
+        ? (await state.sync.getUnreadMentionHints(state.sid, [peerId])).get(peerId)
+        : undefined)
+  const unreadMentionsCount = Math.max(baseMentions, effectiveHint ?? 0)
+  const isUnreadMarked = unreadMark !== undefined ? unreadMark : await state.store.getUnreadMark(state.sid, peerId)
   const [message, pts, notifySettings] = await Promise.all([
     topItem ? state.projectMessage(topItem) : Promise.resolve(undefined),
     state.isTelegramChannel(source.conversation) ? state.channelPts(source.conversation) : Promise.resolve(undefined),
@@ -460,6 +618,7 @@ async function materializeDialog(
   const dialog: tl.RawDialog = {
     _: 'dialog', peer: state.conversationPeer(source.conversation), topMessage, readInboxMaxId, readOutboxMaxId: topMessage,
     unreadCount: source.unreadCount, unreadMentionsCount, unreadReactionsCount: 0, unreadPollVotesCount: 0,
+    ...(isUnreadMarked ? { unreadMark: true } : {}),
     notifySettings, draft: storedDraft?.draft, pts, folderId,
   }
   return { source, dialog, message, users, chat }

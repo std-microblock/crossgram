@@ -123,7 +123,11 @@ describe('DialogFolderStore', () => {
       { peerId: 'group-b', folderId: 0 },
     ])).resolves.toEqual(new Set(['group-a']))
     await expect(store.pinnedPeerIds('session')).resolves.toEqual(['group-b'])
-    await expect(ctx.database.get('mtproto_dialog_folder_peer', { platformSessionId: 'session' }))
-      .resolves.toMatchObject([{ platformConversationId: 'group-b', folderId: 0, pinnedOrder: expect.any(Number) }])
+    const rows = (await ctx.database.get('mtproto_dialog_folder_peer', { platformSessionId: 'session' }))
+      .sort((a, b) => a.platformConversationId.localeCompare(b.platformConversationId))
+    expect(rows).toMatchObject([
+      { platformConversationId: 'group-a', folderId: 0, folderExplicit: true, pinnedOrder: null },
+      { platformConversationId: 'group-b', folderId: 0, folderExplicit: true, pinnedOrder: expect.any(Number) },
+    ])
   })
 })

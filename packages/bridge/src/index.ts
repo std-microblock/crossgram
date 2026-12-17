@@ -35,6 +35,8 @@ import {
 } from './session-service.js'
 import { IMStickerService } from './sticker-provider.js'
 import { StickerRpc } from './sticker-rpc.js'
+import { SyncEngine } from './sync-engine.js'
+import { ConfigSyncPolicyResolver } from './sync-policy.js'
 import { parseEndpoint } from './synthetic.js'
 import { SystemPeerCallbackError, SystemPeerService } from './system-peer.js'
 import { UpdateManager } from './update-manager.js'
@@ -66,6 +68,9 @@ export * from './upload-manager.js'
 export * from './update-manager.js'
 export * from './sticker-provider.js'
 export * from './sticker-rpc.js'
+export * from './sync-policy.js'
+export * from './sync-state-store.js'
+export * from './sync-engine.js'
 export * from './reaction-rpc.js'
 export * from './resource-provider.js'
 export * from './auth.js'
@@ -230,10 +235,46 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     (id) => ctx.mtproto.finishAuthKeyRevocation(id),
     (error, authKeyId) => log.warn('auth key lookup failed key=%s error=%s', authKeyId, formatError(error)),
   )
-  const stickerRpcs = cacheBySession((platform, session) => new StickerRpc(ctx.database, stickers, platform, session, dcId))
-  const reactionRpcs = cacheBySession((platform, session) => new ReactionRpc(platform, session, ctx.database, dcId))
+  const syncPolicy = new ConfigSyncPolicyResolver((platformId) => platforms.syncConfigFor(platformId))
   let voice: VoiceRuntime | undefined
   let scheduledDispatcher: ScheduledMessageDispatcher | undefined
+  let syncEngine!: SyncEngine
+  let resolveBridgeSession!: ReturnType<typeof createSessionResolver>
+
+  const announceFavoriteStickers = async (session: PlatformSession, packId?: string, providerId?: string): Promise<void> => {
+    const platform = platforms.get(session.platformId)
+    if (!platform) return
+    const rpc = stickerRpcs.get(platform, session)
+    rpc.clearCache()
+    const usePack = platform.capabilities.favoriteStickersAsPack === true && syncPolicy.resolve(session, 'favoriteStickers').pull
+    if (usePack) {
+      const targetProviderId = providerId
+        ?? stickers.entries.find(([, p]) => p.capabilities?.ownerPlatformId === session.platformId)?.[0]
+        ?? `${session.platformId}:stickers`
+      const targetPackId = packId ?? 'qq-favorites'
+      const list: import('@mtcute/core').tl.TypeUpdate[] = []
+      const stickerset = await rpc.makeStickerSetUpdate(targetProviderId, targetPackId).catch(() => undefined)
+      if (stickerset) list.push({ _: 'updateNewStickerSet', stickerset })
+      list.push({ _: 'updateStickerSets' })
+      await updates.publishAccountUpdates(session, list)
+      return
+    }
+    await updates.publishAccountUpdates(session, [{ _: 'updateFavedStickers' }])
+  }
+
+  const stickerRpcs = cacheBySession((platform, session) => new StickerRpc(ctx.database, stickers, platform, session, dcId, undefined, {
+    isFavoriteSyncEnabled: () => {
+      const dec = syncPolicy.resolve(session, 'favoriteStickers')
+      return dec.pull || dec.push
+    },
+    onFavoritesChanged: async ({ providerId, packId, asPack }) => {
+      if (asPack && providerId && stickers.get(providerId)) {
+        stickers.touch(providerId, session.platformSessionId)
+      }
+      await announceFavoriteStickers(session, packId, providerId)
+    },
+  }))
+  const reactionRpcs = cacheBySession((platform, session) => new ReactionRpc(platform, session, ctx.database, dcId))
 
   const updates = new UpdateManager({
     database: ctx.database,
@@ -263,9 +304,39 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     },
     cardThumbnails: cardThumbnails.cache,
   })
+  syncEngine = new SyncEngine({
+    database: ctx.database,
+    platforms,
+    store,
+    policy: syncPolicy,
+    notificationSettings,
+    dialogFolders,
+    blockedPeers,
+    drafts,
+    updates,
+    schedule: (callback, delayMs) => ctx.timeout(callback, delayMs),
+    onConversationUpdated: (sid, conversation) => resolveBridgeSession?.updateConversationCache(sid, conversation),
+    onFavoriteStickersChanged: async (session, packId) => {
+      const providerId = stickers.entries.find(([, p]) => p.capabilities?.ownerPlatformId === session.platformId)?.[0]
+        ?? `${session.platformId}:stickers`
+      if (stickers.get(providerId)) stickers.touch(providerId, session.platformSessionId)
+      await announceFavoriteStickers(session, packId, providerId)
+    },
+    getActiveSessions: () => platforms.sessions.map((b) => b.session),
+    onTrace: trace([]),
+    onWarn: (format, ...args) => log.warn(format, ...args),
+  })
   const subscriptions = new PlatformSubscriptionManager(ctx.database, platforms, store, {
     recalledMessageMode,
     conversationMembers,
+    sync: syncEngine,
+    onConversationUpdated: (sid, conversation) => resolveBridgeSession?.updateConversationCache(sid, conversation),
+    onSessionActivated: (session) => {
+      void syncEngine.onSessionActivated(session).catch((error) => log.warn('sync activation failed: %s', formatError(error)))
+    },
+    onSessionDeactivated: (session) => {
+      syncEngine.onSessionDeactivated(session.platformSessionId)
+    },
     onTrace: trace(['slow local event profile']),
     onError: (error, session) => log.warn(
       'platform subscription failed platform=%s session=%s error=%s',
@@ -294,10 +365,11 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     (message, error) => error === undefined ? log.error(message) : log.error('%s\n%s', message, formatError(error, true)),
   ))
 
-  const resolveBridgeSession = createSessionResolver({
+  resolveBridgeSession = createSessionResolver({
     ctx, platforms, resources, store, drafts, notificationSettings, blockedPeers, dialogFolders,
     subscriptions, uploads, systemPeers, messageProjection, sendEchoes, conversationMembers,
-    linkPreviews, dcId, historyTrace,
+    linkPreviews, dcId, historyTrace, sync: syncEngine,
+    publishFolderPeers: (session, folderPeers, ptsCount, opts) => updates.publishFolderPeers(session, folderPeers, ptsCount, opts),
     stickerRpcFor: (p, s) => stickerRpcs.get(p, s),
     reactionRpcFor: (p, s) => reactionRpcs.get(p, s),
     onDraftUpdate: (session, update, exclude) => updates.publishDraft(session, update, exclude),
@@ -357,12 +429,14 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
 
   ctx.on('im-platform/session', (event, binding) => {
     if (event === 'deactivate') {
+      syncEngine.onSessionDeactivated(binding.session.platformSessionId)
       stickerRpcs.delete(binding.session)
       reactionRpcs.delete(binding.session)
       stickers.releaseSession(binding.session.platformSessionId)
       resolveBridgeSession.releaseSession(binding.session.platformSessionId)
       return
     }
+    void syncEngine.onSessionActivated(binding.session).catch((error) => log.warn('sync activation failed: %s', formatError(error)))
     void systemPeers.bootstrap(binding.session).catch((error) => log.warn('system peer bootstrap failed: %s', formatError(error)))
   })
   ctx.on('im-platform/change', (event, platformId, platform) => {
@@ -404,6 +478,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     void scheduledDispatcher!.start().catch((error) => log.warn('scheduled message dispatcher failed to start: %s', formatError(error)))
     return () => {
       stopped = true
+      syncEngine.stop()
       scheduledDispatcher!.stop()
       resolveBridgeSession.clear()
       stickerRpcs.clear()

@@ -1997,12 +1997,12 @@ describe('conversation kinds', () => {
   })
 
   it('scopes read boundaries when direct and channel message IDs collide', async () => {
-    const readTargets: Array<{ conversationId: string, messageId: string }> = []
+    const readTargets: Array<{ conversationId: string, messageId?: string, markAll?: boolean }> = []
     const readPlatform: IMPlatform = {
       ...platform,
       capabilities: {
         ...platform.capabilities,
-        readState: { markRead: true, events: true },
+        sync: { readState: { read: true, write: true, events: true } },
       },
       async markRead(_session, target) { readTargets.push(target) },
     }

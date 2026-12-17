@@ -6,18 +6,18 @@ import z from 'schemastery'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import {
-  expandTelegramStrippedThumbnail, imageDimensions, isPlainObject, readMediaSource,
+  createSyncConfigSchema, expandTelegramStrippedThumbnail, imageDimensions, isPlainObject, readMediaSource,
   resolvePlatformPluginId, slicePage, streamResponseSlice, unixNow,
   type IMConversation, type IMConversationMember, type IMConversationMemberPage,
-  type IMConversationPermissions, type IMConversationRef, type IMDeleteMessagesOptions,
-  type IMDialog, type IMDialogPage, type IMDownloadOptions, type IMEvent,
+  type IMConversationPermissions, type IMConversationRef, type IMConversationState, type IMDeleteMessagesOptions,
+  type IMDialog, type IMDialogPage, type IMDownloadOptions, type IMDraft, type IMEvent,
   type IMForwardMessagesOptions, type IMHistoryPage, type IMHistoryQuery, type IMMedia,
   type IMMessage, type IMMessageContent, type IMMessageInput, type IMMessageTarget,
   type IMPageQuery, type IMPlatform, type IMReactionContext, type IMReactionDefinition,
   type IMReactionResource, type IMReactionTarget, type IMReadTarget, type IMSticker,
   type IMStickerAsset, type IMStickerPack, type IMStickerProvider, type IMStickerSendPlan,
   type IMTransferOptions, type IMUser, type PlatformCapabilities, type PlatformSession,
-  type StickerProviderContext, type Unsubscribe,
+  type StickerProviderContext, type SyncConfig, type Unsubscribe,
 } from '@mtproto-relay/bridge'
 
 export interface StaticPlatformOptions {
@@ -37,6 +37,7 @@ export interface Config {
   transferChunkSize?: number
   eventIntervalMs?: number
   historySize?: number
+  sync?: Partial<SyncConfig>
 }
 
 export const Config = z.object({
@@ -45,6 +46,7 @@ export const Config = z.object({
   transferChunkSize: z.natural().min(1).default(64 * 1024),
   eventIntervalMs: z.natural().default(0),
   historySize: z.natural().default(10_000),
+  sync: createSyncConfigSchema(),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-static'
@@ -80,7 +82,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     historySize: config.historySize ?? 10_000,
     providerIdPrefix: id,
   })
-  ctx.imPlatform.register(platform, id)
+  ctx.imPlatform.register(platform, id, { sync: config.sync })
   ctx.imSticker.register(new StaticStickerProvider(`${id}:native`, true, id), `${id}:native`)
   ctx.imSticker.register(new StaticStickerProvider(`${id}:plugin`, false, id), `${id}:plugin`)
   ctx.effect(() => () => platform.stop())
@@ -91,7 +93,16 @@ export class StaticPlatform implements IMPlatform<StaticMediaLocator> {
   readonly platformKind = 'static'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    readState: { markRead: true, events: true },
+    sync: {
+      readState: { read: true, write: true, events: true, partial: true, markAll: true },
+      unreadMentions: { read: true, clear: true, events: true },
+      unreadMark: { read: true, write: true, events: true },
+      mute: { read: true, write: true, events: true, timed: true, direct: true, group: true, topic: true },
+      archive: { read: true, write: true, events: true, direct: true, group: true },
+      pin: { read: true, write: true, events: true, ordered: true },
+      block: { read: true, write: true, events: true },
+      drafts: { read: true, write: true, events: true },
+    },
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 4096, maxMedia: 10 },
     conversations: { groups: true, channels: true, subchannels: true },
     members: { list: true, administrators: true, permissions: true, updateRoles: true },
@@ -116,6 +127,9 @@ export class StaticPlatform implements IMPlatform<StaticMediaLocator> {
   private readonly _conversations = new Map<string, IMConversation<StaticMediaLocator>>()
   private readonly _messages = new Map<string, IMMessage<StaticMediaLocator>[]>()
   private readonly _readUpTo = new Map<string, string>()
+  private readonly _conversationStates = new Map<string, IMConversationState>()
+  private readonly _blockedUsers = new Set<string>()
+  private readonly _drafts = new Map<string, IMDraft>()
   private readonly _memberRoles = new Map<string, Map<string, 'administrator' | 'member'>>()
   private readonly _media = new Map<string, Uint8Array>()
   private readonly _subscribers = new Map<string, Set<(event: IMEvent<StaticMediaLocator>) => void | Promise<void>>>()
@@ -175,11 +189,13 @@ export class StaticPlatform implements IMPlatform<StaticMediaLocator> {
       const boundaryId = this._readUpTo.get(conversation.id)
       const boundary = boundaryId ? messages.findIndex((m) => m.id === boundaryId) : messages.length - 1
       const unreadCount = boundaryId ? messages.slice(boundary + 1).filter((m) => !m.outgoing).length : 0
+      const state = this._conversationStates.get(conversation.id)
       return {
         conversation,
         unreadCount,
         lastMessage: messages.at(-1),
         readInboxMaxMessage: unreadCount && boundary >= 0 ? messages[boundary] : undefined,
+        ...(state ? { state } : {}),
       }
     }).sort((a, b) => (b.lastMessage?.timestamp ?? 0) - (a.lastMessage?.timestamp ?? 0))
     const { items, nextCursor } = paginateStatic(dialogs, (d) => d.conversation.id, query)
@@ -210,11 +226,45 @@ export class StaticPlatform implements IMPlatform<StaticMediaLocator> {
   async markRead(_session: PlatformSession, target: IMReadTarget): Promise<void> {
     this._requireConversation(target.conversationId)
     const messages = this._messages.get(target.conversationId) ?? []
-    const next = messages.findIndex((m) => m.id === target.messageId)
-    if (next < 0) throw new Error(`static read target not found: ${target.messageId}`)
+    const targetId = target.markAll ? messages.at(-1)?.id : target.messageId
+    if (!targetId) {
+      if (target.markAll) return
+      throw new Error(`static read target not found: ${target.messageId}`)
+    }
+    const next = messages.findIndex((m) => m.id === targetId)
+    if (next < 0) throw new Error(`static read target not found: ${targetId}`)
     const currentId = this._readUpTo.get(target.conversationId)
     const current = currentId ? messages.findIndex((m) => m.id === currentId) : -1
-    if (next >= current) this._readUpTo.set(target.conversationId, target.messageId)
+    if (next >= current) this._readUpTo.set(target.conversationId, targetId)
+  }
+
+  async updateConversationState(
+    _session: PlatformSession,
+    conversationId: string,
+    patch: Pick<IMConversationState, 'mute' | 'archived' | 'pinned' | 'pinOrder' | 'unreadMark'>,
+  ): Promise<void> {
+    this._requireConversation(conversationId)
+    this._conversationStates.set(conversationId, { ...this._conversationStates.get(conversationId), ...patch })
+  }
+
+  async clearUnreadMentions(_session: PlatformSession, conversationId: string): Promise<void> {
+    const prev = this._conversationStates.get(conversationId)
+    if (prev) this._conversationStates.set(conversationId, { ...prev, unreadMentions: { count: 0 } })
+  }
+
+  async getBlockedUsers(): Promise<string[]> {
+    return [...this._blockedUsers]
+  }
+
+  async blockUser(_session: PlatformSession, userId: string, blocked: boolean): Promise<void> {
+    if (blocked) this._blockedUsers.add(userId)
+    else this._blockedUsers.delete(userId)
+  }
+
+  async setDraft(_session: PlatformSession, conversationId: string, draft: IMDraft | null): Promise<void> {
+    this._requireConversation(conversationId)
+    if (draft === null) this._drafts.delete(conversationId)
+    else this._drafts.set(conversationId, structuredClone(draft))
   }
 
   async sendMessage(

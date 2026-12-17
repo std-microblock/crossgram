@@ -5,6 +5,11 @@ import type { IMConversation, IMEvent, IMMessage, IMPlatform, PlatformSession, U
 import type {
   CommittedPlatformEvent, PlatformEventDeliveryOptions, PlatformEventPublishResult,
 } from './platform-subscriptions.js'
+import { DEFAULT_SYNC_CONFIG, normalizeSyncConfig, type SyncConfig } from './sync-policy.js'
+
+export interface RegisterPlatformOptions {
+  sync?: Partial<SyncConfig>
+}
 
 export type PlatformLookup = Pick<IMPlatformService, 'get' | 'require'>
 export type PlatformRegistryEvent = 'register' | 'unregister'
@@ -43,6 +48,7 @@ export function sessionFromRow(row: PlatformSessionRow, virtualPhone?: string): 
 
 export class IMPlatformService extends Service {
   private readonly _platforms = new Map<string, IMPlatform>()
+  private readonly _syncConfigs = new Map<string, Readonly<SyncConfig>>()
   private readonly _reserved = new Set<string>()
   private readonly _stopping = new Map<string, Promise<void>>()
   private readonly _activeSessions = new Map<string, ActivePlatformSession>()
@@ -60,6 +66,10 @@ export class IMPlatformService extends Service {
     const platform = this._platforms.get(id)
     if (!platform) throw new Error(`IM platform is not registered: ${id}`)
     return platform
+  }
+
+  syncConfigFor(id: string): Readonly<SyncConfig> {
+    return this._syncConfigs.get(id) ?? DEFAULT_SYNC_CONFIG
   }
 
   get ids(): string[] {
@@ -140,8 +150,13 @@ export class IMPlatformService extends Service {
     this.ctx.emit('im-platform/event-committed', session, event)
   }
 
-  register(platform: IMPlatform, registrationId = resolvePlatformPluginId(this.ctx)): Unsubscribe {
+  register(
+    platform: IMPlatform,
+    registrationId = resolvePlatformPluginId(this.ctx),
+    options?: RegisterPlatformOptions,
+  ): Unsubscribe {
     const ctx = this.ctx
+    const syncConfig = Object.freeze(normalizeSyncConfig(options?.sync))
     return ctx.effect(() => {
       if (this._platforms.has(registrationId) || this._reserved.has(registrationId)) {
         throw new Error(`duplicate IM platform ID: ${registrationId}`)
@@ -152,6 +167,7 @@ export class IMPlatformService extends Service {
         if (disposed) return
         this._reserved.delete(registrationId)
         this._platforms.set(registrationId, platform)
+        this._syncConfigs.set(registrationId, syncConfig)
         registered = true
         ctx.emit('im-platform/change', 'register', registrationId, platform)
       }
@@ -167,7 +183,10 @@ export class IMPlatformService extends Service {
         this._reserved.delete(registrationId)
         if (!registered) return
         registered = false
-        if (this._platforms.get(registrationId) === platform) this._platforms.delete(registrationId)
+        if (this._platforms.get(registrationId) === platform) {
+          this._platforms.delete(registrationId)
+          this._syncConfigs.delete(registrationId)
+        }
         ctx.emit('im-platform/change', 'unregister', registrationId, platform)
         return this._stop(registrationId)
       }

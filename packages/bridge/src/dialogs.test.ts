@@ -9,7 +9,7 @@ import type { Database } from '@cordisjs/plugin-database'
 import { projectTlMessage } from './projection/tl-message.js'
 import { ReactionRpc } from './reaction-rpc.js'
 import { DialogRpc } from './rpc/index.js'
-import { createTestDialogStore, groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { createTestDialogStore, createTestSyncEngine, QQ_TEST_SYNC_CAPABILITIES, withQqMaskStates } from './rpc/test-helper.js'
 import { stableId } from './util/ids.js'
 import { IMMessageSendRejectedError } from './platform.js'
 import type { SystemPeerService } from './system-peer.js'
@@ -64,7 +64,7 @@ function makeProjectionRpc(
 class DialogTestPlatform implements IMPlatform {
   readonly capabilities = {
     history: true,
-    readState: { markRead: true, events: true },
+    sync: { readState: { read: true, write: true, events: true } },
     send: { text: true, images: false, files: false, mixed: false, maxTextLength: 4096, maxMedia: 0 },
     conversations: { groups: false, channels: false, subchannels: false },
   }
@@ -225,6 +225,8 @@ describe('DialogRpc', () => {
       }),
       countUnreadMentionsMany: vi.fn(async () => new Map()),
       countUnreadMentions: vi.fn(async () => 0),
+      readUnreadMarks: vi.fn(async () => new Set()),
+      getUnreadMark: vi.fn(async () => false),
       getChannelUpdateState: vi.fn(async () => ({ pts: 0 })),
       listUnreadMentionIds: vi.fn(async () => new Set()),
     }
@@ -299,7 +301,7 @@ describe('DialogRpc', () => {
     const platform: IMPlatform = {
       capabilities: {
         history: true,
-        readState: { markRead: true, events: false },
+        sync: { readState: { read: true, write: true, events: false } },
         send: { text: true, images: false, files: false, mixed: false, maxTextLength: 4096, maxMedia: 0 },
         conversations: { groups: false, channels: false, subchannels: false },
       },
@@ -449,7 +451,7 @@ describe('DialogRpc', () => {
     const platform: IMPlatform = {
       capabilities: {
         history: true,
-        readState: { markRead: true, events: false },
+        sync: { readState: { read: true, write: true, events: false } },
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: false, subchannels: false },
       },
@@ -752,10 +754,10 @@ describe('DialogRpc', () => {
     })
     const platform: IMPlatform = {
       platformKind: 'qq',
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
       capabilities: {
         history: true,
         countFilteredFolderTotals: true,
+        sync: QQ_TEST_SYNC_CAPABILITIES,
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: true, subchannels: false },
       },
@@ -765,12 +767,13 @@ describe('DialogRpc', () => {
           ? dialogs.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
           : 0
         const limit = query?.limit ?? dialogs.length
-        return { dialogs: dialogs.slice(Math.max(0, start), Math.max(0, start) + limit), total: dialogs.length }
+        return { dialogs: withQqMaskStates(dialogs.slice(Math.max(0, start), Math.max(0, start) + limit)), total: dialogs.length }
       },
       async getHistory() { return { messages: [] } },
       async sendMessage() { throw new Error('unused') },
     }
-    const rpc = new DialogRpc(platform, session, defaultStore)
+    const { sync, dialogFolders, notificationSettings } = createTestSyncEngine({ database: defaultDatabase, platform, store: defaultStore })
+    const rpc = new DialogRpc(platform, session, defaultStore, { sync, dialogFolders, notificationSettings })
     const peerIds = (result: tl.messages.RawDialogs | tl.messages.RawDialogsSlice) => result.dialogs
       .filter((dialog): dialog is tl.RawDialog => dialog._ === 'dialog')
       .map((dialog) => (dialog.peer as tl.RawPeerChannel).channelId)
@@ -906,8 +909,8 @@ describe('DialogRpc', () => {
   it('advertises QQ Archive with its newest preview and muted unread totals', async () => {
     const platform = new DialogTestPlatform() as DialogTestPlatform & { platformKind: string }
     platform.platformKind = 'qq'
-    ;(platform as IMPlatform).resolveNotificationPolicy = groupMaskNotificationPolicy
-    platform.getDialogs = async () => ({ dialogs: [
+    ;(platform as IMPlatform).capabilities.sync = { ...platform.capabilities.sync, ...QQ_TEST_SYNC_CAPABILITIES }
+    platform.getDialogs = async () => ({ dialogs: withQqMaskStates([
       { conversation: { id: 'archived-old', kind: 'group', title: 'Old', metadata: { qqGroupMsgMask: 2 } },
         unreadCount: 3, lastMessage: { id: 'old', conversationId: 'archived-old', senderId: 'alice',
           timestamp: 10, content: { parts: [{ type: 'text', text: 'old' }] } } },
@@ -915,8 +918,9 @@ describe('DialogRpc', () => {
         unreadCount: 2, lastMessage: { id: 'new', conversationId: 'archived-new', senderId: 'bob',
           timestamp: 20, content: { parts: [{ type: 'text', text: 'new' }] } } },
       { conversation: { id: 'main', kind: 'group', title: 'Main', metadata: { qqGroupMsgMask: 1 } }, unreadCount: 9 },
-    ] })
-    const rpc = new DialogRpc(platform, session, defaultStore)
+    ]) })
+    const { sync, dialogFolders, notificationSettings } = createTestSyncEngine({ database: defaultDatabase, platform, store: defaultStore })
+    const rpc = new DialogRpc(platform, session, defaultStore, { sync, dialogFolders, notificationSettings })
     const result = wireRoundTrip(await rpc.getPinnedDialogs(0)) as tl.messages.RawPeerDialogs
     expect(result.dialogs).toHaveLength(1)
     expect(result.dialogs[0]).toMatchObject({
@@ -1088,8 +1092,11 @@ describe('DialogRpc', () => {
     }])
 
     await rpc.readHistory({ _: 'messages.readHistory', peer, maxId: 0x7fffffff })
-    expect(platform.readTargets).toHaveLength(1)
-    expect(localEvents).toHaveLength(1)
+    expect(platform.readTargets).toEqual([
+      { conversationId: 'alice', messageId: '2' },
+      { conversationId: 'alice', messageId: '2', markAll: true },
+    ])
+    expect(localEvents).toHaveLength(2)
   })
 
   it('acknowledges readHistory without waiting for the upstream mark-read request', async () => {

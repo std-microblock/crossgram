@@ -3,33 +3,10 @@ import { RpcError } from '@mtproto-relay/mtproto'
 import type { NotificationTarget } from '../notification-settings.js'
 import type { IMConversation } from '../platform.js'
 import { unixNow } from '../util/async.js'
-import { formatError } from '../util/json.js'
 import { inputPeerId, uniqueById, type RpcState } from './state.js'
 
-const MASK_NOTIFY = 1
-const MASK_ASSISTANT = 2
-const MASK_RECEIVE = 4
-
-export const resolveConversationNotificationPolicy = (state: RpcState, conversation?: IMConversation) =>
-  conversation ? state.platform.resolveNotificationPolicy?.(conversation) : undefined
-
-export const effectiveFolderId = (state: RpcState, conversation: IMConversation, archivedPeerIds: ReadonlySet<string>): 0 | 1 =>
-  resolveConversationNotificationPolicy(state, conversation)?.folderId ?? (archivedPeerIds.has(conversation.id) ? 1 : 0)
-
-export const folderMask = (folderId: 0 | 1): number => folderId === 1 ? MASK_ASSISTANT : MASK_NOTIFY
-
-export async function syncConversationNotificationMask(state: RpcState, peerId: string, mask: number, skipIfUnchanged = false): Promise<void> {
-  const conversation = state.index.conversations.get(peerId)
-  const current = conversation?.metadata?.qqGroupMsgMask
-  if (conversation?.kind !== 'group' || typeof current !== 'number' || !state.platform.setConversationNotificationMask) return
-  if (skipIfUnchanged && current === mask) return
-  try {
-    await state.platform.setConversationNotificationMask(state.session, peerId, mask)
-    state.index.conversations.set(peerId, { ...conversation, metadata: { ...conversation.metadata, qqGroupMsgMask: mask } })
-  } catch (error) {
-    state.options.onTrace?.('group mask sync failed: peer=%s mask=%d error=%s', peerId, mask, formatError(error))
-  }
-}
+export const effectiveFolderId = (_state: RpcState, conversation: IMConversation, archivedPeerIds: ReadonlySet<string>): 0 | 1 =>
+  archivedPeerIds.has(conversation.id) ? 1 : 0
 
 export async function getNotifySettings(state: RpcState, req: tl.account.RawGetNotifySettingsRequest): Promise<tl.RawPeerNotifySettings> {
   return effectiveNotifySettings(state, await notificationTarget(state, req.peer))
@@ -38,8 +15,15 @@ export async function getNotifySettings(state: RpcState, req: tl.account.RawGetN
 export async function updateNotifySettings(state: RpcState, req: tl.account.RawUpdateNotifySettingsRequest): Promise<{ settings: tl.RawPeerNotifySettings, peer: tl.TypeNotifyPeer }> {
   const target = await notificationTarget(state, req.peer)
   await state.options.notificationSettings?.update(state.sid, target, req.settings)
-  if (target.type === 'peer') {
-    await syncConversationNotificationMask(state, target.peerId, req.settings.muteUntil ? MASK_RECEIVE : MASK_NOTIFY)
+  if (req.settings.muteUntil !== undefined && state.sync) {
+    if (target.type === 'peer') {
+      await state.sync.onLocalMuteUpdated(state.session, state.conversation(target.peerId), req.settings.muteUntil)
+    } else if (target.type === 'topic') {
+      const childId = state.index.topicToConversation.get(target.topMsgId)
+      if (childId) {
+        await state.sync.onLocalMuteUpdated(state.session, state.conversation(childId), req.settings.muteUntil, { isTopic: true })
+      }
+    }
   }
   return { settings: await effectiveNotifySettings(state, target), peer: notifyPeer(state, target) }
 }
@@ -74,6 +58,20 @@ export async function resetNotifySettings(state: RpcState): Promise<tl.RawUpdate
   if (!store) return []
   const overrides = await store.listOverrides(state.sid)
   await store.reset(state.sid)
+  if (state.sync && state.sync.canPush(state.session, 'mute')) {
+    for (const { target, settings } of overrides) {
+      if (settings.muteUntil === undefined) continue
+      const effective = await effectiveNotifySettings(state, target)
+      if (target.type === 'peer') {
+        await state.sync.onLocalMuteUpdated(state.session, state.conversation(target.peerId), effective.muteUntil ?? 0)
+      } else if (target.type === 'topic') {
+        const childId = state.index.topicToConversation.get(target.topMsgId)
+        if (childId) {
+          await state.sync.onLocalMuteUpdated(state.session, state.conversation(childId), effective.muteUntil ?? 0, { isTopic: true })
+        }
+      }
+    }
+  }
   const targets: NotificationTarget[] = [{ type: 'users' }, { type: 'chats' }, { type: 'broadcasts' }, ...overrides.map(({ target }) => target)]
   return Promise.all(targets.map((target) => makeNotifyUpdate(state, target)))
 }
@@ -81,15 +79,11 @@ export async function resetNotifySettings(state: RpcState): Promise<tl.RawUpdate
 export async function effectiveNotifySettings(state: RpcState, target: NotificationTarget): Promise<tl.RawPeerNotifySettings> {
   const store = state.options.notificationSettings
   const persisted = await store?.get(state.sid, target) ?? { _: 'peerNotifySettings' as const }
-  // 平台策略仅作为未显式覆盖时的默认静音值，避免覆盖用户在 Telegram 中设置的静音。
-  const policy = target.type === 'peer' && persisted.muteUntil === undefined
-    ? resolveConversationNotificationPolicy(state, state.index.conversations.get(target.peerId)) : undefined
-  const merged = policy ? { ...persisted, muteUntil: policy.muteUntil } : persisted
-  if (target.type !== 'peer' || !store) return merged
+  if (target.type !== 'peer' || !store) return persisted
   // 客户端将缺省字段视为未知并反复重拉，需合并所属分类默认配置。
   const conv = state.conversation(target.peerId)
   const category: NotificationTarget = conv.kind === 'direct' ? { type: 'users' } : conv.metadata?.broadcast === true ? { type: 'broadcasts' } : { type: 'chats' }
-  return { ...(await store.get(state.sid, category)), ...merged }
+  return { ...(await store.get(state.sid, category)), ...persisted }
 }
 
 export const peerNotifySettings = (state: RpcState, peerId: string): Promise<tl.RawPeerNotifySettings> =>

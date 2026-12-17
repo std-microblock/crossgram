@@ -59,7 +59,16 @@ export interface ReadResult {
   message: IMMessage
   tlMessageId: number
   unreadCount: number
+  readRevision?: number
   clearedMentionTlIds?: number[]
+}
+export interface MarkReadOptions {
+  clearMentions?: boolean
+  clearUnreadMark?: boolean
+  unreadCount?: number
+  nativeSequence?: string
+  markAll?: boolean
+  readRevision?: number
 }
 export interface ProjectedMessage { source: IMMessage, parts: TlMessagePartRow[], media: IMMediaRow[] }
 export interface StoredMedia { media: IMMedia, timestamp: number }
@@ -161,18 +170,33 @@ export class MessageStore {
       const prefetch = options.allocation === 'history' && sources.length > 1
         ? await this._prefetchHistoryIngest(db, session, conv, sources, now)
         : undefined
+      const [syncState] = options.incrementUnread || sources.some((s) => messageNativeSequence(s) !== undefined)
+        ? await db.get('mtproto_conversation_sync_state', {
+            id: JSON.stringify([session.platformSessionId, conversation.id]),
+          }, ['pendingReadUpToSeq'])
+        : []
+      const pendingReadSeq = syncState?.pendingReadUpToSeq ? parseBigIntSeq(syncState.pendingReadUpToSeq) : undefined
       const out: IngestResult[] = []
       let unreadDelta = 0
       let anyCreated = false
+      let latestPendingReadRow: IMMessageRow | undefined
       for (const source of sources) {
         const ingested = await this._ingestMessage(db, session, conv, source, options, now, cache, prefetch)
         out.push(ingested)
         if (ingested.created) anyCreated = true
-        if (options.incrementUnread && ingested.created && !source.outgoing && !source.recalled && !isServiceMessage(source)) unreadDelta++
+        const seq = parseBigIntSeq(source.nativeSequence ?? messageNativeSequence(source))
+        const alreadyReadByPending = pendingReadSeq !== undefined && seq !== undefined && seq <= pendingReadSeq
+        if (alreadyReadByPending && (!latestPendingReadRow || ingested.message.timestamp >= latestPendingReadRow.timestamp)) {
+          latestPendingReadRow = ingested.message
+        }
+        if (options.incrementUnread && ingested.created && !source.outgoing && !source.recalled && !isServiceMessage(source) && !alreadyReadByPending) unreadDelta++
+      }
+      if (latestPendingReadRow && conv.readInboxMaxMessageId === null) {
+        await db.set('mtproto_im_conversation', { id: conv.id }, { readInboxMaxMessageId: latestPendingReadRow.id })
       }
       if (unreadDelta > 0 || (anyCreated && options.allocation !== 'history')) {
         await db.set('mtproto_im_conversation', { id: conv.id }, {
-          ...(unreadDelta > 0 ? { unreadCount: conv.unreadCount + unreadDelta } : {}), updatedAt: now,
+          ...(unreadDelta > 0 ? { unreadCount: conv.unreadCount + unreadDelta, unreadMark: false } : {}), updatedAt: now,
         })
       }
       return out
@@ -256,43 +280,181 @@ export class MessageStore {
     }, 'message-reactions', true)
   }
 
-  markRead(session: PlatformSession, conversationId: string, upToMessageId: string, options: { clearMentions?: boolean } = {}): Promise<ReadResult | undefined> {
+  markRead(
+    session: PlatformSession,
+    conversationId: string,
+    upToMessageId: string | undefined,
+    options: MarkReadOptions = {},
+  ): Promise<ReadResult | undefined> {
     return this._tx(async (db) => {
-      const conv = await this._conversationRow(session.platformSessionId, conversationId, db)
+      const sid = session.platformSessionId
+      const conv = await this._conversationRow(sid, conversationId, db)
       if (!conv) return
-      const message = await this._findLiveByAlias(session.platformSessionId, conv.id, upToMessageId, db)
-      if (!message) return
-      const parts = await db.select('mtproto_tl_message_part', { messageId: message.id }).orderBy('ordinal').execute()
-      if (!parts.length) return
-      const tlMessageId = Math.max(...parts.map((p) => p.tlMessageId))
+      let message = upToMessageId ? await this._findLiveByAlias(sid, conv.id, upToMessageId, db) : undefined
+      if (!message && options.nativeSequence) {
+        const seqNum = Number(options.nativeSequence)
+        if (Number.isSafeInteger(seqNum) && seqNum > 0) {
+          const candidates = await db.select('mtproto_tl_message_part', {
+            conversationId: conv.id, nativeSequence: { $lte: seqNum, $gt: 0 },
+          }).orderBy('nativeSequence', 'desc').orderBy('id', 'desc').limit(PRECEDING_ANCHOR_CANDIDATES).execute()
+          if (candidates.length) {
+            const alive = new Map((await db.get('mtproto_im_message', {
+              id: { $in: [...new Set(candidates.map((p) => p.messageId))] }, deleted: false,
+            })).map((r) => [r.id, r]))
+            const picked = candidates.find((p) => alive.has(p.messageId))
+            if (picked) message = alive.get(picked.messageId)
+          }
+        }
+      }
+      if (!message && (options.markAll || options.unreadCount === 0)) {
+        const [latest] = await db.select('mtproto_im_message', { conversationId: conv.id, deleted: false })
+          .orderBy('timestamp', 'desc').orderBy('id', 'desc').limit(1).execute()
+        message = latest
+      }
+      const now = new Date()
+      if (!message) {
+        if (options.unreadCount !== undefined || options.clearUnreadMark) {
+          await db.set('mtproto_im_conversation', { id: conv.id }, {
+            ...(options.unreadCount !== undefined ? { unreadCount: Math.max(0, Math.trunc(options.unreadCount)) } : {}),
+            ...(options.clearUnreadMark ? { unreadMark: false } : {}),
+            updatedAt: now,
+          })
+        }
+        return
+      }
+      const messageParts = await db.select('mtproto_tl_message_part', { messageId: message.id }).orderBy('ordinal').execute()
+      if (!messageParts.length) return
       let boundary = message
+      let boundaryParts = messageParts
       let nextBoundaryId = conv.readInboxMaxMessageId ?? message.id
       if (conv.readInboxMaxMessageId !== null && conv.readInboxMaxMessageId !== message.id) {
         const [prev] = await db.get('mtproto_im_message', { id: conv.readInboxMaxMessageId })
-        if (!prev || message.timestamp > prev.timestamp || (message.timestamp === prev.timestamp && message.id > prev.id)) {
+        if (!prev) {
           nextBoundaryId = message.id
         } else {
-          boundary = prev
+          const prevParts = await db.select('mtproto_tl_message_part', { messageId: prev.id }).orderBy('ordinal').execute()
+          if (compareMessageOrder(message, messageParts[0], prev, prevParts[0]) > 0) {
+            nextBoundaryId = message.id
+          } else {
+            boundary = prev
+            boundaryParts = prevParts.length ? prevParts : messageParts
+          }
         }
       }
-      const rawLater = conv.platformConversationId === REQUEST_INBOX_CONVERSATION_ID
-        ? (await db.get('mtproto_im_message', { conversationId: conv.id, deleted: false, outgoing: false }))
-            .filter((c) => c.timestamp > boundary.timestamp || (c.timestamp === boundary.timestamp && c.id > boundary.id))
-        : await db.get('mtproto_im_message', { conversationId: conv.id, deleted: false, outgoing: false, timestamp: { $gt: boundary.timestamp } })
-      const unreadCount = rawLater.filter((c) => !c.recalled && !rowHasServiceAction(c)).length
-      const now = new Date()
-      await db.set('mtproto_im_conversation', { id: conv.id }, { unreadCount, readInboxMaxMessageId: nextBoundaryId, updatedAt: now })
+      const tlMessageId = Math.max(...boundaryParts.map((p) => p.tlMessageId))
+      const boundaryPrimary = boundaryParts[0]
+      let unreadCount: number
+      if (options.unreadCount !== undefined) {
+        unreadCount = Math.max(0, Math.trunc(options.unreadCount))
+      } else {
+        const rawLater = await db.get('mtproto_im_message', {
+          conversationId: conv.id, deleted: false, outgoing: false,
+          timestamp: { $gte: boundary.timestamp },
+        })
+        const byId = new Map(rawLater.map((r) => [r.id, r]))
+        if (boundaryPrimary?.nativeSequence != null) {
+          const seqParts = await db.get('mtproto_tl_message_part', {
+            conversationId: conv.id, nativeSequence: { $gt: boundaryPrimary.nativeSequence }, ordinal: 0,
+          }, ['messageId'])
+          const extraIds = seqParts.map((p) => p.messageId).filter((id) => !byId.has(id))
+          if (extraIds.length) {
+            for (const row of await db.get('mtproto_im_message', { id: { $in: extraIds }, deleted: false, outgoing: false })) {
+              byId.set(row.id, row)
+            }
+          }
+        }
+        const candidates = [...byId.values()].filter((c) => c.id !== boundary.id && !c.recalled && !rowHasServiceAction(c))
+        const candidateParts = candidates.length
+          ? await db.get('mtproto_tl_message_part', { messageId: { $in: candidates.map((c) => c.id) }, ordinal: 0 })
+          : []
+        const partByMsg = new Map(candidateParts.map((p) => [p.messageId, p]))
+        unreadCount = candidates.filter((c) => compareMessageOrder(c, partByMsg.get(c.id), boundary, boundaryPrimary) > 0).length
+      }
+      const nextUnreadMark = options.clearUnreadMark ? false : conv.unreadMark
+      await db.set('mtproto_im_conversation', { id: conv.id }, {
+        unreadCount,
+        unreadMark: nextUnreadMark,
+        readInboxMaxMessageId: nextBoundaryId,
+        updatedAt: now,
+      })
       const cleared = options.clearMentions
-        ? await this._markMentionsRead(session.platformSessionId, conv.id, { tlMessageId: { $lte: tlMessageId } }, db, now)
+        ? await this._markMentionsRead(sid, conv.id, options.markAll ? {} : { tlMessageId: { $lte: tlMessageId } }, db, now)
         : []
-      const [hydrated] = await this._hydrateProjected([message], {
+      const [hydrated] = await this._hydrateProjected([boundary], {
         knownConversationIds: new Map([[conv.id, conv.platformConversationId]]), includeProjection: false, database: db,
       })
       return {
-        conversation: toConversation(conv), message: hydrated!, tlMessageId, unreadCount,
+        conversation: toConversation({ ...conv, unreadCount, unreadMark: nextUnreadMark }),
+        message: hydrated!,
+        tlMessageId,
+        unreadCount,
+        ...(options.readRevision !== undefined ? { readRevision: options.readRevision } : {}),
         ...(cleared.length ? { clearedMentionTlIds: cleared } : {}),
       }
     })
+  }
+
+  async setUnreadMark(platformSessionId: string, conversationId: string, unreadMark: boolean): Promise<boolean> {
+    return this._tx(async (db) => {
+      const conv = await this._conversationRow(platformSessionId, conversationId, db)
+      if (!conv) return false
+      if ((conv.unreadMark === true) === unreadMark) return false
+      await db.set('mtproto_im_conversation', { id: conv.id }, { unreadMark, updatedAt: new Date() })
+      return true
+    }, 'unread-mark')
+  }
+
+  async getUnreadMark(platformSessionId: string, conversationId: string): Promise<boolean> {
+    const conv = await this._conversationRow(platformSessionId, conversationId)
+    return conv?.unreadMark === true
+  }
+
+  async listUnreadMarks(platformSessionId: string): Promise<string[]> {
+    const rows = await this._database.get('mtproto_im_conversation', {
+      platformSessionId, unreadMark: true,
+    }, ['platformConversationId'])
+    return rows.map((r) => r.platformConversationId)
+  }
+
+  async readUnreadMarks(platformSessionId: string, conversationIds: readonly string[]): Promise<Set<string>> {
+    const unique = [...new Set(conversationIds)]
+    if (!unique.length) return new Set()
+    const rows = await this._database.get('mtproto_im_conversation', {
+      platformSessionId, platformConversationId: { $in: unique }, unreadMark: true,
+    }, ['platformConversationId'])
+    return new Set(rows.map((r) => r.platformConversationId))
+  }
+
+  async setConversationUnreadCount(platformSessionId: string, conversationId: string, unreadCount: number): Promise<void> {
+    await this._tx(async (db) => {
+      const conv = await this._conversationRow(platformSessionId, conversationId, db)
+      if (!conv) return
+      await db.set('mtproto_im_conversation', { id: conv.id }, {
+        unreadCount: Math.max(0, Math.trunc(unreadCount)), updatedAt: new Date(),
+      })
+    }, 'conversation-unread-set')
+  }
+
+  async findLatestProjected(sessionId: string, conversationId: string): Promise<ProjectedMessage | undefined> {
+    const cid = await this._conversationId(sessionId, conversationId)
+    if (cid === undefined) return
+    const [row] = await this._database.select('mtproto_im_message', { conversationId: cid, deleted: false })
+      .orderBy('timestamp', 'desc').orderBy('id', 'desc').limit(1).execute()
+    return this._hydrateOneProjected(row, cid, conversationId)
+  }
+
+  async findProjectedAtOrBeforeNativeSequence(sessionId: string, conversationId: string, maxSequence: number): Promise<ProjectedMessage | undefined> {
+    const cid = await this._conversationId(sessionId, conversationId)
+    if (cid === undefined || !Number.isSafeInteger(maxSequence) || maxSequence <= 0) return
+    const candidates = await this._database.select('mtproto_tl_message_part', {
+      conversationId: cid, nativeSequence: { $lte: maxSequence, $gt: 0 },
+    }).orderBy('nativeSequence', 'desc').orderBy('id', 'desc').limit(PRECEDING_ANCHOR_CANDIDATES).execute()
+    if (!candidates.length) return
+    const alive = new Map((await this._database.get('mtproto_im_message', {
+      id: { $in: [...new Set(candidates.map((p) => p.messageId))] }, deleted: false,
+    })).map((r) => [r.id, r]))
+    const picked = candidates.find((p) => alive.has(p.messageId))
+    return picked ? this._hydrateOneProjected(alive.get(picked.messageId), cid, conversationId) : undefined
   }
 
   upsertConversation(session: PlatformSession, conversation: IMConversation, unreadCount?: number): Promise<IMConversationRow> {
@@ -1119,3 +1281,24 @@ function assertSameConversation(conversationId: string, messages: readonly (IMMe
 
 const channelStateId = (sessionId: string, channelId: number): string => `${encodeURIComponent(sessionId)}:${channelId}`
 const updateScope = (channelId?: number): string => channelId === undefined ? ACCOUNT_UPDATE_SCOPE : `channel:${channelId}`
+
+function parseBigIntSeq(value: string | number | undefined | null): bigint | undefined {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? BigInt(value) : undefined
+  if (typeof value === 'string' && /^\d+$/.test(value)) return BigInt(value)
+  return undefined
+}
+
+function compareMessageOrder(
+  a: Pick<IMMessageRow, 'id' | 'timestamp'>,
+  aPart: Pick<TlMessagePartRow, 'nativeSequence' | 'nativeOrderKey'> | undefined,
+  b: Pick<IMMessageRow, 'id' | 'timestamp'>,
+  bPart: Pick<TlMessagePartRow, 'nativeSequence' | 'nativeOrderKey'> | undefined,
+): number {
+  if (aPart?.nativeSequence != null && bPart?.nativeSequence != null && aPart.nativeSequence !== bPart.nativeSequence) {
+    return aPart.nativeSequence - bPart.nativeSequence
+  }
+  if (aPart?.nativeOrderKey != null && bPart?.nativeOrderKey != null && aPart.nativeOrderKey !== bPart.nativeOrderKey) {
+    return aPart.nativeOrderKey < bPart.nativeOrderKey ? -1 : 1
+  }
+  return a.timestamp - b.timestamp || a.id - b.id
+}

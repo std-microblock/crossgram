@@ -11,7 +11,7 @@ import {
 } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import { DialogRpc } from './rpc/index.js'
-import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { createTestSyncEngine, QQ_TEST_SYNC_CAPABILITIES, withQqMaskStates } from './rpc/test-helper.js'
 import { peerTlSeed, stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
@@ -247,12 +247,14 @@ describe('notification settings RPC e2e', () => {
     ]
     const targetPlatform: IMPlatform = {
       ...platform,
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
-      async getDialogs() { return { dialogs: groups.map(conversation => ({ conversation, unreadCount: 0 })) } },
+      capabilities: { ...platform.capabilities, sync: QQ_TEST_SYNC_CAPABILITIES },
+      async getDialogs() { return { dialogs: withQqMaskStates(groups.map(conversation => ({ conversation, unreadCount: 0 }))) } },
       async getHistory() { return { messages: [] } },
     }
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
+    const store = new MessageStore(ctx.database)
+    const { sync, dialogFolders } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, notificationSettings: settings })
+    const dialogs = new DialogRpc(targetPlatform, session, store, { dcId: 1, notificationSettings: settings, dialogFolders, sync })
     const rpcHarness = rpcHarnessFor(dialogs)
     await dialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
@@ -431,25 +433,30 @@ describe('notification settings RPC e2e', () => {
       metadata: { qqGroupMsgMask: 1, qq: '1058754719', chatType: 2 },
     }
     const nonQqGroup: IMConversation = { id: 'plain-group', kind: 'group', title: 'Plain group' }
-    const maskCalls: Array<{ conversationId: string, mask: number }> = []
+    const stateCalls: Array<{ conversationId: string, muted?: boolean }> = []
     let maskFailure: Error | undefined
     const targetPlatform: IMPlatform = {
       ...platform,
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs() {
-        return { dialogs: [
+        return { dialogs: withQqMaskStates([
           { conversation: qqGroup, unreadCount: 0 },
           { conversation: nonQqGroup, unreadCount: 0 },
-        ] }
+        ]) }
       },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, conversationId, mask) {
+      async updateConversationState(_session, conversationId, patch) {
         if (maskFailure) throw maskFailure
-        maskCalls.push({ conversationId, mask })
+        stateCalls.push({ conversationId, muted: patch.mute?.muted })
       },
     }
     const settings = new NotificationSettingsStore(ctx.database, true)
-    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
+    const store = new MessageStore(ctx.database)
+    let nowMs = 1_700_000_000_000
+    const { sync, dialogFolders } = createTestSyncEngine({
+      database: ctx.database, platform: targetPlatform, store, notificationSettings: settings, now: () => nowMs,
+    })
+    const dialogs = new DialogRpc(targetPlatform, session, store, { dcId: 1, notificationSettings: settings, dialogFolders, sync })
     const rpcHarness = rpcHarnessFor(dialogs)
     await dialogs.getDialogs({
       _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
@@ -460,62 +467,65 @@ describe('notification settings RPC e2e', () => {
       peer: { _: 'inputPeerChannel' as const, channelId: stableId(peerTlSeed(session.platformSessionId, id)), accessHash: Long.ONE },
     })
 
-    // mute → mask 4 (receive without notification)
+    // mute → muted: true
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.updateNotifySettings', peer: peer('qq-group'),
       settings: { _: 'inputPeerNotifySettings', muteUntil: MUTE_FOREVER },
     })).resolves.toEqual({ _: 'boolTrue' })
-    expect(maskCalls).toEqual([{ conversationId: 'qq-group', mask: 4 }])
-    // overlay reflects the freshly written mask immediately
+    await sync.flushSession(session)
+    expect(stateCalls).toEqual([{ conversationId: 'qq-group', muted: true }])
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.getNotifySettings', peer: peer('qq-group'),
     })).resolves.toMatchObject({ _: 'peerNotifySettings', muteUntil: MUTE_FOREVER })
 
-    // unmute → mask 1 (notify)
+    // unmute → muted: false
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.updateNotifySettings', peer: peer('qq-group'),
       settings: { _: 'inputPeerNotifySettings', muteUntil: 0 },
     })).resolves.toEqual({ _: 'boolTrue' })
-    expect(maskCalls).toEqual([
-      { conversationId: 'qq-group', mask: 4 },
-      { conversationId: 'qq-group', mask: 1 },
+    await sync.flushSession(session)
+    expect(stateCalls).toEqual([
+      { conversationId: 'qq-group', muted: true },
+      { conversationId: 'qq-group', muted: false },
     ])
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.getNotifySettings', peer: peer('qq-group'),
     })).resolves.toMatchObject({ _: 'peerNotifySettings', muteUntil: 0 })
 
-    // a future timestamp also counts as muted → mask 4
+    // short timed mute stays local on platforms without timed mute support
+    const callsBeforeTimed = stateCalls.length
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.updateNotifySettings', peer: peer('qq-group'),
-      settings: { _: 'inputPeerNotifySettings', muteUntil: 9_999_999_999 },
+      settings: { _: 'inputPeerNotifySettings', muteUntil: Math.floor(nowMs / 1000) + 3600 },
     })).resolves.toEqual({ _: 'boolTrue' })
-    expect(maskCalls.at(-1)).toEqual({ conversationId: 'qq-group', mask: 4 })
+    await sync.flushSession(session)
+    expect(stateCalls.length).toBe(callsBeforeTimed)
 
-    // non-QQ group (no qqGroupMsgMask metadata) must not trigger a platform call
-    const callsBeforePlain = maskCalls.length
+    // a far-future timestamp counts as permanent mute → muted: true
     await expect(roundTripRpc(rpcHarness, {
-      _: 'account.updateNotifySettings', peer: peer('plain-group'),
+      _: 'account.updateNotifySettings', peer: peer('qq-group'),
       settings: { _: 'inputPeerNotifySettings', muteUntil: MUTE_FOREVER },
     })).resolves.toEqual({ _: 'boolTrue' })
-    expect(maskCalls.length).toBe(callsBeforePlain)
+    await sync.flushSession(session)
+    expect(stateCalls.at(-1)).toEqual({ conversationId: 'qq-group', muted: true })
 
-    // return to mask 1 (unmute) before the failure scenario, then verify a failed
-    // writeback neither blocks the TG response nor loses the Telegram mute: the
-    // stored override answers even while the QQ mask still says "notify".
+    // non-QQ group without mute sync capability does not leak QQ metadata checks; here capability is declared so return to unmuted before failure scenario
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.updateNotifySettings', peer: peer('qq-group'),
       settings: { _: 'inputPeerNotifySettings', muteUntil: 0 },
     })).resolves.toEqual({ _: 'boolTrue' })
-    expect(maskCalls.at(-1)).toEqual({ conversationId: 'qq-group', mask: 1 })
+    await sync.flushSession(session)
+    expect(stateCalls.at(-1)).toEqual({ conversationId: 'qq-group', muted: false })
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.getNotifySettings', peer: peer('qq-group'),
     })).resolves.toMatchObject({ _: 'peerNotifySettings', muteUntil: 0 })
 
-    maskFailure = new Error('upstream down')
+    maskFailure = new Error('upstream timeout')
     await expect(roundTripRpc(rpcHarness, {
       _: 'account.updateNotifySettings', peer: peer('qq-group'),
       settings: { _: 'inputPeerNotifySettings', muteUntil: MUTE_FOREVER },
     })).resolves.toEqual({ _: 'boolTrue' })
+    await sync.flushSession(session)
     // the mute lives in the notification-settings row, so a failed QQ writeback
     // keeps it instead of falling back to the mask
     await expect(roundTripRpc(rpcHarness, {

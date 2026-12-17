@@ -30,9 +30,21 @@ export async function saveDraft(state: RpcState, req: tl.messages.RawSaveDraftRe
     }
     await drafts.save(state.sid, conversationId, topMsgId, draft)
     await publishDraft(state, conversationId, topMsgId, servableDraft(state, draft))
+    const isRich = Boolean(richMessage || req.media || req.suggestedPost || (req.effect && !req.effect.isZero()))
+    if (topMsgId === 0 && !isRich && state.sync) {
+      const replyTarget = req.replyTo?._ === 'inputReplyToMessage' && req.replyTo.replyToMsgId > 0
+        ? await state.resolveReplyTarget(conversationId, req.replyTo)
+        : undefined
+      state.sync.onLocalDraftUpdated(state.session, state.conversation(conversationId), {
+        text: message,
+        ...(replyTarget ? { replyToId: replyTarget.id, replyToNativeSequence: replyTarget.nativeSequence } : {}),
+        date,
+      })
+    }
   } else {
     await drafts.remove(state.sid, conversationId, topMsgId)
     await publishDraft(state, conversationId, topMsgId, { _: 'draftMessageEmpty', date })
+    if (topMsgId === 0) state.sync?.onLocalDraftUpdated(state.session, state.conversation(conversationId), null)
   }
   return toBool(true)
 }
@@ -81,6 +93,10 @@ export async function clearDraftAfterSend(state: RpcState, peer: tl.TypeInputPee
     const current = await state.options.drafts.get(state.sid, scope.conversationId, scope.topMsgId)
     if (current && current.draft.date === sentDraft.draft.date && current.draft.message === sentDraft.draft.message) {
       await state.options.drafts.remove(state.sid, scope.conversationId, scope.topMsgId)
+      await publishDraft(state, scope.conversationId, scope.topMsgId, { _: 'draftMessageEmpty', date: unixNow() })
+      if (scope.topMsgId === 0) {
+        state.sync?.onLocalDraftUpdated(state.session, state.conversation(scope.conversationId), null, true)
+      }
     }
   } catch (error) {
     state.options.onTrace?.('draft clear after send failed: %s', formatError(error))

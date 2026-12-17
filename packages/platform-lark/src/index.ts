@@ -3,14 +3,15 @@ import type { Database } from '@cordisjs/plugin-database'
 import type { Context } from 'cordis'
 import z from 'schemastery'
 import {
-  BoundedMap, TtlCache, clampLimit, formatError, paginate, readMediaSource,
+  BoundedMap, createSyncConfigSchema, TtlCache, clampLimit, formatError, paginate, readMediaSource,
   resolvePlatformPluginId, streamResponseSlice, unixNow,
   type IMConversation, type IMConversationMemberPage, type IMConversationPermissions,
   type IMConversationRef, type IMDialogPage, type IMDownloadOptions, type IMEvent,
   type IMHistoryPage, type IMHistoryQuery, type IMMedia, type IMMessage, type IMMessageInput,
   type IMMessageTarget, type IMPageQuery, type IMPlatform, type IMPlatformAccount,
   type IMReactionContext, type IMReactionDefinition, type IMReactionSummary,
-  type IMTransferOptions, type JsonObject, type PlatformCapabilities, type PlatformSession, type Unsubscribe,
+  type IMTransferOptions, type JsonObject, type PlatformCapabilities, type PlatformSession,
+  type SyncConfig, type Unsubscribe,
 } from '@mtproto-relay/bridge'
 import { LarkApiError, LarkClient } from './client.js'
 import { avatarMedia, buildSendPlan, toConversation, toIncomingMessage, toSenderUser } from './convert.js'
@@ -33,6 +34,7 @@ export interface Config {
   pollIntervalMs: number
   proxy?: string
   requestTimeoutMs?: number
+  sync?: Partial<SyncConfig>
   /** Test-only HTTP transport injection. */
   fetch?: typeof globalThis.fetch
   /** Test-only WS client injection. */
@@ -50,6 +52,7 @@ export const Config = z.object({
   pollIntervalMs: z.natural().min(5_000).default(60_000),
   proxy: z.string().role('secret'),
   requestTimeoutMs: z.natural().min(1).default(30_000),
+  sync: createSyncConfigSchema(),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-lark'
@@ -131,7 +134,7 @@ export function apply(ctx: Context, config: Config): void {
       createWsClient: config.createWsClient,
       createEventDispatcher: config.createEventDispatcher,
     }, logger)
-    scope.imPlatform.register(platform, id)
+    scope.imPlatform.register(platform, id, { sync: config.sync })
   }
 
   if (config.mode === 'bot') {

@@ -1,5 +1,6 @@
 import type { tl } from '@mtcute/core'
 import { RpcError, type ServerConnection } from '@mtproto-relay/mtproto'
+import { messageNativeSequence } from '../message-id.js'
 import type { ProjectedMessage } from '../message-store.js'
 import type { PlatformEventPublishResult } from '../platform-subscriptions.js'
 import type { IMConversation, IMDialog } from '../platform.js'
@@ -98,6 +99,24 @@ async function readMessagesById(state: RpcState, ids: readonly tl.TypeInputMessa
 export async function getUnreadMentions(state: RpcState, req: tl.messages.RawGetUnreadMentionsRequest): Promise<tl.messages.TypeMessages> {
   const conversationId = await resolveMentionConversation(state, req.peer, req.topMsgId)
   const conv = state.conversation(conversationId)
+  if (
+    state.sync?.canPull(state.session, 'unreadMentions', { conversationId, conversationKind: conv.kind })
+    && state.platform.capabilities.sequenceHistory === 'group'
+    && state.platform.getHistory
+  ) {
+    const hintSeqs = await state.sync.getUnreadMentionSeqs(state.sid, conversationId)
+    let backfilled = 0
+    for (const seqStr of hintSeqs) {
+      if (backfilled >= 10) break
+      const seqNum = Number(seqStr)
+      if (!Number.isSafeInteger(seqNum) || seqNum <= 0) continue
+      const exists = await state.store.findProjectedByNativeSequence(state.sid, conversationId, seqNum)
+      if (!exists) {
+        await state.data.backfillHistory(conversationId, { beforeSequence: seqStr, limit: 5 }).catch(() => undefined)
+        backfilled++
+      }
+    }
+  }
   const dialog = (await state.store.readDialogs(state.sid, [conversationId]))[0]
   const history = await state.visibleMessages(await loadHistory(state, conversationId, { limit: Math.max(100, Math.min(dialog?.unreadCount ?? 0, 1_000)) }))
   await syncMentionStates(state, conversationId, history, dialog?.unreadCount ?? 0)
@@ -115,6 +134,7 @@ export async function readMentions(
 ): Promise<tl.messages.RawAffectedHistory> {
   const conversationId = await resolveMentionConversation(state, req.peer, req.topMsgId)
   const changedIds = await state.store.markMentionsRead(state.sid, conversationId)
+  await state.sync?.onLocalClearUnreadMentions(state.session, state.conversation(conversationId))
   const published = changedIds.length ? await emitMentionRead(state, conversationId, changedIds, req.topMsgId, excludeConnection, publish) : undefined
   return { _: 'messages.affectedHistory', pts: published?.pts ?? (await state.store.getUpdateState(state.sid)).pts, ptsCount: published?.ptsCount ?? 0, offset: 0 }
 }
@@ -137,6 +157,9 @@ async function readMentionIds(
   let lastPts: number | undefined, totalPtsCount = 0
   for (const [cid, group] of byConv) {
     const changed = await state.store.markMentionIdsRead(state.sid, cid, group)
+    if (changed.length && state.sync && await state.store.countUnreadMentions(state.sid, cid) === 0) {
+      await state.sync.onLocalClearUnreadMentions(state.session, state.conversation(cid))
+    }
     const published = changed.length ? await emitMentionRead(state, cid, changed, undefined, excludeConnection, publish) : undefined
     if (published && published.ptsCount > 0) { lastPts = published.pts; totalPtsCount += published.ptsCount }
   }
@@ -157,6 +180,15 @@ export async function readMessageContents(
 
 export async function readChannelHistory(state: RpcState, req: tl.channels.RawReadHistoryRequest, excludeConnection?: ServerConnection): Promise<tl.TlObject> {
   await markRead(state, state.resolveChannel(req.channel).id, req.maxId, excludeConnection)
+  return toBool(true)
+}
+
+export async function readDiscussion(state: RpcState, req: tl.messages.RawReadDiscussionRequest, excludeConnection?: ServerConnection): Promise<tl.TlObject> {
+  const parentId = state.resolvePeer(req.peer)
+  await ensureTopics(state, parentId)
+  const childId = state.index.topicToConversation.get(req.msgId)
+  if (!childId || state.conversation(childId).parentId !== parentId) throw new RpcError(400, 'MSG_ID_INVALID')
+  await markRead(state, childId, req.readMaxId, excludeConnection)
   return toBool(true)
 }
 
@@ -284,15 +316,31 @@ export async function materializeTopic(state: RpcState, parent: IMConversation, 
   const history = stored.length ? stored : await loadHistory(state, child.id, { limit: 100 })
   const top = history[0], oldest = history.at(-1)
   if (!top || !oldest) throw new RpcError(500, 'FORUM_TOPIC_EMPTY')
+  await state.syncStoredUsers([oldest.source.senderId, top.source.senderId])
   const topicId = await state.store.getOldestTlMessageId(state.sid, child.id) ?? oldest.tlId
   state.index.topicToConversation.set(topicId, child.id)
   state.index.conversationToTopic.set(child.id, topicId)
+  const [dialogRows, dbMentions, mentionHints] = await Promise.all([
+    state.store.readDialogs(state.sid, [child.id]),
+    state.store.countUnreadMentions(state.sid, child.id),
+    state.sync?.canPull(state.session, 'unreadMentions', { conversationId: child.id, conversationKind: child.kind })
+      ? state.sync.getUnreadMentionHints(state.sid, [child.id])
+      : Promise.resolve(undefined),
+  ])
+  const dialog = dialogRows[0]
+  const unreadCount = dialog?.unreadCount ?? 0
+  const unreadMentionsCount = Math.max(dbMentions, mentionHints?.get(child.id) ?? 0)
+  let readInboxMaxId = unreadCount > 0 ? 0 : top.tlId
+  if (unreadCount > 0 && dialog?.readInboxMaxMessage) {
+    const boundary = await state.store.findProjectedByPlatformId(state.sid, child.id, dialog.readInboxMaxMessage.id)
+    readInboxMaxId = boundary ? Math.max(...boundary.parts.map((p) => p.tlMessageId)) : 0
+  }
   return {
     top,
     topic: {
       _: 'forumTopic', id: topicId, date: oldest.source.timestamp, peer: { _: 'peerChannel', channelId: state.peerId(parent.id) },
-      title: child.title, iconColor: 0x6fb9f0, topMessage: top.tlId, readInboxMaxId: top.tlId, readOutboxMaxId: top.tlId,
-      unreadCount: 0, unreadMentionsCount: 0, unreadReactionsCount: 0, unreadPollVotesCount: 0,
+      title: child.title, iconColor: 0x6fb9f0, topMessage: top.tlId, readInboxMaxId, readOutboxMaxId: top.tlId,
+      unreadCount, unreadMentionsCount, unreadReactionsCount: 0, unreadPollVotesCount: 0,
       fromId: { _: 'peerUser', userId: state.userId(oldest.source.senderId) },
       notifySettings: await topicNotifySettings(state, parent.id, topicId),
       draft: (await state.options.drafts?.get(state.sid, child.id, topicId))?.draft,
@@ -346,22 +394,65 @@ async function applyUnreadMentionState(state: RpcState, conversationId: string, 
 }
 
 async function markRead(state: RpcState, displayId: string, tlMessageId: number, excludeConnection?: ServerConnection): Promise<PlatformEventPublishResult> {
-  if (tlMessageId <= 0) return
-  const projected = await state.findReadProjection(displayId, tlMessageId)
-  const known = projected ? undefined : state.index.tlToMessage.get(tlMessageId)
-  const ref = projected?.source ?? (known ? { id: known.platformMessageId, conversationId: known.peerId } : undefined)
-  if (!ref) return
+  const wildcard = tlMessageId <= 0 || tlMessageId >= 0x7fffffff
+  const projected = wildcard ? undefined : await state.findReadProjection(displayId, tlMessageId)
+  const known = wildcard || projected ? undefined : state.index.tlToMessage.get(tlMessageId)
+  const requestedRef = projected?.source ?? (known ? { id: known.platformMessageId, conversationId: known.peerId, nativeSequence: known.nativeSequence } : undefined)
+  const fallback = requestedRef ? undefined : await state.store.findLatestProjected(state.sid, displayId)
+  const ref = requestedRef ?? fallback?.source
+  const isMarkAll = wildcard || !requestedRef
+  if (!ref) {
+    const conv = state.conversation(displayId)
+    const wasMarked = await state.store.getUnreadMark(state.sid, displayId)
+    await state.store.setConversationUnreadCount(state.sid, displayId, 0)
+    if (wasMarked) await state.store.setUnreadMark(state.sid, displayId, false)
+    if (!isLocalOnlyConversation(conv)) {
+      if (state.sync) {
+        if (state.platform.capabilities.sync?.readState?.markAll) {
+          await state.sync.onLocalMarkRead(state.session, conv, { markAll: true })
+        }
+        if (wasMarked) await state.sync.onLocalUnreadMark(state.session, conv, false)
+      } else if (state.platform.capabilities.sync?.readState?.write && state.platform.capabilities.sync?.readState?.markAll && state.platform.markRead) {
+        void (async () => state.platform.markRead!(state.session, { conversationId: displayId, markAll: true }))().catch((error) => {
+          state.options.onTrace?.('upstream mark-read failed conversation=%s error=%s', displayId, formatError(error))
+        })
+      }
+    }
+    return
+  }
   const target = state.conversation(ref.conversationId)
   if (target.id !== displayId && target.parentId !== displayId) return
   const localOnly = isLocalOnlyConversation(target)
-  if (!localOnly && (!state.platform.capabilities.readState?.markRead || !state.platform.markRead)) return
-  // 异步发起上游已读上报但不阻塞本地提交，避免上游抖动导致发起端已消红点而其它设备长期未读。
+  const wasMarked = await state.store.getUnreadMark(state.sid, target.id)
+  const seqNum = projected ? (projected.parts[0]?.nativeSequence ?? messageNativeSequence(projected.source))
+    : fallback ? (fallback.parts[0]?.nativeSequence ?? messageNativeSequence(fallback.source))
+    : ref.nativeSequence
+  const seq = seqNum !== undefined && seqNum !== null ? String(seqNum) : undefined
+  // 异步发起上游已读上报但不阻塞本地提交；即使关闭同步或平台不支持，仍须更新本地红点并通知其它 TG 设备。
   if (!localOnly) {
-    void (async () => state.platform.markRead!(state.session, { conversationId: target.id, messageId: ref.id }))().catch((error) => {
-      state.options.onTrace?.('upstream mark-read failed conversation=%s message=%s error=%s', target.id, ref.id, formatError(error))
-    })
+    if (state.sync) {
+      await state.sync.onLocalMarkRead(state.session, target, {
+        messageId: ref.id,
+        ...(isMarkAll ? { markAll: true } : {}),
+        ...(seq ? { seq } : {}),
+      })
+      if (wasMarked) await state.sync.onLocalUnreadMark(state.session, target, false)
+    } else if (state.platform.capabilities.sync?.readState?.write && state.platform.markRead) {
+      void (async () => state.platform.markRead!(state.session, {
+        conversationId: target.id,
+        messageId: ref.id,
+        ...(isMarkAll ? { markAll: true } : {}),
+      }))().catch((error) => {
+        state.options.onTrace?.('upstream mark-read failed conversation=%s message=%s error=%s', target.id, ref.id, formatError(error))
+      })
+    }
   }
-  return state.options.onLocalEvent?.(state.session, { type: 'read', conversationId: target.id, upToMessageId: ref.id }, state.localDelivery(excludeConnection))
+  return state.options.onLocalEvent?.(state.session, {
+    type: 'read',
+    conversationId: target.id,
+    upToMessageId: ref.id,
+    ...(wasMarked ? { clearUnreadMark: true } : {}),
+  }, state.localDelivery(excludeConnection))
 }
 
 function emitMentionRead(

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
 import { RpcError, type ServerConnection, type ServerRpcContext } from '@mtproto-relay/mtproto'
@@ -37,6 +38,8 @@ const PENDING_CHANNEL_POLL_TIMEOUT_SECONDS = 1
 const CHANNEL_MIRROR_PAGE = 100
 /** updates.getDifference 附带的频道级无 pts 状态更新（群已读、群提及已读）条数上限。 */
 const CHANNEL_SYNC_PAGE = 500
+/** updates.getDifference 附带的账号级无 pts 状态更新（静音、置顶、分组、草稿、未读标记等）条数上限。 */
+const ACCOUNT_SYNC_PAGE = 500
 /** 频道差量允许连续补齐的最大落后条数；超出时让客户端重建频道状态并按历史加载。 */
 const CHANNEL_DIFFERENCE_MAX_PENDING = 1_000
 const CLAIMED_DELIVERY_GRACE_SECONDS = 30
@@ -91,9 +94,11 @@ export class UpdateManager {
     const blockedSet = await blockedPeers?.ensureLoaded(sid)
     const state = await store.getUpdateState(sid)
     const changedAtSec = Math.floor(changedAt.getTime() / 1000)
-    await this._send(sid, {
-      _: 'updates', updates: [{ _: 'updatePeerBlocked', blocked: blocked || undefined, peerId: { _: 'peerUser', userId } }],
-      users: [], chats: [], date: changedAtSec, seq: state.seq,
+    await this.publishAccountUpdates(session, [
+      { _: 'updatePeerBlocked', blocked: blocked || undefined, peerId: { _: 'peerUser', userId } },
+    ], undefined, {
+      date: Math.max(changedAtSec, state.date),
+      eventKey: `${sid}:peer-blocked:${userId}:${changedAt.getTime()}:${blocked ? 1 : 0}:${randomUUID()}`,
     })
     if (!blocked || !blockedPeers || blockedPeers.mode === 'show') return
 
@@ -141,10 +146,64 @@ export class UpdateManager {
     return this.publishAccountUpdates(session, updates, excludeAuthKeyId)
   }
 
-  async publishAccountUpdates(session: PlatformSession, updates: tl.TypeUpdate[], excludeAuthKeyId?: string): Promise<void> {
+  async publishAccountUpdates(
+    session: PlatformSession,
+    updates: tl.TypeUpdate[],
+    excludeAuthKeyId?: string,
+    options: { date?: number, eventKey?: string, deliveredViaRpc?: boolean, users?: tl.TypeUser[], chats?: tl.TypeChat[] } = {},
+  ): Promise<void> {
+    if (!updates.length) return
     const sid = session.platformSessionId
-    const state = await this._opts.store.getUpdateState(sid)
-    await this._send(sid, { _: 'updates', updates, users: [], chats: [], date: unixNow(), seq: state.seq }, excludeAuthKeyId)
+    const eventKey = options.eventKey ?? `${sid}:acct:${randomUUID()}`
+    const delivery = await this._opts.store.prepareUpdateDelivery(eventKey, sid, 0, options.date ?? unixNow())
+    const payload: tl.RawUpdates = {
+      _: 'updates',
+      updates,
+      users: options.users ?? [],
+      chats: options.chats ?? [],
+      date: delivery.date,
+      seq: delivery.seq,
+    }
+    await this._commitDelivery(sid, eventKey, payload, {
+      excludeAuthKeyId,
+      deliveredViaRpc: options.deliveredViaRpc,
+    })
+  }
+
+  async publishFolderPeers(
+    session: PlatformSession,
+    folderPeers: tl.RawFolderPeer[],
+    ptsCount: number,
+    options: { excludeAuthKeyId?: string, deliveredViaRpc?: boolean, date?: number, users?: tl.TypeUser[], chats?: tl.TypeChat[] } = {},
+  ): Promise<tl.RawUpdates> {
+    const sid = session.platformSessionId
+    const date = options.date ?? unixNow()
+    if (ptsCount <= 0) {
+      const state = await this._opts.store.getUpdateState(sid)
+      return {
+        _: 'updates',
+        users: options.users ?? [],
+        chats: options.chats ?? [],
+        date,
+        seq: state.seq,
+        updates: [{ _: 'updateFolderPeers', folderPeers, pts: state.pts, ptsCount: 0 }],
+      }
+    }
+    const eventKey = `${sid}:folder-peers:${randomUUID()}`
+    const delivery = await this._opts.store.prepareUpdateDelivery(eventKey, sid, ptsCount, date)
+    const payload: tl.RawUpdates = {
+      _: 'updates',
+      users: options.users ?? [],
+      chats: options.chats ?? [],
+      date: delivery.date,
+      seq: delivery.seq,
+      updates: [{ _: 'updateFolderPeers', folderPeers, pts: delivery.pts, ptsCount: delivery.ptsCount }],
+    }
+    await this._commitDelivery(sid, eventKey, payload, {
+      excludeAuthKeyId: options.excludeAuthKeyId,
+      deliveredViaRpc: options.deliveredViaRpc,
+    })
+    return payload
   }
 
   async publishMentionRead(
@@ -235,11 +294,15 @@ export class UpdateManager {
       deliveries = await loadAccount()
     }
     const channelScopes = await updateStore.getChangedChannelScopes(sid, request.date)
-    const { reads, mentionReads, syncChats } = collectPtslessChannelUpdates(
+    const { reads, discussionReads, mentionReads, syncChats } = collectPtslessChannelUpdates(
       await updateStore.getPtslessChannelUpdatesSince(sid, request.date, CHANNEL_SYNC_PAGE),
     )
-    const hasChannelSync = reads.size > 0 || mentionReads.size > 0
-    if (!deliveries.length && !channelScopes.length && !hasChannelSync && request.pts === state.pts) {
+    const accountSync = collectPtslessAccountUpdates(
+      await updateStore.getPtslessAccountUpdatesSince(sid, request.date, ACCOUNT_SYNC_PAGE),
+    )
+    const hasChannelSync = reads.size > 0 || discussionReads.size > 0 || mentionReads.size > 0
+    const hasAccountSync = accountSync.updates.length > 0
+    if (!deliveries.length && !channelScopes.length && !hasChannelSync && !hasAccountSync && request.pts === state.pts) {
       return { _: 'updates.differenceEmpty', date: state.date, seq: state.seq }
     }
 
@@ -281,11 +344,17 @@ export class UpdateManager {
           ? { ...update, pts: latestPts, stillUnreadCount: unreadByChannel.get(channelId) ?? update.stillUnreadCount }
           : update)
       }
+      for (const update of discussionReads.values()) acc.otherUpdates.push(update)
       for (const bucket of mentionReads.values()) {
         const messages = [...bucket.messages].sort((a, b) => a - b)
         if (messages.length) acc.otherUpdates.push({ _: 'updateChannelReadMessagesContents', channelId: bucket.channelId, ...(bucket.topMsgId !== undefined ? { topMsgId: bucket.topMsgId } : {}), messages })
       }
       for (const [key, chat] of syncChats) if (!acc.chats.has(key)) acc.chats.set(key, chat)
+    }
+    if (hasAccountSync) {
+      acc.otherUpdates.push(...accountSync.updates)
+      for (const [key, chat] of accountSync.chats) if (!acc.chats.has(key)) acc.chats.set(key, chat)
+      for (const [key, user] of accountSync.users) if (!acc.users.has(key)) acc.users.set(key, user)
     }
     for (const [channelId, pts] of changed) acc.otherUpdates.push({ _: 'updateChannelTooLong', channelId, pts })
     for (const delivery of page) await updateStore.markPublished(delivery.eventKey)
@@ -359,18 +428,26 @@ export class UpdateManager {
     const { result } = committed
     const sid = session.platformSessionId
     const { conversation, channelId } = await this._resolveScope(sid, result.conversation)
+    const topicId = await this._topicId(sid, result.conversation)
     const eventKey = platformEventUpdateKey(session, committed)!
-    // updateReadChannelInbox 不进入频道 pts 队列；递增频道 pts 会在后续消息前制造空洞。
+    // updateReadChannelInbox / updateReadChannelDiscussionInbox 不进入频道 pts 队列；递增频道 pts 会在后续消息前制造空洞。
     const delivery = await this._opts.updateStore.get(eventKey)
       ?? await this._opts.store.prepareUpdateDelivery(eventKey, sid, channelId === undefined ? 1 : 0, unixNow(), channelId)
     if (!delivery.published) {
-      const update: tl.TypeUpdate = channelId !== undefined
-        ? { _: 'updateReadChannelInbox', channelId, maxId: result.tlMessageId, stillUnreadCount: result.unreadCount, pts: delivery.pts }
-        : { _: 'updateReadHistoryInbox', peer: { _: 'peerUser', userId: (await this._directPeerRow(session, conversation))!.id }, maxId: result.tlMessageId, stillUnreadCount: result.unreadCount, pts: delivery.pts, ptsCount: delivery.ptsCount }
-      await this._commitDelivery(sid, eventKey, this._makePayload(sid, delivery, conversation, [update]), options)
+      let update: tl.TypeUpdate
+      if (channelId !== undefined && topicId !== undefined) {
+        update = { _: 'updateReadChannelDiscussionInbox', channelId, topMsgId: topicId, readMaxId: result.tlMessageId }
+      } else if (channelId !== undefined) {
+        update = { _: 'updateReadChannelInbox', channelId, maxId: result.tlMessageId, stillUnreadCount: result.unreadCount, pts: delivery.pts }
+      } else {
+        const peerRow = await this._directPeerRow(session, conversation)
+        if (!peerRow) return
+        update = { _: 'updateReadHistoryInbox', peer: { _: 'peerUser', userId: peerRow.id }, maxId: result.tlMessageId, stillUnreadCount: result.unreadCount, pts: delivery.pts, ptsCount: delivery.ptsCount }
+      }
+      await this._commitDelivery(sid, eventKey, this._makePayload(sid, delivery, conversation, [update], [], topicId !== undefined), options)
     }
     if (result.clearedMentionTlIds?.length) {
-      await this.publishMentionRead(session, conversation, result.clearedMentionTlIds, await this._topicId(sid, result.conversation), options.excludeConnection)
+      await this.publishMentionRead(session, conversation, result.clearedMentionTlIds, topicId, options.excludeConnection)
     }
   }
 
@@ -767,7 +844,12 @@ function platformEventUpdateKey(session: PlatformSession, committed: CommittedPl
     case 'message-edit': return `${prefix}:edit:${committed.event.eventId}`
     case 'message-delete': return `${prefix}:delete:${committed.event.eventId}`
     case 'message-reactions': return `${prefix}:reaction:${committed.event.eventId}`
-    case 'read': return `${prefix}:read:${committed.event.conversationId}:${committed.event.upToMessageId}`
+    case 'read': {
+      const read = committed as ReadCommit
+      return read.result.readRevision !== undefined
+        ? `${prefix}:read:${read.event.conversationId}:r${read.result.readRevision}`
+        : `${prefix}:read:${read.event.conversationId}:${read.event.upToMessageId ?? read.result.tlMessageId}`
+    }
     default: return undefined
   }
 }
@@ -789,6 +871,7 @@ function collectDelivery(acc: DiffAcc, delivery: UpdateDelivery, mode: 'account'
   if (!delivery.payload) return
   const payload = updateFromJson(delivery.payload)
   for (const update of payload.updates) {
+    if (mode === 'account' && delivery.ptsCount <= 0 && ptslessAccountCoalesceKey(update)) continue
     if (update._ === 'updateNewChannelMessage' || (mode === 'account' && update._ === 'updateNewMessage')) {
       acc.newMessages.push(update.message)
     } else if (mode !== 'mirror') acc.otherUpdates.push(update)
@@ -806,6 +889,7 @@ function takeReadyPage(deliveries: readonly UpdateDelivery[], limit: number) {
 
 function collectPtslessChannelUpdates(deliveries: readonly UpdateDelivery[]) {
   const reads = new Map<number, tl.RawUpdateReadChannelInbox>()
+  const discussionReads = new Map<string, tl.RawUpdateReadChannelDiscussionInbox>()
   const mentionReads = new Map<string, { channelId: number, topMsgId?: number, messages: Set<number> }>()
   const syncChats = new Map<string, tl.TypeChat>()
   for (const delivery of deliveries) {
@@ -817,6 +901,11 @@ function collectPtslessChannelUpdates(deliveries: readonly UpdateDelivery[]) {
         matched = true
         const existing = reads.get(update.channelId)
         if (!existing || update.maxId >= existing.maxId) reads.set(update.channelId, update)
+      } else if (update._ === 'updateReadChannelDiscussionInbox') {
+        matched = true
+        const key = `${update.channelId}:${update.topMsgId}`
+        const existing = discussionReads.get(key)
+        if (!existing || update.readMaxId >= existing.readMaxId) discussionReads.set(key, update)
       } else if (update._ === 'updateChannelReadMessagesContents') {
         matched = true
         const key = `${update.channelId}:${update.topMsgId ?? 0}`
@@ -827,7 +916,68 @@ function collectPtslessChannelUpdates(deliveries: readonly UpdateDelivery[]) {
     }
     if (matched) for (const chat of payload.chats) syncChats.set(`${chat._}:${chat.id}`, chat)
   }
-  return { reads, mentionReads, syncChats }
+  return { reads, discussionReads, mentionReads, syncChats }
+}
+
+function peerKey(peer: tl.TypePeer): string {
+  if (peer._ === 'peerUser') return `u:${peer.userId}`
+  if (peer._ === 'peerChat') return `c:${peer.chatId}`
+  return `ch:${peer.channelId}`
+}
+
+function dialogPeerKey(peer: tl.TypeDialogPeer): string {
+  if (peer._ === 'dialogPeer') return `p:${peerKey(peer.peer)}`
+  return peer._ === 'dialogPeerFolder' ? `f:${peer.folderId}` : peer._
+}
+
+function notifyPeerKey(peer: tl.TypeNotifyPeer): string {
+  if (peer._ === 'notifyPeer') return `p:${peerKey(peer.peer)}`
+  if (peer._ === 'notifyForumTopic') return `t:${peerKey(peer.peer)}:${peer.topMsgId}`
+  return peer._
+}
+
+function ptslessAccountCoalesceKey(update: tl.TypeUpdate): string | undefined {
+  switch (update._) {
+    case 'updateNotifySettings': return `notify:${notifyPeerKey(update.peer)}`
+    case 'updateDialogPinned': return `pin:${dialogPeerKey(update.peer)}`
+    case 'updatePinnedDialogs': return `pins:${update.folderId ?? 0}`
+    case 'updateDialogFilter': return `filter:${update.id}`
+    case 'updateDialogFilterOrder': return 'filterOrder'
+    case 'updateDialogFilters': return 'filters'
+    case 'updateDialogUnreadMark': return `unreadMark:${dialogPeerKey(update.peer)}`
+    case 'updatePeerBlocked': return `blocked:${peerKey(update.peerId)}`
+    case 'updateDraftMessage': return `draft:${peerKey(update.peer)}:${update.topMsgId ?? 0}`
+    case 'updateFavedStickers': return 'favedStickers'
+    case 'updateStickerSets': return `stickerSets:${update.masks ? 1 : 0}:${update.emojis ? 1 : 0}`
+    case 'updateNewStickerSet':
+      return update.stickerset._ === 'messages.stickerSet'
+        ? `newStickerSet:${update.stickerset.set.id.toString()}`
+        : undefined
+    default: return undefined
+  }
+}
+
+function collectPtslessAccountUpdates(deliveries: readonly UpdateDelivery[]) {
+  const coalesced = new Map<string, tl.TypeUpdate>()
+  const chats = new Map<string, tl.TypeChat>()
+  const users = new Map<string, tl.TypeUser>()
+  for (const delivery of deliveries) {
+    if (!delivery.payload) continue
+    const payload = updateFromJson(delivery.payload)
+    let matched = false
+    for (const update of payload.updates) {
+      const key = ptslessAccountCoalesceKey(update)
+      if (!key) continue
+      matched = true
+      coalesced.delete(key)
+      coalesced.set(key, update)
+    }
+    if (matched) {
+      for (const chat of payload.chats) chats.set(`${chat._}:${chat.id}`, chat)
+      for (const user of payload.users) users.set(`${user._}:${user.id}`, user)
+    }
+  }
+  return { updates: [...coalesced.values()], chats, users }
 }
 
 function channelResetReason(pts: number, latestPts: number, deliveries: readonly UpdateDelivery[]): 'client-ahead' | 'pruned' | 'backlog' | undefined {

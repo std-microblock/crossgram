@@ -12,7 +12,7 @@ import {
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import { DialogFolderStore } from './dialog-folders.js'
 import { DialogRpc } from './rpc/index.js'
-import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { createTestSyncEngine, QQ_TEST_SYNC_CAPABILITIES, withQqMaskStates } from './rpc/test-helper.js'
 import { peerTlSeed, stableId } from './util/ids.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
@@ -183,15 +183,17 @@ describe('dialog folders RPC e2e', () => {
     })
     const target: IMPlatform = {
       ...platform, platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs(_session, query) {
         const start = query?.afterId ? source.findIndex(item => item.conversation.id === query.afterId) + 1 : 0
-        return { dialogs: source.slice(start, start + (query?.limit ?? 100)), total: source.length }
+        return { dialogs: withQqMaskStates(source.slice(start, start + (query?.limit ?? 100))), total: source.length }
       },
       async getUser(_session, id) { return { id, firstName: 'Self' } },
     }
-    const harness = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database), target, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const folders = new DialogFolderStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: target, store, dialogFolders: folders })
+    const harness = rpcHarnessFor(new DialogRpc(target, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const main = await roundTripRpc(harness, getDialogs(0, { excludePinned: true, limit: 20 }))
     expect(main.dialogs).toHaveLength(20)
     expect(main.dialogs.every((dialog: tl.RawDialog) => !dialog.folderId)).toBe(true)
@@ -263,8 +265,7 @@ describe('dialog folders RPC e2e', () => {
     const contactPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs() {
         return {
           dialogs: [
@@ -426,21 +427,23 @@ describe('dialog folders RPC e2e', () => {
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs(_session, query) {
         const start = query?.afterId
           ? source.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
           : 0
         const limit = query?.limit ?? source.length
         return {
-          dialogs: source.slice(Math.max(0, start), Math.max(0, start) + limit),
+          dialogs: withQqMaskStates(source.slice(Math.max(0, start), Math.max(0, start) + limit)),
           total: source.length,
         }
       },
       async getHistory() { return { messages: [] } },
     }
-    const rpcHarness = rpcHarnessFor(createDialog(new DialogFolderStore(ctx.database), targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const folders = new DialogFolderStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
 
     const first = await roundTripRpc(rpcHarness, getDialogs())
     expect(first).toMatchObject({ _: 'messages.dialogsSlice', count: 130 })
@@ -484,25 +487,26 @@ describe('dialog folders RPC e2e', () => {
       id: 'qq-group', kind: 'group' as const, title: 'QQ group', metadata: { qqGroupMsgMask: 1 },
     }
     const plainGroup = { id: 'plain-group', kind: 'group' as const, title: 'Plain group' }
-    const maskCalls: Array<{ conversationId: string, mask: number }> = []
+    const stateCalls: Array<{ conversationId: string, archived?: boolean, muted?: boolean }> = []
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs() {
-        return { dialogs: [
+        return { dialogs: withQqMaskStates([
           { conversation: qqGroup, unreadCount: 0 },
           { conversation: plainGroup, unreadCount: 0 },
-        ] }
+        ]) }
       },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, conversationId, mask) {
-        maskCalls.push({ conversationId, mask })
+      async updateConversationState(_session, conversationId, patch) {
+        stateCalls.push({ conversationId, archived: patch.archived, muted: patch.mute?.muted })
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const peer = (id: string) => ({
       _: 'inputPeerChannel' as const, channelId: peerChannelId(id), accessHash: Long.ONE,
     })
@@ -510,29 +514,26 @@ describe('dialog folders RPC e2e', () => {
 
     await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
-      folderPeers: [{ _: 'inputFolderPeer', peer: peer('plain-group'), folderId: 1 }],
+      folderPeers: [{ _: 'inputFolderPeer', peer: peer('qq-group'), folderId: 1 }],
     })
-    expect(maskCalls).toEqual([])
+    await sync.flushSession(session)
+    expect(stateCalls).toEqual([{ conversationId: 'qq-group', archived: true, muted: undefined }])
 
     await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
       folderPeers: [{ _: 'inputFolderPeer', peer: peer('qq-group'), folderId: 1 }],
     })
-    expect(maskCalls).toEqual([{ conversationId: 'qq-group', mask: 2 }])
-
-    await roundTripRpc(rpcHarness, {
-      _: 'folders.editPeerFolders',
-      folderPeers: [{ _: 'inputFolderPeer', peer: peer('qq-group'), folderId: 1 }],
-    })
-    expect(maskCalls).toHaveLength(1)
+    await sync.flushSession(session)
+    expect(stateCalls).toHaveLength(1)
 
     await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
       folderPeers: [{ _: 'inputFolderPeer', peer: peer('qq-group'), folderId: 0 }],
     })
-    expect(maskCalls).toEqual([
-      { conversationId: 'qq-group', mask: 2 },
-      { conversationId: 'qq-group', mask: 1 },
+    await sync.flushSession(session)
+    expect(stateCalls).toEqual([
+      { conversationId: 'qq-group', archived: true, muted: undefined },
+      { conversationId: 'qq-group', archived: false, muted: false },
     ])
   })
 
@@ -550,26 +551,30 @@ describe('dialog folders RPC e2e', () => {
     const group = {
       id: 'retry-group', kind: 'group' as const, title: 'Retry group', metadata: { qqGroupMsgMask: 1 },
     }
-    const maskCalls: number[] = []
-    let failFirstArchiveMask = true
+    const archiveCalls: boolean[] = []
+    let failFirstArchive = true
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
-      async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
+      async getDialogs() { return { dialogs: withQqMaskStates([{ conversation: group, unreadCount: 0 }]) } },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, _conversationId, mask) {
-        maskCalls.push(mask)
-        if (mask === 2 && failFirstArchiveMask) {
-          failFirstArchiveMask = false
-          throw new Error('temporary QQ failure')
+      async updateConversationState(_session, _conversationId, patch) {
+        archiveCalls.push(patch.archived === true)
+        if (patch.archived === true && failFirstArchive) {
+          failFirstArchive = false
+          throw new Error('temporary network timeout')
         }
-        group.metadata.qqGroupMsgMask = mask
+        group.metadata.qqGroupMsgMask = patch.archived ? 2 : 1
       },
     }
+    let nowMs = 1_700_000_000_000
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({
+      database: ctx.database, platform: targetPlatform, store, dialogFolders: folders, now: () => nowMs,
+    })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('retry-group'), accessHash: Long.ONE,
     }
@@ -582,19 +587,28 @@ describe('dialog folders RPC e2e', () => {
     await expect(roundTripRpc(rpcHarness, archiveRequest)).resolves.toMatchObject({
       _: 'updates', updates: [{ _: 'updateFolderPeers', ptsCount: 1 }],
     })
+    await sync.flushSession(session)
+    expect(await folders.archivedPeerIds(session.platformSessionId)).toContain('retry-group')
+    expect(group.metadata.qqGroupMsgMask).toBe(1)
+
+    const resumedStore = new MessageStore(ctx.database)
+    const resumedEnv = createTestSyncEngine({
+      database: ctx.database, platform: targetPlatform, store: resumedStore, dialogFolders: folders, now: () => nowMs,
+    })
+    const resumedHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, resumedStore, {
+      dcId: 1, dialogFolders: folders, notificationSettings: resumedEnv.notificationSettings, sync: resumedEnv.sync,
+    }))
+    await roundTripRpc(resumedHarness, getDialogs())
     expect(await folders.archivedPeerIds(session.platformSessionId)).toContain('retry-group')
 
-    expect(group.metadata.qqGroupMsgMask).toBe(1)
-    const resumedHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
-    await roundTripRpc(resumedHarness, getDialogs())
+    nowMs += 5_000
+    await resumedEnv.sync.flushSession(session)
+    expect(archiveCalls).toEqual([true, true])
 
     await expect(roundTripRpc(resumedHarness, archiveRequest)).resolves.toMatchObject({
       _: 'updates', updates: [{ _: 'updateFolderPeers', ptsCount: 0 }],
     })
-    expect(maskCalls).toEqual([2, 2])
-
-    await roundTripRpc(resumedHarness, archiveRequest)
-    expect(maskCalls).toEqual([2, 2])
+    expect(archiveCalls).toEqual([true, true])
 
     const main = await roundTripRpc(resumedHarness, getDialogs(0))
     expect(main.dialogs).toEqual([])
@@ -619,20 +633,21 @@ describe('dialog folders RPC e2e', () => {
       id: 'queue-recovery-group', kind: 'group' as const, title: 'Queue recovery group',
       metadata: { qqGroupMsgMask: 1 },
     }
-    const maskCalls: number[] = []
+    const archiveCalls: boolean[] = []
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
-      async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
+      async getDialogs() { return { dialogs: withQqMaskStates([{ conversation: group, unreadCount: 0 }]) } },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, _conversationId, mask) {
-        maskCalls.push(mask)
+      async updateConversationState(_session, _conversationId, patch) {
+        archiveCalls.push(patch.archived === true)
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const dialogs = createDialog(folders, targetPlatform, new MessageStore(ctx.database))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const dialogs = new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync })
     const rpcHarness = rpcHarnessFor(dialogs)
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('queue-recovery-group'), accessHash: Long.ONE,
@@ -649,7 +664,8 @@ describe('dialog folders RPC e2e', () => {
     })).resolves.toMatchObject({
       _: 'updates', updates: [{ _: 'updateFolderPeers', ptsCount: 1 }],
     })
-    expect(maskCalls).toEqual([2])
+    await sync.flushSession(session)
+    expect(archiveCalls).toEqual([true])
   })
 
   it('does not reverse-sync group masks on non-QQ platforms', async () => {
@@ -666,17 +682,19 @@ describe('dialog folders RPC e2e', () => {
     const group = {
       id: 'metadata-group', kind: 'group' as const, title: 'Metadata group', metadata: { qqGroupMsgMask: 1 },
     }
-    const maskCalls: Array<{ conversationId: string, mask: number }> = []
+    const stateCalls: Array<{ conversationId: string, archived?: boolean }> = []
     const targetPlatform: IMPlatform = {
       ...platform,
       async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, conversationId, mask) {
-        maskCalls.push({ conversationId, mask })
+      async updateConversationState(_session, conversationId, patch) {
+        stateCalls.push({ conversationId, archived: patch.archived })
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('metadata-group'), accessHash: Long.ONE,
     }
@@ -686,7 +704,8 @@ describe('dialog folders RPC e2e', () => {
       _: 'folders.editPeerFolders',
       folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 1 }],
     })
-    expect(maskCalls).toEqual([])
+    await sync.flushSession(session)
+    expect(stateCalls).toEqual([])
   })
 
   it('serializes archive and unarchive QQ mask reverse-syncs', async () => {
@@ -703,48 +722,49 @@ describe('dialog folders RPC e2e', () => {
     const group = {
       id: 'queued-group', kind: 'group' as const, title: 'Queued group', metadata: { qqGroupMsgMask: 1 },
     }
-    const maskCalls: number[] = []
-    let releaseArchiveMask!: () => void
-    const archiveMaskReleased = new Promise<void>((resolve) => { releaseArchiveMask = resolve })
-    let markArchiveMaskStarted!: () => void
-    const archiveMaskStarted = new Promise<void>((resolve) => { markArchiveMaskStarted = resolve })
+    const archiveCalls: boolean[] = []
+    let releaseArchive!: () => void
+    const archiveReleased = new Promise<void>((resolve) => { releaseArchive = resolve })
+    let markArchiveStarted!: () => void
+    const archiveStarted = new Promise<void>((resolve) => { markArchiveStarted = resolve })
     const targetPlatform: IMPlatform = {
       ...platform,
       platformKind: 'qq',
-      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true },
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
-      async getDialogs() { return { dialogs: [{ conversation: group, unreadCount: 0 }] } },
+      capabilities: { ...platform.capabilities, countFilteredFolderTotals: true, sync: QQ_TEST_SYNC_CAPABILITIES },
+      async getDialogs() { return { dialogs: withQqMaskStates([{ conversation: group, unreadCount: 0 }]) } },
       async getHistory() { return { messages: [] } },
-      async setConversationNotificationMask(_session, _conversationId, mask) {
-        maskCalls.push(mask)
-        if (mask === 2) {
-          markArchiveMaskStarted()
-          await archiveMaskReleased
+      async updateConversationState(_session, _conversationId, patch) {
+        archiveCalls.push(patch.archived === true)
+        if (patch.archived === true) {
+          markArchiveStarted()
+          await archiveReleased
         }
       },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const groupPeer = {
       _: 'inputPeerChannel' as const, channelId: peerChannelId('queued-group'), accessHash: Long.ONE,
     }
     await roundTripRpc(rpcHarness, getDialogs())
 
-    const archive = roundTripRpc(rpcHarness, {
+    const archiveResult = await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
       folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 1 }],
     })
-    await archiveMaskStarted
-    const unarchive = roundTripRpc(rpcHarness, {
+    await archiveStarted
+    const unarchiveResult = await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
       folderPeers: [{ _: 'inputFolderPeer', peer: groupPeer, folderId: 0 }],
     })
     await Promise.resolve()
-    expect(maskCalls).toEqual([2])
+    expect(archiveCalls).toEqual([true])
 
-    releaseArchiveMask()
-    const [archiveResult, unarchiveResult] = await Promise.all([archive, unarchive])
-    expect(maskCalls).toEqual([2, 1])
+    releaseArchive()
+    await sync.flushSession(session)
+    expect(archiveCalls).toEqual([true, false])
     expect(archiveResult.updates[0]).toMatchObject({ ptsCount: 1 })
     expect(unarchiveResult.updates[0]).toMatchObject({ ptsCount: 1 })
     expect(archiveResult.updates[0].pts).toBeLessThan(unarchiveResult.updates[0].pts)
@@ -778,18 +798,20 @@ describe('dialog folders RPC e2e', () => {
     ]
     const targetPlatform: IMPlatform = {
       ...platform,
-      resolveNotificationPolicy: groupMaskNotificationPolicy,
+      capabilities: { ...platform.capabilities, sync: QQ_TEST_SYNC_CAPABILITIES },
       async getDialogs(_session, query) {
         const start = query?.afterId
           ? maskedDialogs.findIndex((dialog) => dialog.conversation.id === query.afterId) + 1
           : 0
         const limit = query?.limit ?? maskedDialogs.length
-        return { dialogs: maskedDialogs.slice(Math.max(0, start), Math.max(0, start) + limit), total: maskedDialogs.length }
+        return { dialogs: withQqMaskStates(maskedDialogs.slice(Math.max(0, start), Math.max(0, start) + limit)), total: maskedDialogs.length }
       },
       async getHistory() { return { messages: [] } },
     }
     const folders = new DialogFolderStore(ctx.database)
-    const rpcHarness = rpcHarnessFor(createDialog(folders, targetPlatform, new MessageStore(ctx.database)))
+    const store = new MessageStore(ctx.database)
+    const { sync, notificationSettings } = createTestSyncEngine({ database: ctx.database, platform: targetPlatform, store, dialogFolders: folders })
+    const rpcHarness = rpcHarnessFor(new DialogRpc(targetPlatform, session, store, { dcId: 1, dialogFolders: folders, notificationSettings, sync }))
     const peer = (id: string) => ({
       _: 'inputPeerChannel' as const, channelId: peerChannelId(id), accessHash: Long.ONE,
     })
@@ -798,13 +820,13 @@ describe('dialog folders RPC e2e', () => {
 
     const initialMain = await roundTripRpc(rpcHarness, getDialogs(0))
     expect(ids(initialMain)).toEqual([
-      peerChannelId('mask-notify'), peerChannelId('mask-receive'),
-      peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+      peerChannelId('mask-notify'), peerChannelId('mask-receive'), peerChannelId('mask-unspecified'),
     ])
     const initialArchive = await roundTripRpc(rpcHarness, getDialogs(1))
-    expect(initialArchive.dialogs).toMatchObject([{
-      peer: { _: 'peerChannel', channelId: peerChannelId('mask-assistant') }, folderId: 1,
-    }])
+    expect(initialArchive.dialogs).toMatchObject([
+      { peer: { _: 'peerChannel', channelId: peerChannelId('mask-assistant') }, folderId: 1 },
+      { peer: { _: 'peerChannel', channelId: peerChannelId('mask-shield') }, folderId: 1 },
+    ])
 
     await roundTripRpc(rpcHarness, {
       _: 'folders.editPeerFolders',
@@ -816,18 +838,20 @@ describe('dialog folders RPC e2e', () => {
         { _: 'inputFolderPeer', peer: peer('mask-shield'), folderId: 1 },
       ],
     })
+    await sync.flushSession(session)
     const main = await roundTripRpc(rpcHarness, getDialogs(0))
-    expect(ids(main)).toEqual([peerChannelId('mask-notify'), peerChannelId('mask-receive')])
+    expect(ids(main)).toEqual([peerChannelId('mask-assistant')])
     const archive = await roundTripRpc(rpcHarness, getDialogs(1))
     expect(ids(archive)).toEqual([
-      peerChannelId('mask-assistant'), peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
+      peerChannelId('mask-notify'), peerChannelId('mask-receive'),
+      peerChannelId('mask-unspecified'), peerChannelId('mask-shield'),
     ])
     expect(archive.dialogs[0]).toMatchObject({ folderId: 1 })
 
     const peerMain = await roundTripRpc(rpcHarness, {
       _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeerFolder', folderId: 0 }],
     })
-    expect(ids(peerMain)).toEqual([peerChannelId('mask-notify'), peerChannelId('mask-receive')])
+    expect(ids(peerMain)).toEqual([peerChannelId('mask-assistant')])
     const peerArchive = await roundTripRpc(rpcHarness, {
       _: 'messages.getPeerDialogs', peers: [{ _: 'inputDialogPeerFolder', folderId: 1 }],
     })

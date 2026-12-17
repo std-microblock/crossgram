@@ -185,9 +185,8 @@ describe('bridge-local drafts', () => {
     )
     await rpc.saveDraft({ _: 'messages.saveDraft', peer, message: 'clear on send' })
 
-    // The send consumes the stored draft, but must not announce an empty one:
-    // the sending client already cleared its composer, and an empty update
-    // would re-apply a cleared draft over whatever is being typed next.
+    // The send consumes the stored draft and announces `draftMessageEmpty` to
+    // other sessions (excluding the sender auth key so its composer is untouched).
     const publishedBeforeSend = publish.mock.calls.length
     await rpc.sendMessage({
       _: 'messages.sendMessage', peer, message: 'sent body', randomId: Long.ONE,
@@ -195,7 +194,15 @@ describe('bridge-local drafts', () => {
     })
     expect(sent).toHaveLength(1)
     expect(await drafts.list(session.platformSessionId)).toEqual([])
-    expect(publish.mock.calls.length).toBe(publishedBeforeSend)
+    expect(publish.mock.calls.length).toBe(publishedBeforeSend + 1)
+    expect(publish).toHaveBeenLastCalledWith(
+      session,
+      expect.objectContaining({
+        _: 'updateDraftMessage',
+        draft: expect.objectContaining({ _: 'draftMessageEmpty' }),
+      }),
+      'source-auth-key',
+    )
   })
 
   it('keeps the draft started while the previous send is still in flight', async () => {

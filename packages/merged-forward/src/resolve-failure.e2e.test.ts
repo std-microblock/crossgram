@@ -53,7 +53,7 @@ const archive = { loadFails: false, avatarFails: false }
 const platform: IMPlatform = {
   capabilities: {
     history: true,
-    readState: { markRead: false, events: false },
+    sync: { readState: { read: false, write: false, events: false } },
     send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
     conversations: { groups: true, channels: false, subchannels: false },
   },

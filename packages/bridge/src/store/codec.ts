@@ -120,6 +120,7 @@ export function conversationRowValues(
       : conversation.selfRole === undefined ? existing?.selfPermissions ?? null : null,
     metadata: sanitizePostgresJson(conversation.metadata ?? {}),
     unreadCount: unreadCount ?? existing?.unreadCount ?? 0,
+    unreadMark: existing?.unreadMark === true,
     updatedAt: now,
   }
 }

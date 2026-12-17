@@ -51,6 +51,9 @@ describe('MemoryUpdateStore', () => {
     await store.create({ ...delivery('ch11-pending', 'a', 4, 'channel:11') })
     await store.create({ ...delivery('read-1', 'a', 3, 'channel:10'), ptsCount: 0, seq: 10, payload })
     await store.create({ ...delivery('read-2', 'a', 3, 'channel:10'), ptsCount: 0, seq: 11, payload })
+    await store.create({ ...delivery('acct-sync-1', 'a', 2, 'account'), ptsCount: 0, seq: 12, date: 105, payload })
+    await store.create({ ...delivery('acct-sync-2', 'a', 2, 'account'), ptsCount: 0, seq: 13, date: 106, payload })
+    await store.create({ ...delivery('acct-pending', 'a', 2, 'account'), ptsCount: 0, seq: 14, date: 107 })
 
     expect(await store.getChangedChannelScopes('a', 0)).toEqual([
       { scope: 'channel:10', pts: 3, firstDeliveryId: 2 },
@@ -58,6 +61,10 @@ describe('MemoryUpdateStore', () => {
     expect((await store.getSince('a', 0, 2)).map((r) => r.eventKey)).toEqual(['acct', 'ch10-1'])
     expect((await store.getPtslessChannelUpdatesSince('a', 0, 1)).map((r) => r.eventKey)).toEqual(['read-2'])
     expect((await store.getPtslessChannelUpdatesSince('a', 0, 0))).toEqual([])
+    expect((await store.getPtslessAccountUpdatesSince('a', 105, 10)).map((r) => r.eventKey)).toEqual(['acct-sync-1', 'acct-sync-2'])
+    expect((await store.getPtslessAccountUpdatesSince('a', 106, 10)).map((r) => r.eventKey)).toEqual(['acct-sync-2'])
+    expect((await store.getPtslessAccountUpdatesSince('a', 0, 1)).map((r) => r.eventKey)).toEqual(['acct-sync-2'])
+    expect((await store.getPtslessAccountUpdatesSince('a', 0, 0))).toEqual([])
   })
 
   it('registers as a Cordis updateStore service without database dependencies', async () => {

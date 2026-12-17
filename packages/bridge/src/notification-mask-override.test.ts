@@ -5,7 +5,7 @@ import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Long from 'long'
 import { MessageStore } from './message-store.js'
 import { DialogRpc } from './rpc/index.js'
-import { groupMaskNotificationPolicy } from './rpc/test-helper.js'
+import { createTestSyncEngine, QQ_TEST_SYNC_CAPABILITIES, withQqMaskStates } from './rpc/test-helper.js'
 import { peerTlSeed, stableId } from './util/ids.js'
 import { defineModels } from './models.js'
 import { MUTE_FOREVER, NotificationSettingsStore } from './notification-settings.js'
@@ -25,7 +25,7 @@ afterEach(async () => {
   await Promise.all(disposals.splice(0).map(dispose => dispose()))
 })
 
-async function createSettings(autoMuteGroupChats = true): Promise<{ settings: NotificationSettingsStore, store: MessageStore }> {
+async function createSettings(autoMuteGroupChats = true) {
   const ctx = new Context()
   const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
   await Promise.all(fibers)
@@ -35,38 +35,43 @@ async function createSettings(autoMuteGroupChats = true): Promise<{ settings: No
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  return { settings: new NotificationSettingsStore(ctx.database, autoMuteGroupChats), store: new MessageStore(ctx.database) }
+  return { database: ctx.database, settings: new NotificationSettingsStore(ctx.database, autoMuteGroupChats), store: new MessageStore(ctx.database) }
 }
 
 function basePlatform(conversations: IMConversation[], extra: Partial<IMPlatform> = {}): IMPlatform {
   return {
     capabilities: {
       history: true,
+      sync: QQ_TEST_SYNC_CAPABILITIES,
       send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
       conversations: { groups: true, channels: true, subchannels: false },
     },
     async subscribe() { return () => {} },
     async getDialogs() {
-      return { dialogs: conversations.map(conversation => ({ conversation, unreadCount: 0 })) }
+      return { dialogs: withQqMaskStates(conversations.map(conversation => ({ conversation, unreadCount: 0 }))) }
     },
     async getHistory() { return { messages: [] } },
     async getUser(_session, id) { return { id, firstName: id } },
     async sendMessage() { throw new Error('send is disabled') },
-    resolveNotificationPolicy: groupMaskNotificationPolicy,
     ...extra,
   } as IMPlatform
 }
 
 async function loadDialogs(
   platform: IMPlatform,
-  env: { settings: NotificationSettingsStore, store: MessageStore },
-): Promise<DialogRpc> {
-  const dialogs = new DialogRpc(platform, session, env.store, { notificationSettings: env.settings })
+  env: Awaited<ReturnType<typeof createSettings>>,
+) {
+  const { sync, dialogFolders } = createTestSyncEngine({
+    database: env.database, platform, store: env.store, notificationSettings: env.settings,
+  })
+  const dialogs = new DialogRpc(platform, session, env.store, {
+    notificationSettings: env.settings, dialogFolders, sync,
+  })
   await dialogs.getDialogs({
     _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
     offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
   })
-  return dialogs
+  return Object.assign(dialogs, { sync })
 }
 
 /** Telegram ids are scoped to the platform session (see `peerTlSeed`). */
@@ -129,18 +134,19 @@ describe('Telegram notify settings over the QQ group message mask', () => {
   })
 
   it('keeps the mute when the QQ writeback fails', async () => {
-    const maskWrites: Array<{ conversationId: string, mask: number }> = []
+    const writes: Array<{ conversationId: string, muted?: boolean }> = []
     const platform = basePlatform([qqGroup('qq', 1)], {
-      async setConversationNotificationMask(_session, conversationId, mask) {
-        maskWrites.push({ conversationId, mask })
-        throw new Error('qqnt-bridge has no notification-mask route')
+      async updateConversationState(_session, conversationId, patch) {
+        writes.push({ conversationId, muted: patch.mute?.muted })
+        throw new Error('qqnt-bridge connection failed')
       },
     })
     const settings = await createSettings()
     const dialogs = await loadDialogs(platform, settings)
 
     const changed = await muteForever(dialogs, 'qq', MUTE_FOREVER)
-    expect(maskWrites).toEqual([{ conversationId: 'qq', mask: 4 }])
+    await dialogs.sync.flushSession(session)
+    expect(writes).toEqual([{ conversationId: 'qq', muted: true }])
     expect(changed.settings.muteUntil).toBe(MUTE_FOREVER)
     await expect(readSettings(dialogs, 'qq')).resolves.toMatchObject({ muteUntil: MUTE_FOREVER })
   })

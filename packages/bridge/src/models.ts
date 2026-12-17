@@ -9,6 +9,7 @@ import { defineDialogFolderModels } from './dialog-folders.js'
 import { defineDraftModels } from './draft-store.js'
 import { defineNotificationSettingsModels } from './notification-settings.js'
 import { defineScheduledMessageModels } from './scheduled-messages.js'
+import { defineSyncModels } from './sync-state-store.js'
 
 export interface AuthSessionRow {
   id: string
@@ -72,6 +73,8 @@ export interface IMConversationRow {
   selfPermissions: IMConversationPermissions | null
   metadata: JsonObject
   unreadCount: number
+  /** 手动标记未读状态（`messages.markDialogUnread`）。 */
+  unreadMark: boolean
   /** 上游报告的已读边界消息（本地消息行 ID）。缺少上游数据时保留旧值，避免把「已读到哪」退化成「一条都没读」。 */
   readInboxMaxMessageId: number | null
   updatedAt: Date
@@ -277,6 +280,7 @@ export interface BlockedPeerRow {
   id: number
   platformSessionId: string
   platformUserId: string
+  source: 'local' | 'platform'
   blockedAt: Date
 }
 
@@ -286,6 +290,12 @@ export interface DialogFilterRow {
   filterId: number
   sortOrder: number
   payload: JsonObject | null
+  platformFolderId: string | null
+  platformFolderTitle: string | null
+  readOnly: boolean
+  system: boolean
+  lastSyncedTitle: string | null
+  lastSyncedPeerIds: string[] | null
   updatedAt: Date
 }
 
@@ -320,8 +330,42 @@ export interface DialogFolderPeerRow {
   platformSessionId: string
   platformConversationId: string
   folderId: number
+  folderExplicit: boolean
   pinnedOrder: number | null
   updatedAt: Date
+}
+
+export interface ConversationSyncStateRow {
+  id: string
+  platformSessionId: string
+  platformConversationId: string
+  unarchivedMuted: boolean | null
+  pendingReadUpToSeq: string | null
+  readRevision: number
+  unreadMentionHint: number | null
+  unreadMentionSeqs: JsonValue | null
+  baseline: JsonObject
+  updatedAt: Date
+}
+
+export interface SyncOutboxRow {
+  id: string
+  platformSessionId: string
+  feature: string
+  entityKey: string
+  payload: JsonObject
+  revision: number
+  attempts: number
+  nextAttemptAt: number
+  lastError: string | null
+  updatedAt: Date
+}
+
+export interface SyncCheckpointRow {
+  id: string
+  platformSessionId: string
+  feature: string
+  syncedAt: Date
 }
 
 export interface ConversationMemberRow {
@@ -365,6 +409,9 @@ declare module '@cordisjs/plugin-database' {
     mtproto_conversation_member: ConversationMemberRow
     mtproto_scheduled_message: ScheduledMessageRow
     mtproto_scheduled_state: ScheduledMessageStateRow
+    mtproto_conversation_sync_state: ConversationSyncStateRow
+    mtproto_sync_outbox: SyncOutboxRow
+    mtproto_sync_checkpoint: SyncCheckpointRow
   }
 }
 
@@ -401,6 +448,7 @@ export function defineModels(ctx: Context): void {
     selfRole: { type: 'string', nullable: true }, selfPermissions: { type: 'json', nullable: true },
     metadata: 'json', updatedAt: 'timestamp',
     unreadCount: 'unsigned',
+    unreadMark: { type: 'boolean', initial: false },
     readInboxMaxMessageId: { type: 'unsigned', nullable: true },
   }, {
     primary: 'id', autoInc: true,
@@ -582,5 +630,6 @@ export function defineModels(ctx: Context): void {
   defineDialogFolderModels(ctx)
   defineConversationMemberModels(ctx)
   defineScheduledMessageModels(ctx)
+  defineSyncModels(ctx)
 }
 

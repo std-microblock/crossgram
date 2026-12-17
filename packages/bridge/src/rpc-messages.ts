@@ -88,6 +88,7 @@ const DIALOG_WITH_CONNECTION: ReadonlyArray<readonly [string, DialogMethod]> = [
   ['messages.editMessage', 'editMessage'],
   ['messages.forwardMessages', 'forwardMessages'],
   ['channels.readHistory', 'readChannelHistory'],
+  ['messages.readDiscussion', 'readDiscussion'],
 ]
 
 const DIALOG_MENTION_READ: ReadonlyArray<readonly [string, DialogMethod]> = [
@@ -175,6 +176,13 @@ export function registerRpcMessages(options: RegisterRpcMessagesOptions): void {
     await publishAccount(state, [await state.dialogs.reorderPinnedDialogs(req)], rpc)
     return boolTl()
   })
+  on('messages.markDialogUnread', async (state, req, rpc) => {
+    const update = await state.dialogs.markDialogUnread(req)
+    if (update) await publishAccount(state, [update], rpc)
+    return boolTl()
+  })
+  on('messages.getDialogUnreadMarks', async (state, req) =>
+    bareVector(await state.dialogs.getDialogUnreadMarks(req)))
   on('channels.deleteMessages', (state, req) => state.dialogs.deleteMessages(req, req.channel))
 
   const savePart = async (
@@ -245,7 +253,9 @@ export function registerRpcMessages(options: RegisterRpcMessagesOptions): void {
   })
 
   on('messages.updateDialogFilter', async (state, req, rpc) => {
-    await publishAccount(state, [await state.dialogs.updateDialogFilter(req)], rpc)
+    const extra: tl.RawUpdateDialogFilter[] = []
+    const primary = await state.dialogs.updateDialogFilter(req, (u) => extra.push(u))
+    await publishAccount(state, [...extra, primary], rpc)
     return boolTl()
   })
   on('messages.updateDialogFiltersOrder', async (state, req, rpc) => {
@@ -253,8 +263,9 @@ export function registerRpcMessages(options: RegisterRpcMessagesOptions): void {
     return boolTl()
   })
   on('folders.editPeerFolders', async (state, req, rpc) => {
-    const result = await state.dialogs.editPeerFolders(req)
-    await publishAccount(state, result.updates, rpc)
+    const result = await state.dialogs.editPeerFolders(req, excludeAuthKey(rpc))
+    const extra = result.updates.filter((u) => u._ !== 'updateFolderPeers')
+    if (extra.length) await publishAccount(state, extra, rpc)
     return result
   })
 }

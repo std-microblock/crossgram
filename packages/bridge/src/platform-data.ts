@@ -5,6 +5,7 @@ import type {
 } from './platform.js'
 import type { PlatformEventDeliveryOptions } from './platform-subscriptions.js'
 import { isLocalOnlyConversation } from './request-inbox.js'
+import type { SyncEngine } from './sync-engine.js'
 import { SingleFlight, profileMs } from './util/async.js'
 import { formatError, jsonContains, jsonEquals, paginate } from './util/json.js'
 
@@ -31,6 +32,8 @@ export class PlatformDataService {
       event: Extract<IMEvent, { type: 'message' | 'read' }>,
       options?: PlatformEventDeliveryOptions,
     ) => Promise<unknown>,
+    private readonly _sync?: SyncEngine,
+    private readonly _publishDialogStates = false,
   ) {}
 
   async getDialogs(query: IMPageQuery = {}): Promise<IMDialog[]> {
@@ -48,8 +51,8 @@ export class PlatformDataService {
     const stored = await this._store.readDialogs(
       this._session.platformSessionId, page.dialogs.map((d) => d.conversation.id),
     )
-    await this._persistAndReconcile(page.dialogs, stored)
-    return page
+    const filtered = await this._persistAndReconcile(page.dialogs, stored)
+    return { ...page, dialogs: filtered }
   }
 
   private async _loadDialogsPage(query: IMPageQuery): Promise<IMDialogPage> {
@@ -91,9 +94,9 @@ export class PlatformDataService {
     const persistedDialogs = await this._store.readDialogs(
       this._session.platformSessionId, upstreamDialogs.map((d) => d.conversation.id),
     )
-    await this._persistAndReconcile(upstreamDialogs, persistedDialogs)
+    const filtered = await this._persistAndReconcile(upstreamDialogs, persistedDialogs)
     const persisted = new Map(persistedDialogs.map((d) => [d.conversation.id, d]))
-    const dialogs = upstreamDialogs.map((dialog) => {
+    const dialogs = filtered.map((dialog) => {
       const prev = persisted.get(dialog.conversation.id)
       return {
         ...prev,
@@ -135,9 +138,14 @@ export class PlatformDataService {
     return dialogs
   }
 
-  private async _persistAndReconcile(upstream: readonly IMDialog[], stored: readonly IMDialog[]): Promise<void> {
+  private async _persistAndReconcile(upstream: readonly IMDialog[], stored: readonly IMDialog[]): Promise<IMDialog[]> {
     const persisted = new Map(stored.map((d) => [d.conversation.id, d]))
-    const changed = upstream.flatMap((d) => {
+    const snapshot = this._sync
+      ? await this._sync.filterDialogSnapshot(this._session, upstream, stored)
+      : undefined
+    const effective = snapshot ? snapshot.dialogs : [...upstream]
+    const readEventsById = new Map((snapshot?.readEvents ?? []).map((e) => [e.conversationId, e]))
+    const changed = effective.flatMap((d) => {
       const prev = persisted.get(d.conversation.id)
       if (!dialogNeedsPersistence(d, prev)) return []
       return [{
@@ -149,17 +157,24 @@ export class PlatformDataService {
       }]
     })
     if (changed.length) await this._store.ingestDialogs(this._session, changed)
-    for (const dialog of upstream) {
+    if (snapshot?.statePatches.length && this._sync) {
+      await this._sync.applyDialogStates(this._session, snapshot.statePatches, {
+        publish: this._publishDialogStates,
+        onlyPublishAfterBaseline: true,
+      })
+    }
+    for (const dialog of effective) {
       const prev = persisted.get(dialog.conversation.id)
       if (!prev) continue
       const hasNewer = Boolean(dialog.lastMessage && dialog.lastMessage.id !== prev.lastMessage?.id)
-      const becameRead = Boolean(prev.unreadCount > 0 && dialog.unreadCount === 0 && (dialog.lastMessage ?? prev.lastMessage))
+      const pendingRead = readEventsById.get(dialog.conversation.id)
+      const becameRead = Boolean(pendingRead || (!this._sync && prev.unreadCount > 0 && dialog.unreadCount === 0 && (dialog.lastMessage ?? prev.lastMessage)))
       if (!hasNewer && !becameRead) continue
       const id = dialog.conversation.id
       const revision = dialogRevision(dialog)
       if (this._reconcileRevisions.get(id) === revision) continue
       this._reconcileRevisions.set(id, revision)
-      const job = this._reconcileTail.catch(() => undefined).then(() => this._recoverDialogMessages(dialog, prev)).catch((error) => {
+      const job = this._reconcileTail.catch(() => undefined).then(() => this._recoverDialogMessages(dialog, prev, pendingRead)).catch((error) => {
         if (this._reconcileRevisions.get(id) === revision) this._reconcileRevisions.delete(id)
         this._onTrace?.('dialog background reconciliation failed conversation=%s error=%s', id, formatError(error, true))
       }).finally(() => {
@@ -168,9 +183,14 @@ export class PlatformDataService {
       this._reconcileJobs.set(id, job)
       this._reconcileTail = job
     }
+    return effective
   }
 
-  private async _recoverDialogMessages(dialog: IMDialog, stored: IMDialog): Promise<void> {
+  private async _recoverDialogMessages(
+    dialog: IMDialog,
+    stored: IMDialog,
+    pendingRead?: Extract<IMEvent, { type: 'read' }>,
+  ): Promise<void> {
     if (!this._publishRecovered) return
     const latest = dialog.lastMessage
     if (latest && latest.id !== stored.lastMessage?.id) {
@@ -195,7 +215,9 @@ export class PlatformDataService {
         }, { forceDelivery: true })
       }
     }
-    if (stored.unreadCount > 0 && dialog.unreadCount === 0) {
+    if (pendingRead) {
+      await this._publishRecovered(pendingRead)
+    } else if (!this._sync && stored.unreadCount > 0 && dialog.unreadCount === 0) {
       const boundary = latest ?? stored.lastMessage
       if (boundary) {
         await this._publishRecovered({

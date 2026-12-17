@@ -5,10 +5,11 @@ import type { ServerConnection } from '@mtproto-relay/mtproto'
 import type Long from 'long'
 import type { ConversationMemberStore } from './conversation-members.js'
 import type { DeleteResult, IngestResult, MessageStore, ReactionResult, ReadResult } from './message-store.js'
-import type { IMEvent, IMMessage, IMPlatform, IMRequestPage, PlatformSession, Unsubscribe } from './platform.js'
+import type { IMConversation, IMEvent, IMMessage, IMPlatform, IMRequestPage, PlatformSession, Unsubscribe } from './platform.js'
 import { PlatformDataService } from './platform-data.js'
 import { sessionFromRow, type PlatformLookup, type RecalledMessageMode } from './platform-service.js'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
+import type { SyncEngine } from './sync-engine.js'
 import { KeyedQueue, profileMs } from './util/async.js'
 import { formatError, paginate } from './util/json.js'
 
@@ -43,6 +44,8 @@ export interface PlatformSubscriptionOptions {
   onSessionDeactivated?: (session: PlatformSession, platform: IMPlatform) => void
   recalledMessageMode?: RecalledMessageMode
   conversationMembers?: ConversationMemberStore
+  sync?: SyncEngine
+  onConversationUpdated?: (platformSessionId: string, conversation: IMConversation) => void
 }
 
 interface Subscription {
@@ -153,6 +156,8 @@ export class PlatformSubscriptionManager {
       const data = new PlatformDataService(
         platform, session, this._store, this._options.onTrace,
         (event, options) => sub.closed ? Promise.resolve() : this._enqueueDirect(session, event, options),
+        this._options.sync,
+        true,
       )
       let afterId: string | undefined
       const visited = new Set<string | undefined>()
@@ -167,6 +172,9 @@ export class PlatformSubscriptionManager {
         if (!hasMore || lastId === afterId) break
         afterId = lastId
       }
+    }
+    if (!sub.closed && this._options.sync) {
+      await this._options.sync.reconcileSessionSnapshots(session)
     }
     if (!platform.getRequests || sub.closed) return
     await paginate<IMRequestPage>(
@@ -231,6 +239,22 @@ export class PlatformSubscriptionManager {
       this._options.onCommit?.(session, committed, delivery)
     if (event.type === 'conversation') {
       await this._store.upsertConversation(session, event.conversation)
+      this._options.onConversationUpdated?.(session.platformSessionId, event.conversation)
+    } else if (event.type === 'conversation-state') {
+      if (this._options.sync) {
+        await this._options.sync.applyInboundConversationState(session, event.conversationId, event.patch, event.conversation)
+      } else if (event.conversation) {
+        await this._store.upsertConversation(session, event.conversation)
+        this._options.onConversationUpdated?.(session.platformSessionId, event.conversation)
+      }
+    } else if (event.type === 'folders-snapshot') {
+      await this._options.sync?.applyInboundFoldersSnapshot(session, event.folders)
+    } else if (event.type === 'block') {
+      await this._options.sync?.applyInboundBlock(session, event.userId, event.blocked)
+    } else if (event.type === 'blocks-snapshot') {
+      await this._options.sync?.applyInboundBlocksSnapshot(session, event.userIds)
+    } else if (event.type === 'favorite-stickers-changed') {
+      await this._options.sync?.applyInboundFavoriteStickersChanged(session, event.packId)
     } else if (event.type === 'message') {
       const result = await this._store.ingest(session, event.conversation, event.message, {
         incrementUnread: event.delivery !== 'recovery',
@@ -300,9 +324,14 @@ export class PlatformSubscriptionManager {
         result: stored.message,
       }, event.delivery === 'recovery' ? { ...options, forceDelivery: true } : options)
     } else if (event.type === 'read') {
-      const result = await this._store.markRead(
-        session, event.conversationId, event.upToMessageId, { clearMentions: event.clearMentions },
-      )
+      const result = this._options.sync
+        ? (await this._options.sync.applyInboundRead(session, event, { isLocal: options?.deliveredViaRpc === true })).result
+        : await this._store.markRead(session, event.conversationId, event.upToMessageId, {
+            clearMentions: event.clearMentions,
+            clearUnreadMark: event.clearUnreadMark,
+            unreadCount: event.unreadCount,
+            nativeSequence: event.nativeSequence,
+          })
       if (result) return commit({ event, result })
     } else if (event.type === 'voice-call') {
       return commit({ event })
@@ -323,7 +352,12 @@ function platformEventSummary(event: IMEvent): string {
   }
   if (event.type === 'message-delete') return `type=message-delete conversation=${event.conversation.id} eventId=${event.eventId} messages=${event.messageIds.join(',')}`
   if (event.type === 'message-reactions') return `type=message-reactions conversation=${event.conversation.id} eventId=${event.eventId} message=${event.target.messageId} reactions=${event.context.reactions.length}`
-  if (event.type === 'read') return `type=read conversation=${event.conversationId} upToMessage=${event.upToMessageId}`
+  if (event.type === 'read') return `type=read conversation=${event.conversationId} upToMessage=${event.upToMessageId ?? 'none'} unread=${event.unreadCount ?? 'auto'}`
+  if (event.type === 'conversation-state') return `type=conversation-state conversation=${event.conversationId} keys=${Object.keys(event.patch).join(',')}`
+  if (event.type === 'folders-snapshot') return `type=folders-snapshot count=${event.folders.length}`
+  if (event.type === 'block') return `type=block user=${event.userId} blocked=${event.blocked}`
+  if (event.type === 'blocks-snapshot') return `type=blocks-snapshot count=${event.userIds.length}`
+  if (event.type === 'favorite-stickers-changed') return `type=favorite-stickers-changed pack=${event.packId ?? ''}`
   if (event.type === 'voice-call') return `type=voice-call signal=${event.signal} media=${event.media} conversation=${event.conversation.id}`
   if (event.type === 'voice-transcript') return `type=voice-transcript conversation=${event.conversation.id} message=${event.messageId}`
   if (event.type === 'request') return `type=request request=${event.request.id} kind=${event.request.kind}`

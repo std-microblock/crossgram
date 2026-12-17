@@ -94,7 +94,7 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
   readonly platformKind = 'discord'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    readState: { markRead: true, events: true },
+    sync: { readState: { read: true, write: true, events: true } },
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 2_000, maxMedia: 10 },
     conversations: { groups: true, channels: true, subchannels: true },
     members: { list: true, administrators: true, permissions: true },

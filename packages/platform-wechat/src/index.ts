@@ -1,12 +1,12 @@
 import type { Context, Logger } from 'cordis'
 import z from 'schemastery'
 import {
-  BoundedMap, formatError, IMMessageSendRejectedError, isPlainObject, KeyedQueue, mapConcurrent,
+  BoundedMap, createSyncConfigSchema, formatError, IMMessageSendRejectedError, isPlainObject, KeyedQueue, mapConcurrent,
   resolvePlatformPluginId, slicePage, toUnixSeconds, unixNow,
   type IMConversation, type IMConversationMemberPage, type IMConversationPermissions, type IMConversationRef,
   type IMDialogPage, type IMEvent, type IMMessage, type IMMessageInput, type IMPageQuery, type IMPlatform,
   type IMPlatformAccount, type IMTransferOptions, type IMUser, type PlatformCapabilities, type PlatformSession,
-  type Unsubscribe,
+  type SyncConfig, type Unsubscribe,
 } from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
@@ -42,6 +42,7 @@ export interface Config {
   requestTimeoutMs?: number
   maxCallbackBytes?: number
   maxCallbackConnections?: number
+  sync?: Partial<SyncConfig>
   /** Test-only HTTP transport injection. */
   fetch?: typeof globalThis.fetch
 }
@@ -52,6 +53,7 @@ export const Config = z.object({
   requestTimeoutMs: z.natural().min(1).max(300_000).default(DEFAULTS.requestTimeoutMs),
   maxCallbackBytes: z.natural().min(1).max(16 * 1024 * 1024).default(DEFAULTS.maxCallbackBytes),
   maxCallbackConnections: z.natural().min(1).max(1_024).default(DEFAULTS.maxCallbackConnections),
+  sync: createSyncConfigSchema(),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-wechat'
@@ -62,7 +64,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.effect(() => {
     const platform = new ComWeChatPlatform(config, ctx.logger('platform-wechat'))
     try {
-      const unregister = ctx.imPlatform.register(platform, id)
+      const unregister = ctx.imPlatform.register(platform, id, { sync: config.sync })
       return async () => { try { await unregister() } finally { await platform.stop() } }
     } catch (error) {
       void platform.stop().catch(() => {})
@@ -75,7 +77,7 @@ export class ComWeChatPlatform implements IMPlatform {
   readonly platformKind = 'wechat'
   readonly capabilities: PlatformCapabilities = {
     history: false,
-    readState: { markRead: false, events: false },
+    sync: { readState: { read: false, write: false, events: false } },
     send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
     conversations: { groups: true, channels: false, subchannels: false },
     members: { list: true, administrators: false, permissions: false },

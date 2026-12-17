@@ -1467,16 +1467,23 @@ describe('bridge login e2e', () => {
       platformKind: 'qq',
       capabilities: {
         history: true,
+        sync: {
+          mute: { read: true, write: true, group: true },
+          archive: { read: true, write: true, group: true, couplesArchiveWithMute: true },
+        },
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: false, subchannels: false },
       },
       async getAccount() { return { credentials: {}, user: { id: 'self', firstName: 'Archive test', metadata: { qq: '123456789' } } } },
-      resolveNotificationPolicy: (c) => c.kind === 'group' && c.metadata?.qqGroupMsgMask === 2
-        ? { muteUntil: 0x7fffffff, folderId: 1 }
-        : undefined,
       async subscribe() { return () => {} },
       async getDialogs(_session, query) {
-        return { dialogs: query?.afterId ? [] : [{ conversation, unreadCount: 2, lastMessage: message }], total: 1 }
+        return {
+          dialogs: query?.afterId ? [] : [{
+            conversation, unreadCount: 2, lastMessage: message,
+            state: { archived: true, mute: { muted: true } },
+          }],
+          total: 1,
+        }
       },
       async getHistory() { return { messages: [message] } },
       async getUser(_session, id) { return { id, firstName: 'Archive test' } },
@@ -4001,14 +4008,14 @@ describe('bridge login e2e', () => {
     }
     let virtualMemberCalls = 0
     let virtualReactionCalls = 0
-    const readTargets: Array<{ conversationId: string, messageId: string }> = []
+    const readTargets: bridge.IMReadTarget[] = []
     let handler: ((event: bridge.IMEvent) => void | Promise<void>) | undefined
     const historyCalls: string[] = []
     const bundleLoads: string[] = []
     const platform: bridge.IMPlatform = {
       capabilities: {
         history: true,
-        readState: { markRead: true, events: false },
+        sync: { readState: { read: true, write: true, events: false } },
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: false, subchannels: false },
         members: { list: true, administrators: true, permissions: true },
@@ -5594,12 +5601,12 @@ describe('bridge login e2e', () => {
       },
     }
     const unread = new Set([direct.id, group.id])
-    const readTargets: Array<{ conversationId: string, messageId: string }> = []
+    const readTargets: bridge.IMReadTarget[] = []
     const readReleases: Array<ReturnType<typeof Promise.withResolvers<void>>> = []
     const platform: bridge.IMPlatform = {
       capabilities: {
         history: true,
-        readState: { markRead: true, events: true },
+        sync: { readState: { read: true, write: true, events: true } },
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: true, subchannels: false },
       },

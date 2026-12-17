@@ -67,7 +67,7 @@ class LinkPlatform implements IMPlatform {
 
   readonly capabilities = {
     history: true,
-    readState: { markRead: true, events: false },
+    sync: { readState: { read: true, write: true, events: false } },
     send: { text: true, images: false, files: false, mixed: false, maxTextLength: 4096, maxMedia: 0 },
     conversations: { groups: false, channels: false, subchannels: false },
   }

@@ -32,6 +32,11 @@ const UNSUPPORTED_BUILTIN_SETS = new Set([
 ])
 const INSTALL_KEYS = ['platformSessionId', 'providerId', 'providerPackId'] as const
 
+export interface StickerRpcOptions {
+  isFavoriteSyncEnabled?: () => boolean
+  onFavoritesChanged?: (info: { providerId?: string, packId?: string, asPack: boolean }) => void | Promise<void>
+}
+
 export class StickerRpc {
   private readonly _documents = new BoundedMap<number, ResolvedSticker>(STICKER_DOCUMENT_CACHE_LIMIT)
   private readonly _sets = new BoundedMap<number, { providerId: string, packId: string }>(STICKER_CACHE_LIMIT)
@@ -45,8 +50,13 @@ export class StickerRpc {
     private readonly _session: PlatformSession,
     private readonly _dcId = 1,
     providerCacheTtlMs = STICKER_PROVIDER_CACHE_TTL_MS,
+    private readonly _options: StickerRpcOptions = {},
   ) {
     this._providerCache = new TtlCache(providerCacheTtlMs, STICKER_CACHE_LIMIT)
+  }
+
+  clearCache(): void {
+    this._providerCache.clear()
   }
 
   async getAllStickers(req: tl.messages.RawGetAllStickersRequest): Promise<tl.messages.TypeAllStickers> {
@@ -143,14 +153,16 @@ export class StickerRpc {
   }
 
   async getFavedStickers(req: tl.messages.RawGetFavedStickersRequest): Promise<tl.messages.TypeFavedStickers> {
-    if (this._platform.capabilities.favoriteStickersAsPack === true) {
+    const syncEnabled = this._favoriteSyncEnabled()
+    if (this._useFavoritesPack()) {
       // 原生收藏已作为独立贴纸包暴露，不再重复塞入 Telegram 收藏栏。
       const hash = Long.fromNumber(catalogHash([]))
       return hashMatches(req.hash, hash) ? { _: 'messages.favedStickersNotModified' } : { _: 'messages.favedStickers', hash, packs: [], stickers: [] }
     }
     const rows = await this._database.select('mtproto_sticker_favorite', { platformSessionId: this._session.platformSessionId })
       .orderBy('createdAt', 'desc').limit(200).execute()
-    const resolved = uniqueBy([...(await this._resolveRows(rows)).map((item) => item.resolved), ...await this._providerSavedStickers()], stickerKey)
+    const providerSaved = syncEnabled ? await this._providerSavedStickers() : []
+    const resolved = uniqueBy([...(await this._resolveRows(rows)).map((item) => item.resolved), ...providerSaved], stickerKey)
     for (const item of resolved) this._documents.set(stickerDocumentId(item.providerId, item.sticker.stickerId), item)
     const hash = Long.fromNumber(catalogHash(resolved.map((item) => `${item.providerId}:${item.sticker.stickerId}:${item.sticker.version ?? 0}`)))
     if (hashMatches(req.hash, hash)) return { _: 'messages.favedStickersNotModified' }
@@ -164,17 +176,23 @@ export class StickerRpc {
   async faveSticker(req: tl.messages.RawFaveStickerRequest): Promise<BareBool> {
     const resolved = await this._resolveInputDocument(req.id)
     const isNative = this._providerBelongsToCurrentAccount(resolved.provider)
-    if (this._platform.capabilities.favoriteStickersAsPack === true) {
+    const syncEnabled = this._favoriteSyncEnabled()
+    if (this._useFavoritesPack()) {
       if (!isNative || !resolved.provider.setSavedSticker) throw new RpcError(400, 'STICKER_FAVORITES_UNSUPPORTED')
       await resolved.provider.setSavedSticker(this._context(), resolved.sticker, !req.unfave)
       this._providerCache.clear()
+      await this._options.onFavoritesChanged?.({
+        providerId: resolved.providerId,
+        asPack: true,
+      })
       return boolTl()
     }
-    if (isNative) await resolved.provider.setSavedSticker?.(this._context(), resolved.sticker, !req.unfave)
+    if (isNative && syncEnabled) await resolved.provider.setSavedSticker?.(this._context(), resolved.sticker, !req.unfave)
     this._providerCache.clear()
     const query = { platformSessionId: this._session.platformSessionId, providerId: resolved.providerId, providerStickerId: resolved.sticker.stickerId }
     if (req.unfave) await this._database.remove('mtproto_sticker_favorite', query)
     else await this._database.upsert('mtproto_sticker_favorite', [{ ...query, createdAt: new Date() }], ['platformSessionId', 'providerId', 'providerStickerId'])
+    await this._options.onFavoritesChanged?.({ asPack: false })
     return boolTl()
   }
 
@@ -470,7 +488,11 @@ export class StickerRpc {
     }
   }
 
-  private _isAutomatic = (provider: IMStickerProvider, pack: IMStickerPackSummary) => isAutomaticallyAssociated(provider, pack, this._session.platformId)
+  private _favoriteSyncEnabled = (): boolean => this._options.isFavoriteSyncEnabled?.() ?? true
+  private _useFavoritesPack = (): boolean => this._platform.capabilities.favoriteStickersAsPack === true && this._favoriteSyncEnabled()
+  private _isAutomatic = (provider: IMStickerProvider, pack: IMStickerPackSummary) =>
+    !(this._platform.capabilities.favoriteStickersAsPack === true && !this._favoriteSyncEnabled())
+    && isAutomaticallyAssociated(provider, pack, this._session.platformId)
   private _isVisible(provider: IMStickerProvider, pack: IMStickerPackSummary, installed: ReadonlyMap<string, StickerSetInstallRow>): boolean {
     if (this._isAutomatic(provider, pack)) return true
     const row = installed.get(packKey(pack.providerId, pack.packId))

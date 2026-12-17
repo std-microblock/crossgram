@@ -133,8 +133,13 @@ export async function setPeerBlocked(state: RpcState, req: tl.contacts.RawBlockR
   await state.hydratePeers()
   const platformUserId = req.id._ === 'inputPeerUser' ? state.index.tlToUser.get(req.id.userId) : undefined
   if (!platformUserId || platformUserId === state.session.userId) throw new RpcError(400, 'USER_ID_INVALID')
+  if (state.sync) {
+    const change = blocked ? await store.block(state.sid, platformUserId, 'local') : await store.unblock(state.sid, platformUserId)
+    if (change.changed) await state.sync.onLocalBlockUpdated(state.session, platformUserId, blocked)
+    return { ...change, userId: state.userId(platformUserId) }
+  }
   await state.platform.blockUser?.(state.session, platformUserId, blocked)
-  const change = blocked ? await store.block(state.sid, platformUserId) : await store.unblock(state.sid, platformUserId)
+  const change = blocked ? await store.block(state.sid, platformUserId, 'local') : await store.unblock(state.sid, platformUserId)
   return { ...change, userId: state.userId(platformUserId) }
 }
 
@@ -210,14 +215,31 @@ export async function getPeerSettings(state: RpcState, req: tl.messages.RawGetPe
 
 export async function getFullChannel(state: RpcState, req: tl.channels.RawGetFullChannelRequest): Promise<tl.messages.RawChatFull> {
   const conv = state.resolveChannel(req.channel)
-  const [pts, reactionContext, notifySettings] = await Promise.all([
-    state.channelPts(conv), state.platform.getAvailableReactions?.(state.session, { conversationId: conv.id }), peerNotifySettings(state, conv.id),
+  const [pts, reactionContext, notifySettings, dialogRows, folderState] = await Promise.all([
+    state.channelPts(conv),
+    state.platform.getAvailableReactions?.(state.session, { conversationId: conv.id }),
+    peerNotifySettings(state, conv.id),
+    state.store.readDialogs(state.sid, [conv.id]),
+    state.options.dialogFolders?.getPeerFolder(state.sid, conv.id),
   ])
+  const dialog = dialogRows[0]
+  const unreadCount = dialog?.unreadCount ?? 0
+  const topProjected = dialog?.lastMessage
+    ? await state.store.findProjectedByPlatformId(state.sid, conv.id, dialog.lastMessage.id)
+    : undefined
+  const topMsgId = topProjected ? Math.max(...topProjected.parts.map((p) => p.tlMessageId)) : 0
+  let readInboxMaxId = unreadCount > 0 ? 0 : topMsgId
+  if (unreadCount > 0 && dialog?.readInboxMaxMessage) {
+    const boundary = await state.store.findProjectedByPlatformId(state.sid, conv.id, dialog.readInboxMaxMessage.id)
+    readInboxMaxId = boundary ? Math.max(...boundary.parts.map((p) => p.tlMessageId)) : 0
+  }
+  const folderId = folderState?.folderId === 1 ? 1 : undefined
   return {
     _: 'messages.chatFull', chats: [state.makeChat(conv)], users: [state.makeSelfUser()],
     fullChat: {
       _: 'channelFull', id: state.peerId(conv.id), about: '', canViewParticipants: true,
-      participantsCount: Number(conv.metadata?.participantsCount ?? 0), readInboxMaxId: 0, readOutboxMaxId: 0, unreadCount: 0,
+      participantsCount: Number(conv.metadata?.participantsCount ?? 0), readInboxMaxId, readOutboxMaxId: topMsgId, unreadCount,
+      ...(folderId !== undefined ? { folderId } : {}),
       chatPhoto: { _: 'photoEmpty', id: Long.ZERO }, notifySettings, botInfo: [], pts,
       availableReactions: state.reactions?.chatReactions(conv.id, reactionContext),
     },

@@ -134,7 +134,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
   readonly platformKind = 'qq'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    readState: { markRead: true, events: true },
+    sync: { readState: { read: true, write: true, events: true } },
     sequenceHistory: 'group',
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 20_000, maxMedia: 9 },
     conversations: { groups: true, channels: false, subchannels: false },

@@ -227,6 +227,24 @@ export class DatabaseUpdateStore extends UpdateStore {
     return rows.reverse().map(decodeRow)
   }
 
+  /** 游标 `date` 之后不推进账号 `pts` 的账号级状态更新（复用 `(platformSessionId, ptsCount, date, seq, messageId)` 索引）。 */
+  async getPtslessAccountUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]> {
+    const capped = capLimit(limit)
+    if (!capped) return []
+    const rows = await this._database.select('mtproto_update_delivery', {
+      platformSessionId,
+      ptsCount: 0,
+      date: { $gte: date },
+      scope: 'account',
+      payload: { $exists: true },
+    }).orderBy('seq', 'desc').orderBy('messageId', 'desc').limit(capped).execute()
+    return rows.reverse().map(decodeRow)
+  }
+
   async prune(platformSessionId: string, scope: string): Promise<void> {
     const key = scopeKey(platformSessionId, scope)
     const epoch = this._invalidateEpoch

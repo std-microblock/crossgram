@@ -10,7 +10,8 @@ export interface BlockedPeerChange { changed: boolean, row?: BlockedPeerRow }
 
 export function defineBlockedPeerModels(ctx: Context): void {
   ctx.model.extend('mtproto_blocked_peer', {
-    id: 'unsigned', platformSessionId: 'string', platformUserId: 'text', blockedAt: 'timestamp',
+    id: 'unsigned', platformSessionId: 'string', platformUserId: 'text',
+    source: { type: 'string', initial: 'local' }, blockedAt: 'timestamp',
   }, { primary: 'id', autoInc: true, unique: [['platformSessionId', 'platformUserId']], indexes: [['platformSessionId', 'blockedAt']] })
 }
 
@@ -29,10 +30,18 @@ export class BlockedPeerStore {
     })
   }
 
-  async block(platformSessionId: string, platformUserId: string): Promise<BlockedPeerChange> {
+  async block(platformSessionId: string, platformUserId: string, source: 'local' | 'platform' = 'local'): Promise<BlockedPeerChange> {
     const blocked = await this.ensureLoaded(platformSessionId)
-    if (blocked.has(platformUserId)) return { changed: false, row: await this._find(platformSessionId, platformUserId) }
-    await this._db.upsert('mtproto_blocked_peer', [{ platformSessionId, platformUserId, blockedAt: new Date() }], ['platformSessionId', 'platformUserId'])
+    if (blocked.has(platformUserId)) {
+      const existing = await this._find(platformSessionId, platformUserId)
+      if (existing && source === 'platform' && existing.source !== 'platform') {
+        await this._db.set('mtproto_blocked_peer', { id: existing.id }, { source })
+        return { changed: false, row: { ...existing, source } }
+      }
+      return { changed: false, row: existing }
+    }
+    const row = { platformSessionId, platformUserId, source, blockedAt: new Date() }
+    await this._db.upsert('mtproto_blocked_peer', [row], ['platformSessionId', 'platformUserId'])
     blocked.add(platformUserId)
     return { changed: true, row: await this._find(platformSessionId, platformUserId) }
   }

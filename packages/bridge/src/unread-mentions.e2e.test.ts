@@ -481,7 +481,7 @@ describe('unread mention navigation RPC e2e', () => {
     const platform: IMPlatform = {
       capabilities: {
         history: true,
-        readState: { markRead: true, events: true },
+        sync: { readState: { read: true, write: true, events: true } },
         send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
         conversations: { groups: true, channels: true, subchannels: false },
       },

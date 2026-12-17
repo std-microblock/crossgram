@@ -27,6 +27,7 @@ import type { ScheduledMessageStore } from '../scheduled-messages.js'
 import type { SendEchoes } from '../send-echoes.js'
 import type { SpeechTranscriptionInput, SpeechTranscriptionResult } from '../speech.js'
 import type { StickerRpc } from '../sticker-rpc.js'
+import type { SyncEngine } from '../sync-engine.js'
 import { makeUser } from '../synthetic.js'
 import type { SystemPeerService } from '../system-peer.js'
 import type { UploadManager } from '../upload-manager.js'
@@ -83,6 +84,13 @@ export interface DialogRpcOptions {
   sharedState?: SessionIndex
   transcribeSpeech?: SpeechTranscriber
   calendarUtcOffsetSeconds?: number
+  sync?: SyncEngine
+  publishFolderPeers?: (
+    session: PlatformSession,
+    folderPeers: tl.RawFolderPeer[],
+    ptsCount: number,
+    options?: { excludeAuthKeyId?: string, deliveredViaRpc?: boolean, date?: number },
+  ) => Promise<tl.RawUpdates>
 }
 
 /** 同一 `platformSessionId` 下多设备（`authKeyId`）可共享的有界 peer/user/message 索引与会话缓存。 */
@@ -262,8 +270,8 @@ export class RpcState {
     this.index = options.sharedState ?? new SessionIndex()
     this.dcId = options.dcId ?? 1
     this.cardThumbnails = options.cardThumbnails ?? new CardThumbnailCache()
-    const { onTrace, onLocalEvent } = options
-    this.data = new PlatformDataService(platform, session, store, onTrace, onLocalEvent ? (e, o) => onLocalEvent(session, e, o) : undefined)
+    const { onTrace, onLocalEvent, sync } = options
+    this.data = new PlatformDataService(platform, session, store, onTrace, onLocalEvent ? (e, o) => onLocalEvent(session, e, o) : undefined, sync)
   }
 
   get sid() { return this.session.platformSessionId }
@@ -272,6 +280,7 @@ export class RpcState {
   get systemPeers() { return this.options.systemPeers }
   get reactions() { return this.options.reactions }
   get stickers() { return this.options.stickers }
+  get sync() { return this.options.sync }
 
   async hydrateUsers(): Promise<void> {
     if (this.index.selfId) return

@@ -22,6 +22,7 @@ import { DialogRpc, SessionIndex } from './rpc/index.js'
 import type { ScheduledMessageStore } from './scheduled-messages.js'
 import type { SendEchoes } from './send-echoes.js'
 import type { StickerRpc } from './sticker-rpc.js'
+import type { SyncEngine } from './sync-engine.js'
 import type { SystemPeerService } from './system-peer.js'
 import type { UploadManager } from './upload-manager.js'
 import { SingleFlight } from './util/async.js'
@@ -49,6 +50,7 @@ export type BridgeSessionResolver = (
 
 export interface ManagedBridgeSessionResolver extends BridgeSessionResolver {
   buildState(identity: BridgeSessionIdentity): Promise<BridgeSessionState>
+  updateConversationCache(platformSessionId: string, conversation: import('./platform.js').IMConversation): void
   releaseSession(platformSessionId: string): void
   clear(): void
 }
@@ -89,6 +91,13 @@ export interface SessionResolverOptions {
   linkPreviews?: LinkPreviewService
   cardThumbnails?: CardThumbnailCache
   calendarUtcOffsetSeconds?: number
+  sync?: SyncEngine
+  publishFolderPeers?: (
+    session: PlatformSession,
+    folderPeers: tl.RawFolderPeer[],
+    ptsCount: number,
+    options?: { excludeAuthKeyId?: string, deliveredViaRpc?: boolean, date?: number },
+  ) => Promise<tl.RawUpdates>
   /** Shared per-`platformSessionId` ID index map (defaults to an internal map). */
   sharedStates?: Map<string, SessionIndex>
 }
@@ -181,7 +190,7 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
     notificationSettings, blockedPeers, dialogFolders, subscriptions, uploads, systemPeers,
     onDraftUpdate, onTransferProgress, dcId = 1, historyTrace, onAuthorizedSession,
     sendEchoes, scheduled, onScheduledChange, conversationMembers, linkPreviews,
-    cardThumbnails, calendarUtcOffsetSeconds,
+    cardThumbnails, calendarUtcOffsetSeconds, sync, publishFolderPeers,
   } = options
   const generation = options.generation ?? {}
   const projection = options.messageProjection ?? new MessageProjectionPipeline(ctx)
@@ -256,6 +265,8 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
       cardThumbnails,
       sharedState: sharedStateFor(session.platformSessionId),
       calendarUtcOffsetSeconds,
+      sync,
+      publishFolderPeers,
       transcribeSpeech: (input) => Promise.resolve(
         ctx.waterfall(ctx, 'bridge/speech/transcribe', input, () => undefined),
       ),
@@ -297,6 +308,10 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
     },
     {
       buildState: (identity: BridgeSessionIdentity) => makeState(identity),
+      updateConversationCache: (platformSessionId: string, conversation: import('./platform.js').IMConversation) => {
+        const index = sharedStates.get(platformSessionId)
+        if (index) index.conversations.set(conversation.id, conversation)
+      },
       releaseSession: (platformSessionId: string) => { sharedStates.delete(platformSessionId) },
       clear: () => { sharedStates.clear() },
     },

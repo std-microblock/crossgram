@@ -61,7 +61,7 @@ export class MatrixPlatform implements IMPlatform<MatrixMediaLocator> {
   readonly platformKind = 'matrix'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    readState: { markRead: true, events: true },
+    sync: { readState: { read: true, write: true, events: true } },
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 60_000, maxMedia: 10 },
     conversations: { groups: true, channels: true, subchannels: false },
     members: { list: true, administrators: true, permissions: true },

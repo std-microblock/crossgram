@@ -38,12 +38,14 @@ export class DialogRpc {
   getPeerDialogs(req: tl.messages.RawGetPeerDialogsRequest) { return this._run((s) => dialogs.getPeerDialogs(s, req)) }
   channelDifferenceTooLong(channelId: number, latestPts?: number) { return dialogs.channelDifferenceTooLong(this.state, channelId, latestPts) }
   getDialogFilters() { return this._run(dialogs.getDialogFilters) }
-  updateDialogFilter(req: tl.messages.RawUpdateDialogFilterRequest) { return dialogs.updateDialogFilter(this.state, req) }
+  updateDialogFilter(req: tl.messages.RawUpdateDialogFilterRequest, onExtraUpdate?: (update: tl.RawUpdateDialogFilter) => void) { return dialogs.updateDialogFilter(this.state, req, onExtraUpdate) }
   updateDialogFiltersOrder(req: tl.messages.RawUpdateDialogFiltersOrderRequest) { return dialogs.updateDialogFiltersOrder(this.state, req) }
-  editPeerFolders(req: tl.folders.RawEditPeerFoldersRequest) { return dialogs.editPeerFolders(this.state, req) }
+  editPeerFolders(req: tl.folders.RawEditPeerFoldersRequest, excludeAuthKeyId?: string) { return dialogs.editPeerFolders(this.state, req, excludeAuthKeyId) }
   getPinnedDialogs(folderId = 0) { return this._run((s) => dialogs.getPinnedDialogs(s, folderId)) }
   toggleDialogPin(req: tl.messages.RawToggleDialogPinRequest) { return dialogs.toggleDialogPin(this.state, req) }
   reorderPinnedDialogs(req: tl.messages.RawReorderPinnedDialogsRequest) { return dialogs.reorderPinnedDialogs(this.state, req) }
+  markDialogUnread(req: tl.messages.RawMarkDialogUnreadRequest) { return dialogs.markDialogUnread(this.state, req) }
+  getDialogUnreadMarks(req?: tl.messages.RawGetDialogUnreadMarksRequest) { return this._run((s) => dialogs.getDialogUnreadMarks(s, req)) }
 
   saveDraft(req: tl.messages.RawSaveDraftRequest) { return drafts.saveDraft(this.state, req) }
   getAllDrafts() { return this._run(drafts.getAllDrafts) }
@@ -61,6 +63,7 @@ export class DialogRpc {
   readHistory(req: tl.messages.RawReadHistoryRequest, excludeConnection?: ServerConnection) { return this._run((s) => history.readHistory(s, req, excludeConnection)) }
   readMessageContents(req: tl.messages.RawReadMessageContentsRequest, excludeConnection?: ServerConnection, publish?: MentionReadPublisher) { return this._run((s) => history.readMessageContents(s, req, excludeConnection, publish)) }
   readChannelHistory(req: tl.channels.RawReadHistoryRequest, excludeConnection?: ServerConnection) { return this._run((s) => history.readChannelHistory(s, req, excludeConnection)) }
+  readDiscussion(req: tl.messages.RawReadDiscussionRequest, excludeConnection?: ServerConnection) { return this._run((s) => history.readDiscussion(s, req, excludeConnection)) }
   readChannelMessageContents(req: tl.channels.RawReadMessageContentsRequest, excludeConnection?: ServerConnection, publish?: MentionReadPublisher) { return this._run((s) => history.readChannelMessageContents(s, req, excludeConnection, publish)) }
   getReplies(req: tl.messages.RawGetRepliesRequest) { return this._run((s) => history.getReplies(s, req)) }
 

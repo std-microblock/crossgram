@@ -1018,9 +1018,55 @@ describe('StickerRpc', () => {
       expect.objectContaining({ providerStickerId: canonical.stickerId }),
     ], expect.anything())
   })
+
+  it('keeps favorites local when favoriteStickers sync is disabled and notifies when enabled', async () => {
+    const events: Array<{ providerId?: string, packId?: string, asPack: boolean }> = []
+    let syncEnabled = false
+    const { rpc, provider, sticker, database, query } = stickerHarness(5 * 60_000, {
+      isFavoriteSyncEnabled: () => syncEnabled,
+      onFavoritesChanged: (info) => { events.push(info) },
+    })
+    vi.mocked(provider.listPacks).mockResolvedValue({
+      packs: [{
+        providerId: 'qq:stickers', packId: 'qq-favorites', title: 'QQ 收藏表情', count: 1,
+        automaticAssociation: 'provider-account',
+      }],
+    })
+    database.get.mockResolvedValue([] as never)
+    const media = rpc.makeMessageMedia(sticker)
+    if (!media.document || media.document._ !== 'document') throw new Error('expected document')
+    const input = {
+      _: 'inputDocument' as const,
+      id: media.document.id, accessHash: media.document.accessHash, fileReference: media.document.fileReference,
+    }
+
+    // Disabled: hides auto-associated favorite pack and writes only to local table
+    const hiddenAll = await rpc.getAllStickers({ _: 'messages.getAllStickers', hash: Long.ZERO })
+    expect(hiddenAll).toMatchObject({ _: 'messages.allStickers', sets: [] })
+    await rpc.faveSticker({ _: 'messages.faveSticker', id: input, unfave: false })
+    expect(provider.setSavedSticker).not.toHaveBeenCalled()
+    expect(database.upsert).toHaveBeenCalledWith('mtproto_sticker_favorite', [
+      expect.objectContaining({ providerStickerId: sticker.stickerId }),
+    ], ['platformSessionId', 'providerId', 'providerStickerId'])
+    expect(events).toEqual([{ asPack: false }])
+
+    query.execute.mockResolvedValue([{ providerId: sticker.providerId, providerStickerId: sticker.stickerId }] as never)
+    const localFaved = await rpc.getFavedStickers({ _: 'messages.getFavedStickers', hash: Long.ZERO })
+    expect(localFaved).toMatchObject({ _: 'messages.favedStickers', stickers: [expect.objectContaining({ _: 'document' })] })
+    expect(provider.listSavedStickers).not.toHaveBeenCalled()
+
+    // Enabled: routes to provider pack and announces asPack without leaking market packId
+    syncEnabled = true
+    rpc.clearCache()
+    const visibleAll = await rpc.getAllStickers({ _: 'messages.getAllStickers', hash: Long.ZERO })
+    expect(visibleAll).toMatchObject({ _: 'messages.allStickers', sets: [{ title: 'QQ 收藏表情' }] })
+    await rpc.faveSticker({ _: 'messages.faveSticker', id: input, unfave: false })
+    expect(provider.setSavedSticker).toHaveBeenCalledTimes(1)
+    expect(events.at(-1)).toEqual({ providerId: 'qq:stickers', asPack: true })
+  })
 })
 
-function stickerHarness(cacheTtlMs = 5 * 60_000) {
+function stickerHarness(cacheTtlMs = 5 * 60_000, options: import('./sticker-rpc.js').StickerRpcOptions = {}) {
   const sticker: IMSticker = {
     providerId: 'qq:stickers', stickerId: 'market:11690:wave', packId: '11690',
     title: 'Wave', format: 'static', mimeType: 'image/png', size: 321, version: 3,
@@ -1073,6 +1119,7 @@ function stickerHarness(cacheTtlMs = 5 * 60_000) {
     { platformId: 'qq', platformSessionId: 'session' } as PlatformSession,
     1,
     cacheTtlMs,
+    options,
   )
   return { rpc, provider, sticker, query, database, touch: () => { revision++ } }
 }

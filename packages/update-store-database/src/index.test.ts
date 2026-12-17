@@ -197,6 +197,22 @@ describe('UpdateStore', () => {
     expect((await store.getPtslessChannelUpdatesSince('a', 100, 2)).map((row) => row.eventKey))
       .toEqual(['ch10-mention-read', 'ch11-read'])
     expect(await store.getPtslessChannelUpdatesSince('a', 100, 0)).toEqual([])
+
+    await write('acct-pts-msg', 'account', 2, 1, 43, 105)
+    await write('acct-ptsless-2', 'account', 2, 0, 44, 105)
+    await write('acct-ptsless-3', 'account', 2, 0, 45, 106)
+    await store.create({
+      eventKey: 'acct-pending', platformSessionId: 'a', scope: 'account',
+      pts: 2, ptsCount: 0, seq: 46, date: 107, published: false, claimedAt: null, payload: null,
+    })
+
+    expect((await store.getPtslessAccountUpdatesSince('a', 100, 10)).map((row) => row.eventKey))
+      .toEqual(['acct-ptsless', 'acct-ptsless-2', 'acct-ptsless-3'])
+    expect((await store.getPtslessAccountUpdatesSince('a', 105, 10)).map((row) => row.eventKey))
+      .toEqual(['acct-ptsless-2', 'acct-ptsless-3'])
+    expect((await store.getPtslessAccountUpdatesSince('a', 100, 2)).map((row) => row.eventKey))
+      .toEqual(['acct-ptsless-2', 'acct-ptsless-3'])
+    expect(await store.getPtslessAccountUpdatesSince('a', 100, 0)).toEqual([])
   })
 
   it('drops deliveries past the age cap and keeps the ones inside it', async () => {

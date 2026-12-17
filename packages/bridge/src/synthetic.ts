@@ -51,7 +51,24 @@ export function makeConfig(
 }
 
 export function makeAppConfig(): tl.help.RawAppConfig {
-  return { _: 'help.appConfig', hash: 0, config: { _: 'jsonObject', value: [] } }
+  const num = (key: string, value: number): tl.RawJsonObjectValue => ({
+    _: 'jsonObjectValue', key, value: { _: 'jsonNumber', value },
+  })
+  return {
+    _: 'help.appConfig',
+    hash: 0,
+    config: {
+      _: 'jsonObject',
+      value: [
+        num('dialog_filters_limit_default', 50),
+        num('dialog_filters_limit_premium', 50),
+        num('dialog_filters_chats_limit_default', 1000),
+        num('dialog_filters_chats_limit_premium', 1000),
+        num('dialogs_pinned_limit_default', 50),
+        num('dialogs_pinned_limit_premium', 50),
+      ],
+    },
+  }
 }
 
 /** 可选字符串字段缺省时必须传 `undefined`，mtcute 会把 `null` 当作有效字段按字符串序列化。 */

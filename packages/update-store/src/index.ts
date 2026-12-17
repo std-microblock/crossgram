@@ -52,6 +52,12 @@ export interface UpdateStoreBackend {
     date: number,
     limit: number,
   ): Promise<UpdateDelivery[]>
+  /** 游标 `date` 之后不推进账号 `pts` 的账号级状态更新（如静音、置顶、分组、草稿、未读标记、拉黑）。 */
+  getPtslessAccountUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]>
   prune(platformSessionId: string, scope: string): Promise<void>
 }
 
@@ -87,6 +93,11 @@ export abstract class UpdateStore extends Service implements UpdateStoreBackend 
     date: number,
   ): Promise<ChannelScopeUpdate[]>
   abstract getPtslessChannelUpdatesSince(
+    platformSessionId: string,
+    date: number,
+    limit: number,
+  ): Promise<UpdateDelivery[]>
+  abstract getPtslessAccountUpdatesSince(
     platformSessionId: string,
     date: number,
     limit: number,

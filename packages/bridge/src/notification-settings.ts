@@ -38,19 +38,50 @@ export class NotificationSettingsStore {
     target: NotificationTarget,
     settings: tl.TypeInputPeerNotifySettings,
   ): Promise<tl.RawPeerNotifySettings> {
-    const stored = storeInputSettings(settings)
+    const incoming = storeInputSettings(settings)
     const scope = settingScope(target)
     const id = JSON.stringify([platformSessionId, scope])
     const cache = await this._settings(platformSessionId)
-    const hasValues = Object.keys(stored).length > 0
+    const hasValues = Object.keys(incoming).length > 0
     if (hasValues) {
-      await this._db.upsert('mtproto_notification_settings', [{ id, platformSessionId, scope, settings: stored, updatedAt: new Date() }])
-      cache.set(scope, stored)
+      const base = cache.get(scope) ?? (target.type === 'peer' || target.type === 'topic' ? {} : this._defaults(target))
+      const merged: StoredSettings = { ...base, ...incoming }
+      const row = { id, platformSessionId, scope, settings: merged, updatedAt: new Date() }
+      await this._db.upsert('mtproto_notification_settings', [row])
+      cache.set(scope, merged)
+      return makePeerNotifySettings(merged)
+    }
+    await this._db.remove('mtproto_notification_settings', { id })
+    cache.delete(scope)
+    return makePeerNotifySettings(this._defaults(target))
+  }
+
+  /** 仅更新 `muteUntil` 字段，保留 `sound` / `showPreviews` 等其它本地设置。 */
+  async setMuteUntil(
+    platformSessionId: string,
+    target: NotificationTarget,
+    muteUntil: number | undefined,
+  ): Promise<{ changed: boolean, settings: tl.RawPeerNotifySettings }> {
+    const scope = settingScope(target)
+    const id = JSON.stringify([platformSessionId, scope])
+    const cache = await this._settings(platformSessionId)
+    const existing = cache.get(scope)
+    const prevMute = existing?.muteUntil
+    if (prevMute === muteUntil) {
+      return { changed: false, settings: makePeerNotifySettings(existing ?? this._defaults(target)) }
+    }
+    const next: StoredSettings = { ...(existing ?? {}) }
+    if (muteUntil === undefined) delete next.muteUntil
+    else next.muteUntil = muteUntil
+    if (Object.keys(next).length > 0) {
+      const row = { id, platformSessionId, scope, settings: next, updatedAt: new Date() }
+      await this._db.upsert('mtproto_notification_settings', [row])
+      cache.set(scope, next)
     } else {
       await this._db.remove('mtproto_notification_settings', { id })
       cache.delete(scope)
     }
-    return makePeerNotifySettings(hasValues ? stored : this._defaults(target))
+    return { changed: true, settings: makePeerNotifySettings(Object.keys(next).length > 0 ? next : this._defaults(target)) }
   }
 
   async reset(platformSessionId: string): Promise<void> {
