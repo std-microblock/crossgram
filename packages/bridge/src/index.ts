@@ -226,7 +226,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     (id) => ctx.mtproto.revokeAuthKey(id),
     undefined,
     (id) => ctx.mtproto.hasAuthKey(id),
-    (id) => ctx.mtproto.beginAuthKeyRevocation(id),
+    (id, origin) => ctx.mtproto.beginAuthKeyRevocation(id, origin),
     (id) => ctx.mtproto.finishAuthKeyRevocation(id),
     (error, authKeyId) => log.warn('auth key lookup failed key=%s error=%s', authKeyId, formatError(error)),
   )

@@ -43,22 +43,27 @@ function computeFingerprint(n: bigint, e: bigint): string {
 }
 
 export function generateRsaKeyPair(): ServerRsaKey {
-  const { publicKey, privateKey } = generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    publicKeyEncoding: { type: 'pkcs1', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-  })
+  while (true) {
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'pkcs1', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
 
-  const jwk = createPublicKey(publicKey).export({ format: 'jwk' }) as { n: string, e: string }
-  const n = bigint.fromBytes(Buffer.from(jwk.n, 'base64url'))
-  const e = bigint.fromBytes(Buffer.from(jwk.e, 'base64url'))
+    const jwk = createPublicKey(publicKey).export({ format: 'jwk' }) as { n: string, e: string }
+    const n = bigint.fromBytes(Buffer.from(jwk.n, 'base64url'))
+    const e = bigint.fromBytes(Buffer.from(jwk.e, 'base64url'))
+    const fingerprint = computeFingerprint(n, e)
+    // `@mtcute/core` 以 16 位 hex 建索引，却按无前导零的 `toUnsigned().toString(16)` 查找指纹；避开前导 `0` 防止 1/16 概率握手失败。
+    if (fingerprint.startsWith('0')) continue
 
-  return {
-    publicKeyPem: publicKey,
-    privateKeyPem: privateKey,
-    fingerprint: computeFingerprint(n, e),
-    modulus: n.toString(16),
-    exponent: e.toString(16),
+    return {
+      publicKeyPem: publicKey,
+      privateKeyPem: privateKey,
+      fingerprint,
+      modulus: n.toString(16),
+      exponent: e.toString(16),
+    }
   }
 }
 

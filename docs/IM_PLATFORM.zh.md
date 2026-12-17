@@ -4,7 +4,7 @@
 
 ## 1. 注册与生命周期
 
-Bridge 通过 `ctx.imPlatform` 提供适配器注册表，每个 Cordis 配置项的 `id` 即为该平台账号的唯一 `platformId`：
+Bridge 通过 `ctx.imPlatform` 直接提供 `IMPlatformService`（无外层 `PlatformRegistry` 包装）。每个 Cordis 配置项的 `id` 即为该平台账号的唯一 `platformId`，由 `resolvePlatformPluginId(ctx, fallback?)` 读取 `ctx.fiber.entry?.options?.id` 解析（`register()` 省略第二个参数时默认调用它）：
 
 ```ts
 import type { Context } from 'cordis'
@@ -27,16 +27,20 @@ export function apply(ctx: Context, config: Config) {
   name: '@mtproto-relay/platform-qqnt'
 ```
 
-适配器注册后，Bridge 调用 `getAccount()` 获取当前登录用户资料，创建或更新持久化会话，并调用 `subscribe()` 监听实时事件。`subscribe()` 回调返回的 Promise 具有背压语义：适配器必须等待该 Promise 完成后再推进上游游标，防止进程退出导致消息丢失。
+- **串行化启停与重注册**：`register()` 绑定在调用方 `ctx.effect` 上。注销时会移除实例、触发 `im-platform/change`（`'unregister'`）并在 disposer 中等待 `stopPlatform(platformId)` 完成。若旧实例仍在停止中，同 `platformId` 的重新注册会先占位，待上一次 `stopPlatform` 结束后再激活并触发 `'register'`（等待期间若被取消则直接放弃）。
+- **账号配置与订阅**：注册后 Bridge 调用 `getAccount()` 获取 `IMPlatformAccount`（`{ user, credentials?, virtualPhone? }`；提供 `virtualPhone` 时校验唯一性并直接使用，否则自动分配 `888...` 虚拟手机号），创建或更新持久化会话，并调用 `subscribe()` 监听实时事件。`subscribe()` 回调返回的 Promise 具有背压语义：适配器必须等待该 Promise 完成后再推进上游游标，防止进程退出导致消息丢失。
+- **会话查询**：`findSession(platformSessionId)` 查找当前内存中的活跃会话绑定（`ActivePlatformSession`）；`isPersistedSessionActive(platformSessionId)` 与 `listPersistedSessions()` 查询数据库中的持久化活跃会话（后者同时回填 `virtualPhone`）。
+- **事件订阅**：统一使用原生 `ctx.on(...)` 监听 `im-platform/change`、`im-platform/session` 与 `im-platform/event-committed`，不提供 `onChange` / `onSessionChange` / `onCommittedEvent` 包装方法。
 
 ## 2. ID 与幂等
 
 - 用户、会话、消息、媒体与消息组 ID 均为不透明字符串（opaque string），禁止强转为数字或定长哈希。
-- 用户按 `(platformId, platformUserId)` 唯一标识，数据库自增主键即为其 Telegram `user_id`。
+- 用户按 `(platformId, platformUserId)` 唯一标识，数据库自增主键即为其 Telegram `user_id`。面向用户的展示号（如 QQ 号）应填入 `IMUser.displayId?`，供搜索、好友/入群申请展示与别名解析使用，避免在 `metadata` 中硬编码平台字段。
 - `IMMessage.id` 为逻辑消息 ID，`sourceIds` 包含该逻辑消息对应的全部平台物理消息 ID（例如多图合并为一条逻辑消息时）。
-- Bridge 按 `(platformSessionId, conversationId, sourceId)` 幂等入库。
+- 平台原生消息序号应直接写入 `IMMessage.nativeSequence?` 与 `IMMessage.replyToNativeSequence?`（`string | number`），用于排序、分页与回复目标反查（详见 [Telegram 消息 ID 分配](MESSAGE_ID_ALLOCATION.zh.md)）。
+- Bridge 按会话内 `(conversationId, sourceId)`（会话行已绑定 `platformSessionId`）幂等入库。
 
-## 3. 会话与成员
+## 3. 会话、成员与能力
 
 ```ts
 interface IMConversation<L = unknown> {
@@ -56,6 +60,13 @@ interface IMConversation<L = unknown> {
 - Discord 服务器放入 `spaceId`，频道/子线程使用 `channel`，父频道或分类放入 `parentId`（当 `parentId` 指向同一会话下的另一个 `channel` 时，自动投影为 Forum Topic）。
 - 实时消息事件必须携带完整的 `IMConversation` 对象，以便在未拉取会话列表时直接入库。
 - 成员列表通过 `getConversationMembers()` 按游标分页，角色分为 `owner | administrator | member | guest`，具体权限通过 `IMConversationPermissions` 显式声明。
+- 好友/入群申请使用 `IMRequest`，额外展示行通过 `IMRequest.details?: string[]` 传入，由内置请求收件箱按行渲染。
+- `IMPlatform.resolveNotificationPolicy?(conversation)` 返回 `{ muteUntil: number, folderId: 0 | 1 } | undefined`，在用户未显式覆盖 Telegram 通知设置时提供默认静音状态与默认归档目录（`0` 主列表 / `1` 归档）。
+- `PlatformCapabilities` 中的通用行为开关：
+  - `recallAsTombstone`：收到上游（非本地 RPC 触发）`message-delete` 时标记 `recalled: true`，并按 `recalledMessageMode`（`'show'` / `'hide'`）转为编辑或删除。
+  - `favoriteStickersAsPack`：原生收藏表情已作为独立贴纸包暴露，`messages.getFavedStickers` 返回空列表避免重复，`messages.faveSticker` 直接转发给 `setSavedSticker()`。
+  - `countFilteredFolderTotals`：拉取带文件夹/归档过滤的会话列表首页时扫描全部分页以计算精确总数。
+  - `voiceCalls`：声明支持语音通话（配合 `IMPlatform.voiceCalls` / `voiceMedia` 与 `voice-call` 事件使用）。
 
 ## 4. 消息与媒体
 
@@ -71,7 +82,7 @@ interface IMConversation<L = unknown> {
 
 系统提示使用 `content.serviceAction`：
 - `{ type: 'custom', text }`：通用灰条提示。
-- `{ type: 'phone-call' }`：通话记录提示。
+- `{ type: 'phone-call', duration? }`：通话记录提示。
 - `{ type: 'members-joined', text, members, actor?, viaInviteLink? }`：结构化入群通知，投影为可点击成员姓名的原生入群消息。
 
 > **QQ 灰条特例**：QQ 灰条与伴随的普通消息共用同一个 `msgSeq`。Bridge 会将指向灰条的回复重定向到同序号的正文消息，且删除灰条时仅在本地隐藏，绝不向 QQ 发起撤回请求（避免误撤回同序号的正文消息）。
@@ -88,21 +99,24 @@ Telegram 的链接预览本来由服务端抓取生成；Bridge 自己就是服�
 ## 5. 历史分页与已读同步
 
 - `getDialogs()` 与 `getHistory()` 每次调用只返回一页数据，严禁在单次调用内自动循环拉取后续游标。
-- 若平台支持标记已读，声明 `capabilities.readState.markRead = true` 并实现 `markRead()`；若支持其他端已读同步推送，声明 `capabilities.readState.events = true` 并推送 `{ type: 'read', conversationId, upToMessageId }`。
+- 若平台支持标记已读，声明 `capabilities.readState.markRead = true` 并实现 `markRead()`；若支持其他端已读同步推送，声明 `capabilities.readState.events = true` 并推送 `{ type: 'read', conversationId, upToMessageId, clearMentions? }`。
 
 ## 6. 实时事件与消息操作
 
 ```ts
 type IMEvent =
-  | { type: 'message', conversation: IMConversation, message: IMMessage }
+  | { type: 'message', conversation: IMConversation, message: IMMessage, delivery?: 'recovery' }
   | { type: 'message-edit', eventId: string, conversation: IMConversation, message: IMMessage }
   | { type: 'message-delete', eventId: string, conversation: IMConversation, messageIds: string[], timestamp: number }
-  | { type: 'message-reactions', eventId: string, conversation: IMConversation, target: IMReactionTarget, context: IMReactionContext, timestamp: number }
+  | { type: 'message-reactions', eventId: string, conversation: IMConversation, target: IMMessageTarget, context: IMReactionContext, timestamp: number }
   | { type: 'conversation', conversation: IMConversation }
-  | { type: 'read', conversationId: string, upToMessageId: string }
+  | { type: 'request', request: IMRequest, delivery?: 'recovery' }
+  | { type: 'read', conversationId: string, upToMessageId: string, clearMentions?: boolean }
+  | { type: 'voice-transcript', eventId: string, conversation: IMConversation, messageId: string, transcript: string, timestamp: number }
+  | { type: 'voice-call', callRef: string, signal: 'incoming' | 'accept-requested' | 'refuse-requested' | 'logout-requested' | 'ended', media: 'voice' | 'unknown', conversation: IMConversation, timestamp: number }
 ```
 
-- 撤回采用 Tombstone 机制：消息从会话与历史中隐藏（或按配置标记为已撤回），但平台 ID 与 Telegram ID 映射永久保留。
+- 撤回采用 Tombstone 机制：消息从会话与历史中隐藏（启用 `capabilities.recallAsTombstone` 且 `recalledMessageMode = 'show'` 时标记为已撤回），平台 ID 与 Telegram ID 映射永久保留。
 - `capabilities.messageActions` 声明撤回、编辑（`native | delete-and-resend | unsupported`）与转发能力。
 - 支持「戳一戳」的平台声明 `capabilities.poke = { maxCount }` 并实现 `sendPoke()`。
 
@@ -118,18 +132,49 @@ type IMEvent =
 
 ### 7.2 按需下载与直链
 
-适配器必须实现 `downloadMedia(session, media, { offset, limit, signal })` 支持字节区间读取。若平台支持客户端直连 CDN，可额外实现 `resolveDirectDownload()` 返回带过期时间的 HTTP(S) URL。
+适配器可实现 `downloadMedia(session, media, { offset, limit, signal })` 支持字节区间读取。若平台支持客户端直连 CDN，可额外实现 `resolveMediaUrl()`（表情回应资源对应 `resolveReactionResourceUrl()`）返回带过期时间的 HTTP(S) URL，不得返回仅本地可达的地址。
 
-## 8. 贴纸与表情回应
+## 8. 贴纸、资源与表情回应
 
-### 8.1 Sticker Provider（`ctx.imSticker`）
+### 8.1 贴纸服务（`IMStickerService` / `ctx.imSticker`）
 
-贴纸目录独立于 `IMPlatform`，通过 `ctx.imSticker.register(provider, id)` 注册：
-- 提供 `listPacks()`、`getPack()`、`getSticker()`、`openAsset()` 与可选的 `prepareSend()`。
-- QQ 收藏表情作为独立的 `qq-favorites` 贴纸包暴露，客户端收藏/取消收藏直接映射为 QQ 收藏夹操作。
+`IMStickerService` 为单一 `Service` 类，贴纸目录独立于 `IMPlatform`，通过 `ctx.imSticker.register(provider, id)` 注册：
 
-### 8.2 表情回应（Reaction）
+- `IMStickerProvider` 提供 `listPacks()`、`getPack()`、`getSticker()`、`openAsset()` 及可选的 `search()`、`listSavedStickers()`、`openThumbnail()`、`resolveAssetUrl()`、`prepareSend()`、`setSavedSticker()`。
+- `setPackAssigned(platformSessionId, providerId, providerPackId, assigned)` 持久化贴纸包的安装/卸载状态并触发 `'im-sticker/change'`。
+- 变更通过原生 `ctx.on('im-sticker/change', ...)` 订阅（配合 `touch()`、`revisionFor()`、`releaseSession()` 维护缓存修订号）。
+- 导出辅助函数 `isAutomaticallyAssociated(provider, pack, targetPlatformId)`（判断 `pack.automaticAssociation === 'provider-account'` 且 `ownerPlatformId === targetPlatformId`）与 `providerBelongsToAccount(provider, targetPlatformId, targetPlatformKind)`（优先匹配 `ownerPlatformId`，否则匹配 `platformKinds` 或无限制）。
+- QQ 收藏表情可配合 `capabilities.favoriteStickersAsPack` 作为独立贴纸包暴露，客户端收藏/取消收藏直接映射为 `setSavedSticker()`。
 
-- 标准 Emoji 回应声明 `presentation: { type: 'emoji', emoticon }`，复用 Bridge 内置的 Telegram 动画资源。
+### 8.2 Telegram 公共资源服务（`TelegramResourceService` / `ctx.telegramResource`）
+
+`TelegramResourceService` 为单一 `Service` 类，用于提供 Telegram 内置动画表情、特效与资源文件：
+
+- 通过 `ctx.telegramResource.register(provider, id)` 注册 `TelegramResourceProvider`，各接口均支持同步或异步返回：`getAvailableReactions()`、`getStickerSet(kind)`、`getAvailableEffects()`、`getFile(documentId)`。
+- 服务侧提供异步查询方法 `availableReactions()`、`stickerSet(kind)`、`availableEffects()`、`getFile(documentId)`，按注册顺序返回首个命中结果。
+
+### 8.3 表情回应（Reaction）
+
+- 标准 Emoji 回应声明 `presentation: { type: 'emoji', emoticon }`，复用 Bridge 接入的 Telegram 动画资源。
 - 平台自定义回应声明 `presentation: { type: 'custom', alt, resource }`，由 `downloadReactionResource()` 提供图片字节。
 - `setMessageReactions(session, target, reactionKeys)` 接收消息最终选中的回应 Key 列表。
+
+## 9. 系统对端（`SystemPeerService` / `ctx.systemPeer`）
+
+`SystemPeerService` 用于向会话注入 Bridge 本地托管的虚拟会话与内置 Bot（如请求收件箱或插件工具 Bot）：
+
+- `registerBot(spec)`：接收 `SystemBotSpec`，自动生成 `bootstrap` / `resolve` / `listBots`；`onMessage` 与 `onCallback` 自动按 `platformSessionId` 经由 `KeyedQueue` 串行执行，并注入 `AbortController.signal`（`SystemBotContext.signal`）。卸载时在单个 `ctx.effect` disposer 中依次置为非活跃、移除 provider、调用 `controller.abort()` 并 `await queue.drain()`。
+- 辅助 API：`makeSystemBotPeer(spec)` 构造带 `bridgeOwned`/`localOnly`/`bot` 元数据的 `SystemPeer`；`reply(session, peer, textOrContent, options?)` 发送系统 Bot 回复；`extractPlainText(message)` 提取纯文本；`parseBotCommand(text)` 解析 `/command args`（去除 `@bot` 后缀并将命令名转为小写）。
+- 底层亦提供 `register(provider)`、`bootstrap()`、`resolve()`、`resolveUsername()`、`listBots()`、`notifyChanged()`、`makeOutgoing()` 与 `emit()`。
+- 变更通过原生 `ctx.on('system-peer/change', ...)` 订阅（不提供 `.attach()`、`onChanged` 或单行 `receive` 透传方法）。
+
+## 10. 共享工具与实现约定
+
+- **共享工具**：`@mtproto-relay/bridge` 重新导出了 `util/` 下的通用模块，适配器应直接复用：
+  - `util/async.ts`：`KeyedQueue`、`SingleFlight`、`Semaphore`、`BoundedMap`、`RecentPromiseCache`、`TtlCache`、`mapConcurrent`、`abortable`、`nextBackoffMs`、`unixNow`、`profileMs`、`clampInt`、`boolTl`
+  - `util/bytes.ts`：`concatBytes`、`sameBytes`、`decodeUtf8Fatal`、`exactArrayBuffer`、`sliceStream`、`readStreamRange`、`readCappedBody`、`readMediaSource`、`streamResponseSlice`、`bytesToHex`、`hexToBytes`
+  - `util/ids.ts`：`stableId`、`peerTlSeed`、`sha256LongPair`、`encodeFileRef`、`decodeFileRef`
+  - `util/json.ts`：`sanitizePostgresJson`、`canonicalJson`、`jsonEquals`、`jsonContains`、`isPlainObject`、`updateToJson`、`updateFromJson`、`toUnixSeconds`、`formatError`、`formatBytes`、`userDisplayName`、`normalizeTelegramUsername`、`clampLimit`、`pageStart`、`slicePage`、`paginate`
+  - `util/net.ts`：`isHttpUrl`、`normalizeHttpUrl`、`isPublicAddress`、`isPrivateAddress`、`isDirectIceHost`、`resolvePublicAddresses`、`assertPublicUrl`、`fetchPublic`、`decodeHtmlEntities`
+- **PostgreSQL JSON/文本清洗**：`sanitizePostgresJson` 已在 `MessageStore` 入库入口（消息 `content`/`senderTitle`/`metadata`、会话、用户、媒体、请求与回应）统一执行，将 NUL（`\u0000`）与孤立 UTF-16 代理项替换为 `.`（保持 UTF-16 长度不变；无非法字符时原样返回引用）。适配器无需再自行实现独立的 NUL 字节清洗逻辑。
+- **HTTP 代理连接池**：`@cordisjs/plugin-http` 的 `proxyAgent` 配置会在每次请求时新建 `undici.ProxyAgent` 且不缓存。需要代理的适配器不要在每请求上使用未缓存的 `ctx.http` `proxyAgent`，而应在客户端生命周期内复用单个池化的 `undici.ProxyAgent` 作为 `dispatcher`，并在关闭时调用 `close()`。

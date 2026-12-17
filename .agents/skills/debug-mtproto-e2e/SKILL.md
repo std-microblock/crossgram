@@ -10,11 +10,11 @@ description: 使用真实 mtcute MTProto 客户端连接本地或生产 Crossgra
 ## 流程
 
 1. **首次认证**：
-   - 生产服（通过 SSH 转发本地 WebUI 批准扫码登录）：
+   - 生产服（通过 SSH 调用远端本机 `POST /api/login-tokens/:platform/approve` 批准扫码登录，需启用 `server`，不依赖 WebUI）：
      ```sh
      yarn mtproto:e2e auth --profile production --ssh root@118.89.184.208 --platform qqnt
      ```
-   - 本地服：
+   - 本地服（调用 `--approval-origin` 对应的 `POST /api/login-tokens/:platform/approve`；WebUI 内改走 `approveLoginToken` RPC）：
      ```sh
      yarn mtproto:e2e auth --profile local --host 127.0.0.1 --port 4430 --rsa-key data/rsa-key.json --approval-origin http://127.0.0.1:3140 --platform qqnt
      ```

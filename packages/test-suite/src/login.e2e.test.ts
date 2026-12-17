@@ -1471,6 +1471,9 @@ describe('bridge login e2e', () => {
         conversations: { groups: true, channels: false, subchannels: false },
       },
       async getAccount() { return { credentials: {}, user: { id: 'self', firstName: 'Archive test', metadata: { qq: '123456789' } } } },
+      resolveNotificationPolicy: (c) => c.kind === 'group' && c.metadata?.qqGroupMsgMask === 2
+        ? { muteUntil: 0x7fffffff, folderId: 1 }
+        : undefined,
       async subscribe() { return () => {} },
       async getDialogs(_session, query) {
         return { dialogs: query?.afterId ? [] : [{ conversation, unreadCount: 2, lastMessage: message }], total: 1 }

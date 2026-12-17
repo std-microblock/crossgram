@@ -5,7 +5,7 @@ import { NodeCryptoProvider } from '@mtcute/node/utils.js'
 import type { Context } from 'cordis'
 import type { RpcHandler, ServerRpcContext } from '@mtproto-relay/mtproto'
 import {
-  LoginTokenStore, SRP_PRIME_HEX, SrpChallengeStore, generateSrpVerifier, registerAuthRpc, verifySrpChallenge,
+  LoginTokenStore, SRP_PRIME_HEX, SrpChallengeStore, generateSrpVerifier, isValidSrpVerifier, registerAuthRpc, verifySrpChallenge,
 } from './auth.js'
 
 const crypto = new NodeCryptoProvider()
@@ -37,6 +37,13 @@ async function clientCheck(
 }
 
 describe('two-step verification SRP', () => {
+  it('treats empty or partial passwordSrp records as unset', async () => {
+    expect(isValidSrpVerifier({})).toBe(false)
+    expect(isValidSrpVerifier(null)).toBe(false)
+    expect(isValidSrpVerifier({ v: 'ab' })).toBe(false)
+    expect(isValidSrpVerifier(await generateSrpVerifier('hunter2'))).toBe(true)
+  })
+
   it('remembers the pending login account after auth.resendCode for account.getPassword', async () => {
     const verifier = await generateSrpVerifier('hunter2')
     const handlers = new Map<string, RpcHandler>()

@@ -77,5 +77,5 @@ export async function run({ client, call }: MtprotoE2eProbeContext) {
 | `--platform <id>` | 绑定到的平台账号 ID（如 `qqnt`、`static`） |
 | `--host <host>` / `--port <n>` | MTProto 服务端地址与端口 |
 | `--rsa-key <path>` | 本地 RSA 密钥文件路径 |
-| `--approval-origin <url>` | 本地 WebUI 审批地址 |
+| `--approval-origin <url>` | HTTP 审批源地址（默认 `http://127.0.0.1:3140`，调用 `POST /api/login-tokens/:platform/approve`） |
 | `--fresh` | 归档旧凭据并强制重新登录 |

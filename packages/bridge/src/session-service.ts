@@ -280,7 +280,7 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
       const authKeyId = authKeyIdHex(requireAuthKey(rpc))
       if (!cache) {
         if (!provisionalIdentity) throw new RpcError(401, 'AUTH_KEY_UNREGISTERED')
-        return makeState(provisionalIdentity)
+        return makeState(provisionalIdentity, { authKeyId })
       }
 
       while (true) {

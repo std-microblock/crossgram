@@ -204,6 +204,7 @@ describe('DialogRpc', () => {
         id: 1, platformId: session.platformId, platformUserId: session.userId,
         firstName: 'Current', lastName: null, username: null, avatar: null, metadata: {},
       } : undefined),
+      listConversations: vi.fn(async () => []),
       listDialogs: vi.fn(async () => []),
       readDialogs: vi.fn(async () => []),
       ingestDialogs: vi.fn(async () => undefined),

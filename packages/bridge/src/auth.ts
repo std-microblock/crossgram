@@ -84,6 +84,15 @@ export interface SrpVerifier {
   salt2: string
 }
 
+/** 校验 `passwordSrp` 是否包含完整验证子（Minato JSON 默认空对象 `{}` 视为未设置密码）。 */
+export function isValidSrpVerifier(value: unknown): value is SrpVerifier {
+  if (!value || typeof value !== 'object') return false
+  const { v, salt1, salt2 } = value as Record<string, unknown>
+  return typeof v === 'string' && v.length > 0
+    && typeof salt1 === 'string' && salt1.length > 0
+    && typeof salt2 === 'string' && salt2.length > 0
+}
+
 // 与 mtcute computePasswordHash 一致：
 // SH(d, s) = SHA256(s || d || s); x = SH(PBKDF2(SH(SH(pwd, s1), s2), s1, 100k, 64), s2)
 async function computePasswordHash(password: string, salt1: Uint8Array, salt2: Uint8Array): Promise<bigint> {
@@ -535,7 +544,7 @@ export function registerAuthRpc(options: RegisterAuthRpcOptions): void {
     if (!auth) throw new RpcError(400, 'PHONE_NUMBER_UNOCCUPIED')
     const code = req.phoneCode ?? ''
     // 输入全 0 验证码（如 `000000`）时触发两步验证密码登录（`auth.checkPassword`）。
-    if (/^0+$/.test(code) && auth.passwordSrp) throw new RpcError(400, 'SESSION_PASSWORD_NEEDED')
+    if (/^0+$/.test(code) && isValidSrpVerifier(auth.passwordSrp)) throw new RpcError(400, 'SESSION_PASSWORD_NEEDED')
     if (!verifyLoginCode(auth.totpSecret, code)) throw new RpcError(400, 'PHONE_CODE_INVALID')
     return authorizePlatformSession(context, {
       platformId: auth.platformId,
@@ -556,7 +565,7 @@ export function registerAuthRpc(options: RegisterAuthRpcOptions): void {
       newSecureAlgo: { _: 'securePasswordKdfAlgoUnknown' as const },
       secureRandom: randomBytes(32),
     }
-    if (!auth?.passwordSrp || !authKeyId) return { ...base, hasPassword: false }
+    if (!isValidSrpVerifier(auth?.passwordSrp) || !authKeyId) return { ...base, hasPassword: false }
     const challenge = srpChallenges.begin(authKeyId, auth.passwordSrp)
     return {
       ...base,

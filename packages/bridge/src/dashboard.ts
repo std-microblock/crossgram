@@ -3,7 +3,7 @@ import type { Context } from 'cordis'
 import type { Entry } from 'cordis-webui-react'
 import type { tl } from '@mtcute/core'
 import {
-  LOGIN_CODE_PERIOD_SECONDS, generateSrpVerifier, getLoginCodeState, parseTelegramLoginToken,
+  LOGIN_CODE_PERIOD_SECONDS, generateSrpVerifier, getLoginCodeState, isValidSrpVerifier, parseTelegramLoginToken,
   type LoginTokenStore,
 } from './auth.js'
 import type {
@@ -99,7 +99,7 @@ export function makePlatformAccountView(
     loginCode: code.code,
     validUntil: code.validUntil,
     remainingSeconds: code.remainingSeconds,
-    hasPassword: Boolean(account.auth.passwordSrp),
+    hasPassword: isValidSrpVerifier(account.auth.passwordSrp),
   }
 }
 

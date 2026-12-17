@@ -98,7 +98,10 @@ describe('history backfill e2e', () => {
     // 回填不影响会话未读数，也不产生 update 投递。
     const [conversation] = await ctx.database.get('mtproto_im_conversation', { platformConversationId: room.id })
     expect(conversation.unreadCount).toBe(3)
-    expect(await store.getUpdateState(session.platformSessionId)).toEqual(stateBefore)
+    expect(await ctx.database.get('mtproto_update_state', {})).toEqual([])
+    expect(await store.getUpdateState(session.platformSessionId)).toMatchObject({
+      pts: stateBefore.pts, qts: stateBefore.qts, seq: stateBefore.seq,
+    })
     // 回填进来的消息立即可被本地搜索命中。
     const found = await store.searchMessages(session.platformSessionId, {
       platformConversationIds: [room.id], terms: ['line 7'], limit: 10,

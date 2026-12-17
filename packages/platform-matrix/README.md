@@ -2,19 +2,25 @@
 
 Matrix Client-Server API 适配器，将已加入的 Matrix 房间桥接到 Telegram 客户端。
 
+## 服务依赖
+
+`inject` / `cordis.service.required`：`imPlatform`（无可选依赖）。
+
 ## 配置
 
 ```yaml
 - id: matrix
   name: '@mtproto-relay/platform-matrix'
   config:
-    homeserver: https://matrix.example.com
-    accessToken: replace-with-your-access-token
-    userId: '@alice:example.com' # 可选，省略时通过 /account/whoami 自动获取
-    proxy: http://127.0.0.1:7890 # 可选 HTTP(S) 代理
-    syncTimeoutMs: 30000
-    requestTimeoutMs: 30000
+    homeserver: https://matrix.example.com # 必填
+    accessToken: replace-with-your-access-token # 必填
+    userId: '@alice:example.com' # 可选，省略时通过 /_matrix/client/v3/account/whoami 自动获取
+    proxy: http://127.0.0.1:7890 # 可选 HTTP(S) 代理（作用于 API 与媒体请求）
+    syncTimeoutMs: 30000 # 须 >= 1
+    requestTimeoutMs: 30000 # 须 >= 1
 ```
+
+配置 `proxy` 后，`MatrixClient` 会复用单个池化的 `undici` `ProxyAgent`，并在插件卸载触发 `stop()` 时中止 `/sync` 循环后通过 `client.close()` 一并关闭。
 
 ## 支持范围与限制
 

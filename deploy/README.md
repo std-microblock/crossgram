@@ -1,8 +1,8 @@
 # Linux 生产部署
 
-Crossgram 以低权限用户 `crossgram` 运行。代码检出位于 `/opt/crossgram`，Auth Key、RSA 密钥、上传分片与媒体缓存位于 `/var/lib/crossgram/data`，运行时配置位于 `/opt/crossgram/.runtime/app.yml`（不受 Git 跟踪，更新时不会被覆盖）。
+Crossgram 以低权限用户 `crossgram` 运行。代码检出位于 `/opt/crossgram`，Auth Key、RSA 密钥与上传分片位于 `/var/lib/crossgram/data`，运行时配置位于 `/opt/crossgram/.runtime/app.yml`（由 `deploy/app.production.yml` 渲染生成，不受 Git 跟踪，更新时不会被覆盖）。
 
-生产环境默认使用 PostgreSQL，WebUI 仅监听 `127.0.0.1:3140`，MTProto 监听 `4430` 端口。
+生产环境默认使用 PostgreSQL，WebUI 仅监听 `127.0.0.1:3140`，MTProto 监听 `4430` 端口。systemd 与 Docker Compose 共用统一模板 `deploy/app.production.yml`（包含 `@cordisjs/plugin-timer`、`@cordisjs/plugin-http`、`@mtproto-relay/update-store`、`cordis-webui-react` 与 `cordis-webui-react/server`，不再配置 `mediaCachePath`；原 `deploy/docker/app.docker.yml` 已移除）。
 
 ## 1. 安装
 
@@ -45,7 +45,7 @@ sudo /opt/crossgram/deploy/provision-postgres.sh
 sudo crossgram-update
 ```
 
-`crossgram-update` 仅执行 `origin/main` 快进合并、`yarn install --immutable`、`yarn build` 并重启服务，不会改动 `/var/lib/crossgram` 下的数据。
+`crossgram-update` 执行 `origin/main` 快进合并、`yarn install --immutable`、`yarn build`、`deploy/migrate-runtime-config.mjs`（自动迁移旧版数据库驱动、WebUI 及 `@mtproto-relay/update-store-database` 等配置项并补齐必需插件）并重启服务，不会改动 `/var/lib/crossgram` 下的数据。
 
 ## 4. 导出客户端配置
 

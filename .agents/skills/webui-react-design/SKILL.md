@@ -59,10 +59,12 @@ and surfaces.
 
 ## Feedback surfaces
 
-- Transient operation outcomes surface immediately and do not unmount with the
-  panel that requested them: prefer the toast surface (`sonner`, already wired
-  in the shell) for success/failure of one-shot actions, and keep the data
-  visible when the action fails.
+- One-shot action outcomes surface inline using the existing components in
+  `cordis-webui-react/components` (`useAction` + `ActionError` for failures,
+  `Notice` for status/success feedback), and keep existing data visible when an
+  action fails. Do not add a toast library (no toaster is wired in the shell);
+  keep confirmation dialogs open on error (as `ConfirmAction` does) or hoist
+  feedback above a closing panel so outcomes are not lost on unmount.
 - In-place notices are for states tied to the surface itself: a query failure
   with its Retry action, field validation on the form owning the field, or a
   reconnect/update banner from the shell.

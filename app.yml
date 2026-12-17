@@ -161,7 +161,7 @@
     - id: 5c1993ac
       name: '@cordisjs/plugin-database-mongo'
       disabled: true
-- id: update-store-database
+- id: update-store
   name: '@mtproto-relay/update-store'
   config:
     retention: 10000

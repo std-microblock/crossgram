@@ -4,11 +4,17 @@
 
 | | `mode: bot`（默认） | `mode: user` |
 |---|---|---|
-| 接收 | WS 长连接事件订阅（机器人需进群） | **轮询** `im/v1/messages`（按会话增量，默认 60s） |
+| 接收 | WS 长连接事件订阅 + 轮询补漏（机器人需进群） | **轮询** `im/v1/messages`（按会话增量，默认 60s） |
 | 发送 | 机器人身份（tenant_access_token） | 登录用户本人身份（user_access_token，OAuth 授权） |
 | 前置条件 | 应用开启机器人能力、拉 bot 进群 | OAuth 授权（需公网回调地址）+ `get_as_user` 系列权限 |
+| 服务依赖 | 仅需 `imPlatform`（可无头运行） | 额外依赖可选服务 `database`、`model`、`server`（挂载 OAuth 回调路由与 `TokenStore`） |
 | 单聊 | ✓（用户给机器人发私信） | ✗（无公开的单聊会话发现接口，仅群聊） |
 | 凭据 | 无需持久化 | 存 bridge 数据库 `mtproto_platform_session.credentials` |
+
+## 服务依赖
+
+- `inject` / `cordis.service.required`：`imPlatform`
+- `cordis.service.optional`：`database`、`model`、`server`（仅 `mode: user` 时通过 `ctx.inject(['server', 'database', 'model'], ...)` 延迟挂载 OAuth 回调路由 `GET /lark/<id>/oauth/callback` 与 `TokenStore`；`mode: bot` 无需这些服务即可独立运行）
 
 ## 配置
 
@@ -16,18 +22,22 @@
 - id: lark
   name: '@mtproto-relay/platform-lark'
   config:
-    appId: cli_xxx
-    appSecret: xxx
-    # mode: user              # 用户身份收发（默认 bot）
-    # baseUrl: https://open.larksuite.com   # Lark 国际版
-    # publicUrl: https://relay.example.com  # user 模式：OAuth 回调公网地址
-    # pollIntervalMs: 60000   # user 模式：轮询间隔
+    appId: cli_xxx      # 必填
+    appSecret: xxx      # 必填
+    # mode: bot         # 'bot'（默认）或 'user'
+    # baseUrl: https://open.feishu.cn       # Lark 国际版填 https://open.larksuite.com
+    # publicUrl: https://relay.example.com  # user 模式：OAuth 回调公网地址（省略时回退 server.baseUrl）
+    # pollIntervalMs: 60000   # 轮询间隔（毫秒，最小 5000；user 模式接收与 bot 模式补漏共用）
+    # proxy: http://127.0.0.1:7890          # 可选 HTTP(S) 代理（作用于 API、媒体下载与 WS 长连接）
+    # requestTimeoutMs: 30000               # HTTP 请求超时（毫秒，须 >= 1）
 ```
+
+配置 `proxy` 后，`LarkClient` 与 `LarkEventPump` 各自复用池化的 `undici` `ProxyAgent`（`LarkEventPump` 的 WebSocket 连接使用 `https-proxy-agent`），并在插件卸载 / `stop()` 时关闭释放。
 
 ## 开放平台设置步骤
 
 1. [开放平台](https://open.feishu.cn/) 创建**企业自建应用**，记录 `App ID` / `App Secret`
-2. **应用功能 → 机器人**：开启机器人能力（两种模式都需要；bot 模式的身份、user 模式的事件通道都依赖它）
+2. **应用功能 → 机器人**：开启机器人能力（bot 模式必需；user 模式采用轮询，不走 WS 事件通道）
 3. **权限管理**按模式开通：
 
    **bot 模式**：
