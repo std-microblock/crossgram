@@ -14,7 +14,7 @@ export const inject = ['imPlatform']
 
 export function apply(ctx: Context, config: Config) {
   const id = resolvePlatformPluginId(ctx)
-  ctx.imPlatform.register(new QQPlatform(config), id)
+  ctx.imPlatform.register(new QQPlatform(config), id, { sync: config.sync })
 }
 ```
 
@@ -61,7 +61,7 @@ interface IMConversation<L = unknown> {
 - 实时消息事件必须携带完整的 `IMConversation` 对象，以便在未拉取会话列表时直接入库。
 - 成员列表通过 `getConversationMembers()` 按游标分页，角色分为 `owner | administrator | member | guest`，具体权限通过 `IMConversationPermissions` 显式声明。
 - 好友/入群申请使用 `IMRequest`，额外展示行通过 `IMRequest.details?: string[]` 传入，由内置请求收件箱按行渲染。
-- `IMPlatform.resolveNotificationPolicy?(conversation)` 返回 `{ muteUntil: number, folderId: 0 | 1 } | undefined`，在用户未显式覆盖 Telegram 通知设置时提供默认静音状态与默认归档目录（`0` 主列表 / `1` 归档）。
+- 静音、归档、置顶、分组、未读标记、`@` 提及、拉黑、收藏表情与草稿等状态统一通过第 5 节的 `capabilities.sync`、`IMDialog.state` 与 `updateConversationState()` 同步（旧版 `resolveNotificationPolicy` / `setConversationNotificationMask` 已移除）。
 - `PlatformCapabilities` 中的通用行为开关：
   - `recallAsTombstone`：收到上游（非本地 RPC 触发）`message-delete` 时标记 `recalled: true`，并按 `recalledMessageMode`（`'show'` / `'hide'`）转为编辑或删除。
   - `favoriteStickersAsPack`：原生收藏表情已作为独立贴纸包暴露，`messages.getFavedStickers` 返回空列表避免重复，`messages.faveSticker` 直接转发给 `setSavedSticker()`。
@@ -96,10 +96,23 @@ Telegram 的链接预览本来由服务端抓取生成；Bridge 自己就是服�
 - QQ ark / 小程序 / 合并转发卡片本身已经带预览，不再重复抓取；`messages.getWebPagePreview`（客户端输入框预览）未实现。
 - 反方向（Telegram → QQ）不需要处理：QQ 服务端自己给链接出卡片。
 
-## 5. 历史分页与已读同步
+## 5. 历史分页与双向状态同步
 
 - `getDialogs()` 与 `getHistory()` 每次调用只返回一页数据，严禁在单次调用内自动循环拉取后续游标。
-- 若平台支持标记已读，声明 `capabilities.readState.markRead = true` 并实现 `markRead()`；若支持其他端已读同步推送，声明 `capabilities.readState.events = true` 并推送 `{ type: 'read', conversationId, upToMessageId, clearMentions? }`。
+- **10 维状态同步与账号级开关（`Config.sync`）**：
+  - `@mtproto-relay/bridge` 导出 `SyncFeature`、`SyncConfig`、`createSyncConfigSchema(defaults?)` 与 `SyncPolicyResolver`，覆盖 10 个维度：`readState`、`unreadMentions`、`unreadMark`、`mute`、`archive`、`pin`、`folders`、`block`、`favoriteStickers`、`drafts`。
+  - 每个平台插件在自身 `Config` 中挂载 `sync: createSyncConfigSchema(...)`（所有布尔字段均带显式 `.default(...)`，避免 WebUI schema 折叠为 `false`），并在注册时传入 `ctx.imPlatform.register(platform, id, { sync: config.sync })`。
+  - 默认值：`readState / unreadMentions / unreadMark / mute / archive / pin / block / favoriteStickers` 为 `true`，`folders / drafts` 为 `false`；**`platform-discord` 默认将 `block` 设为 `false`**（Discord selfbot 写关系接口 `PUT/DELETE /users/@me/relationships/{id}` 存在风控风险，需用户显式开启）。
+  - 开关设为 `false` 或平台未声明对应能力时，该维度仅在 Bridge 本地持久化并在 Telegram 多端间同步（含离线 `updates.getDifference` 折叠补齐），不向平台写入也不接受平台覆盖。
+- **能力声明与契约（`capabilities.sync`）**：
+  - 适配器在 `PlatformCapabilities.sync`（替代旧版 `capabilities.readState`）中按维度声明读写与事件能力（如 `mute.timed`、`archive.couplesArchiveWithMute`、`pin.ordered`、`folders.memberKinds` / `mutuallyExclusive`、`unreadMentions.clear`）。
+  - `IMDialog.state?: IMConversationState` 携带初始/快照状态（`mute`、`archived`、`remoteShield`、`pinned`、`pinnedAt`、`pinOrder`、`unreadMark`、`unreadMentions`、`draft`）。
+  - 出站方法：`markRead()`（支持 `markAll?: boolean`，可返回 `{ unreadCount?, readMessageId? }`）、`clearUnreadMentions()`（仅支持独立清 `@` 的平台实现，如 Discord；QQ/Matrix 仅在 TG 本地清除，不悄悄推进已读位点）、`updateConversationState(session, conversationId, patch)`（统一接收 `mute | archived | pinned | pinOrder | unreadMark`，便于 QQ 这类二合一掩码平台按会话串行合并）、`getFolders()` / `upsertFolder()` / `deleteFolder()` / `reorderFolders()`、`getBlockedUsers()` / `blockUser()`、`setDraft()`。
+  - **QQ 群归档与静音耦合**：声明 `archive.couplesArchiveWithMute = true` 后，Bridge 采用「归档优先于静音」——归档期间保持群助手（`msgMask = 2`），修改静音仅更新本地 `unarchivedMuted`，取消归档时原子恢复为 `1`（提醒）或 `4`（接收不提醒，未知默认 `4`）；屏蔽（`3`）通过 `remoteShield` 保护，仅在用户于 TG 主动修改归档或静音时解除。
+  - **平台限制说明**：
+    - **QQ 草稿（`drafts`）**：仅与当前运行的 QQNT 本地实例双向同步，通常不会云同步到手机 QQ。
+    - **Discord 分组（`folders`）**：读取 `READY.user_settings.guild_folders`，写回优先调用 `PATCH /users/@me/settings`（`discord.js-selfbot-v13` 使用 `capabilities: 0`）。
+    - **Matrix 分组（`folders`）**：双向同步房间自定义标签 `u.<名称>`（不含 `m.space`）。
 
 ## 6. 实时事件与消息操作
 
@@ -111,7 +124,12 @@ type IMEvent =
   | { type: 'message-reactions', eventId: string, conversation: IMConversation, target: IMMessageTarget, context: IMReactionContext, timestamp: number }
   | { type: 'conversation', conversation: IMConversation }
   | { type: 'request', request: IMRequest, delivery?: 'recovery' }
-  | { type: 'read', conversationId: string, upToMessageId: string, clearMentions?: boolean }
+  | { type: 'read', conversationId: string, upToMessageId?: string, nativeSequence?: string, unreadCount?: number, unreadMentions?: IMUnreadMentionsState, clearMentions?: boolean, clearUnreadMark?: boolean }
+  | { type: 'conversation-state', conversationId: string, conversation?: IMConversation, patch: IMConversationState }
+  | { type: 'folders-snapshot', folders: IMConversationFolder[] }
+  | { type: 'block', userId: string, blocked: boolean }
+  | { type: 'blocks-snapshot', userIds: string[] }
+  | { type: 'favorite-stickers-changed', packId?: string }
   | { type: 'voice-transcript', eventId: string, conversation: IMConversation, messageId: string, transcript: string, timestamp: number }
   | { type: 'voice-call', callRef: string, signal: 'incoming' | 'accept-requested' | 'refuse-requested' | 'logout-requested' | 'ended', media: 'voice' | 'unknown', conversation: IMConversation, timestamp: number }
 ```

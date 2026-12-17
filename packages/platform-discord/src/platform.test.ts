@@ -3,7 +3,7 @@ import { Context, type Logger } from 'cordis'
 import { Collection, type Client } from 'discord.js-selfbot-v13'
 import { describe, expect, it, vi } from 'vitest'
 import { IMPlatformService, type IMEvent, type IMMedia, type PlatformSession } from '@mtproto-relay/bridge'
-import { apply, DiscordPlatform, type DiscordMediaLocator } from './index.js'
+import { apply, Config, DiscordPlatform, type DiscordMediaLocator } from './index.js'
 
 const session: PlatformSession = {
   platformSessionId: 'discord-user-session', platformId: 'discord', userId: '100',
@@ -388,14 +388,22 @@ describe('DiscordPlatform userbot', () => {
     expect(client.listenerCount('threadUpdate')).toBe(0)
   })
 
-  it('marks an exact Discord message read through the user-account API', async () => {
+  it('marks an exact Discord message read directly via REST without fetching the message', async () => {
     const channel = dmChannel()
     const target = message(channel)
-    channel.messages.fetch.mockResolvedValue(target)
-    const platform = new DiscordPlatform({ token: 'token' }, { client: fakeClient([channel]) })
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ token: null }), { status: 200 }))
+    const platform = new DiscordPlatform({ token: 'user-tok' }, { client: fakeClient([channel]), fetch: fetchMock as typeof fetch })
 
     await platform.markRead(session, { conversationId: channel.id, messageId: target.id })
-    expect(target.markRead).toHaveBeenCalledOnce()
+    expect(channel.messages.fetch).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledWith(
+      `https://discord.com/api/v9/channels/${channel.id}/messages/${target.id}/ack`,
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ authorization: 'user-tok', 'content-type': 'application/json' }),
+        body: JSON.stringify({ token: null }),
+      }),
+    )
   })
 
   it('refreshes signed CDN URLs, honors ranges, chunks output, and reports progress', async () => {
@@ -486,5 +494,127 @@ describe('DiscordPlatform userbot', () => {
     } finally {
       stopSpy.mockRestore()
     }
+  })
+
+  it('defaults sync.block to false and syncs mute, mentions, unreadMark, relationships, and guild folders', async () => {
+    const parsed = Config({ token: 'tok' } as any)
+    expect(parsed.sync.block).toBe(false)
+    expect(parsed.sync.mute).toBe(true)
+
+    const dm = dmChannel('800000000000000999')
+    dm.lastMessageId = '900000000000000010'
+    const { guild, channels } = guildChannels(1)
+    channels[0]!.lastMessageId = '900000000000000020'
+    channels[1]!.lastMessageId = '900000000000000030'
+    const client = fakeClient([dm, ...channels])
+    const calls: Array<{ url: string, method: string, body?: unknown }> = []
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      })
+      return new Response('{}', { status: 200 })
+    })
+    const platform = new DiscordPlatform({ token: 'tok' }, { client, fetch: fetchMock as typeof fetch })
+    const futureIso = new Date(Date.now() + 3_600_000).toISOString()
+
+    // READY hydration (both entries & array forms)
+    ;(client as any).emit('raw', {
+      t: 'READY',
+      d: {
+        read_state: [{ id: dm.id, last_message_id: '900000000000000005', mention_count: 3 }],
+        user_guild_settings: {
+          entries: [
+            {
+              guild_id: guild.id,
+              muted: true,
+              mute_config: { end_time: futureIso },
+              channel_overrides: [{ channel_id: channels[1]!.id, muted: false }],
+            },
+            { guild_id: null, channel_overrides: [{ channel_id: dm.id, muted: true, mute_config: null }] },
+          ],
+        },
+        user_settings: {
+          guild_folders: [
+            { id: null, name: null, guild_ids: ['700000000000000099'] },
+            { id: 42, name: 'Dev', guild_ids: [guild.id], color: null },
+          ],
+        },
+        relationships: [
+          { id: '200', type: 1 },
+          { id: '300', type: 2 },
+        ],
+      },
+    })
+
+    expect(await platform.getBlockedUsers()).toEqual(['300'])
+    expect(await platform.getFolders()).toEqual([{ id: '42', title: 'Dev', memberIds: [`discord:guild:${guild.id}`], order: 0 }])
+
+    const dialogs = await platform.getDialogs(session)
+    const dmDialog = dialogs.dialogs.find((d) => d.conversation.id === dm.id)
+    expect(dmDialog?.state).toEqual({ mute: { muted: true }, unreadMentions: { count: 3 } })
+    const guildDialog = dialogs.dialogs.find((d) => d.conversation.id === `discord:guild:${guild.id}`)
+    expect(guildDialog?.state?.mute?.muted).toBe(true)
+    expect(guildDialog?.state?.mute?.until).toBeGreaterThan(Math.floor(Date.now() / 1_000))
+
+    // Real-time gateway events
+    const events: IMEvent[] = []
+    const unsub = await platform.subscribe(session, (e) => { events.push(e) })
+    ;(client as any).emit('raw', { t: 'RELATIONSHIP_ADD', d: { user: { id: '400' }, type: 2 } })
+    ;(client as any).emit('raw', { t: 'RELATIONSHIP_REMOVE', d: { id: '300', type: 2 } })
+    ;(client as any).emit('raw', { t: 'USER_GUILD_SETTINGS_UPDATE', d: { guild_id: guild.id, muted: false, mute_config: null, channel_overrides: [] } })
+    await vi.waitFor(() => expect(events).toHaveLength(3))
+    expect(events).toEqual([
+      { type: 'block', userId: '400', blocked: true },
+      { type: 'block', userId: '300', blocked: false },
+      { type: 'conversation-state', conversationId: `discord:guild:${guild.id}`, patch: { mute: { muted: false } } },
+    ])
+
+    // Outbound REST calls bypass buggy discord.js-selfbot-v13 managers
+    await platform.updateConversationState(session, `discord:guild:${guild.id}`, { mute: { muted: true } })
+    await platform.updateConversationState(session, dm.id, { mute: { muted: true }, unreadMark: true })
+    await platform.clearUnreadMentions(session, dm.id)
+    await platform.blockUser(session, dm.id, true)
+    await platform.blockUser(session, '400', false)
+    await platform.upsertFolder(session, { title: 'Games', memberIds: [guild.id ? `discord:guild:${guild.id}` : ''] })
+    await platform.deleteFolder(session, '42')
+
+    expect(calls[0]).toEqual({
+      url: `https://discord.com/api/v9/users/@me/guilds/${guild.id}/settings`,
+      method: 'PATCH',
+      body: { muted: true, mute_config: { selected_time_window: -1, end_time: null } },
+    })
+    expect(calls[1]).toEqual({
+      url: 'https://discord.com/api/v9/users/@me/guilds/@me/settings',
+      method: 'PATCH',
+      body: { channel_overrides: { [dm.id]: { muted: true, mute_config: { selected_time_window: -1, end_time: null } } } },
+    })
+    expect(calls[2]).toEqual({
+      url: `https://discord.com/api/v9/channels/${dm.id}/messages/900000000000000009/ack`,
+      method: 'POST',
+      body: { manual: true, mention_count: 0 },
+    })
+    // Clears mention_count on the current read cursor (900000000000000009) without advancing past unread 900000000000000010.
+    expect(calls[3]).toEqual({
+      url: `https://discord.com/api/v9/channels/${dm.id}/messages/900000000000000009/ack`,
+      method: 'POST',
+      body: { manual: true, mention_count: 0 },
+    })
+    // DM channel ID resolved to recipient user ID '200'
+    expect(calls[4]).toEqual({
+      url: 'https://discord.com/api/v9/users/@me/relationships/200',
+      method: 'PUT',
+      body: { type: 2 },
+    })
+    expect(calls[5]).toEqual({
+      url: 'https://discord.com/api/v9/users/@me/relationships/400',
+      method: 'DELETE',
+      body: undefined,
+    })
+    expect(calls[6]?.url).toBe('https://discord.com/api/v9/users/@me/settings')
+    expect((calls[6]?.body as any)?.guild_folders?.some((f: any) => f.id === null && f.guild_ids[0] === '700000000000000099')).toBe(true)
+
+    await unsub()
   })
 })

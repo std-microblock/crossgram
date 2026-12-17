@@ -9,15 +9,15 @@ import {
   type PartialMessage, type PartialMessageReaction, Permissions, type TextChannel, type ThreadChannel, type User,
 } from 'discord.js-selfbot-v13'
 import {
-  clampLimit, formatError, isPlainObject, mapConcurrent, normalizeHttpUrl, readMediaSource,
-  resolvePlatformPluginId, SingleFlight, slicePage, streamResponseSlice, unixNow,
-  type IMConversation, type IMConversationMember, type IMConversationMemberPage, type IMConversationPermissions,
-  type IMConversationRef, type IMDialog, type IMDialogPage, type IMDownloadOptions, type IMEvent,
-  type IMForwardMessagesOptions, type IMHistoryPage, type IMHistoryQuery, type IMMedia, type IMMessage,
-  type IMMessageInput, type IMMessageTarget, type IMPageQuery, type IMPlatform, type IMReactionContext,
-  type IMReactionDefinition, type IMReactionResource, type IMReactionTarget, type IMReadTarget, type IMTextEntity,
-  type IMTransferOptions, type IMUser, type IMUserPage, type JsonObject, type PlatformCapabilities,
-  type PlatformSession, type Unsubscribe,
+  clampLimit, createSyncConfigSchema, formatError, isPlainObject, jsonEquals, KeyedQueue, mapConcurrent,
+  normalizeHttpUrl, readMediaSource, resolvePlatformPluginId, SingleFlight, slicePage, streamResponseSlice, unixNow,
+  type IMConversation, type IMConversationFolder, type IMConversationMember, type IMConversationMemberPage,
+  type IMConversationPermissions, type IMConversationRef, type IMConversationState, type IMDialog, type IMDialogPage,
+  type IMDownloadOptions, type IMEvent, type IMForwardMessagesOptions, type IMHistoryPage, type IMHistoryQuery,
+  type IMMarkReadResult, type IMMedia, type IMMessage, type IMMessageInput, type IMMessageTarget, type IMMuteState,
+  type IMPageQuery, type IMPlatform, type IMReactionContext, type IMReactionDefinition, type IMReactionResource,
+  type IMReactionTarget, type IMReadTarget, type IMTextEntity, type IMTransferOptions, type IMUser, type IMUserPage,
+  type JsonObject, type PlatformCapabilities, type PlatformSession, type SyncConfig, type Unsubscribe,
 } from '@mtproto-relay/bridge'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
@@ -33,6 +33,7 @@ export interface Config {
   includeBots?: boolean
   proxy?: string
   downloadChunkSize?: number
+  sync?: Partial<SyncConfig>
 }
 
 export const Config = z.object({
@@ -40,6 +41,8 @@ export const Config = z.object({
   includeBots: z.boolean().default(true),
   proxy: z.string().role('secret'),
   downloadChunkSize: z.natural().min(1).default(256 * 1024),
+  // Discord selfbot 写好友/拉黑关系接口存在一定风控风险，默认关闭拉黑双向同步。
+  sync: createSyncConfigSchema({ block: false }),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export const name = 'im-platform-discord-userbot'
@@ -48,6 +51,19 @@ export const inject = ['imPlatform']
 interface ReadState {
   lastMessageId?: string
   mentionCount: number
+  manualUnread?: boolean
+}
+
+interface GuildSettingsEntry {
+  mute?: IMMuteState
+  channelOverrides: Map<string, IMMuteState>
+}
+
+interface RawGuildFolder {
+  id: number | null
+  name: string | null
+  guild_ids: string[]
+  color?: number | null
 }
 
 type DiscordGuildChannel = TextChannel | NewsChannel | ThreadChannel
@@ -81,7 +97,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => {
     const platform = new DiscordPlatform(config, {}, ctx.logger('platform-discord'))
     try {
-      const unregister = ctx.imPlatform.register(platform, id)
+      const unregister = ctx.imPlatform.register(platform, id, { sync: config.sync })
       return async () => { try { await unregister() } finally { await platform.stop() } }
     } catch (error) {
       void platform.stop().catch(() => {})
@@ -94,7 +110,14 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
   readonly platformKind = 'discord'
   readonly capabilities: PlatformCapabilities = {
     history: true,
-    sync: { readState: { read: true, write: true, events: true } },
+    sync: {
+      readState: { read: true, write: true, events: true, partial: true, markAll: true },
+      unreadMentions: { read: true, clear: true, events: true },
+      unreadMark: { read: true, write: true, events: true },
+      mute: { read: true, write: true, events: true, timed: true, direct: true, group: true, topic: true },
+      folders: { read: true, write: true, events: true, memberKinds: ['channel'], mutuallyExclusive: true },
+      block: { read: true, write: true, events: true },
+    },
     send: { text: true, images: true, files: true, mixed: true, maxTextLength: 2_000, maxMedia: 10 },
     conversations: { groups: true, channels: true, subchannels: true },
     members: { list: true, administrators: true, permissions: true },
@@ -114,6 +137,10 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
   private readonly includeBots: boolean
   private readonly downloadChunkSize: number
   private readonly readStates = new Map<string, ReadState>()
+  private readonly guildSettings = new Map<string, GuildSettingsEntry>()
+  private readonly blockedUsers = new Set<string>()
+  private guildFolders: RawGuildFolder[] = []
+  private readonly folderQueue = new KeyedQueue()
   private readonly handlers = new Map<string, EventHandler>()
   private readonly unsubscribers = new Set<() => void>()
   private readonly originNonces = new Map<string, ReturnType<typeof setTimeout> | undefined>()
@@ -390,10 +417,173 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
     return output
   }
 
-  async markRead(_session: PlatformSession, target: IMReadTarget): Promise<void> {
+  async markRead(_session: PlatformSession, target: IMReadTarget): Promise<IMMarkReadResult | void> {
     const channel = await this.readyChannel(target.conversationId)
-    await (await channel.messages.fetch(target.messageId)).markRead()
-    this.readStates.set(channel.id, { lastMessageId: target.messageId, mentionCount: 0 })
+    const messageId = target.markAll
+      ? (channel.lastMessageId ?? target.messageId)
+      : (target.messageId ?? channel.lastMessageId)
+    if (!messageId || isSyntheticTopicMessageId(messageId)) return
+    await this.discordApi('POST', `/channels/${channel.id}/messages/${messageId}/ack`, { token: null })
+    const isFull = Boolean(target.markAll || !channel.lastMessageId || messageId === channel.lastMessageId)
+    this.readStates.set(channel.id, { lastMessageId: messageId, mentionCount: 0, manualUnread: false })
+    return { ...(isFull ? { unreadCount: 0 } : {}), readMessageId: messageId }
+  }
+
+  async clearUnreadMentions(_session: PlatformSession, conversationId: string): Promise<void> {
+    const channel = await this.readyChannel(conversationId)
+    // 优先锚定当前 read_state.lastMessageId，避免仅清 `@` 提及红点时悄悄把未读普通消息一并标为已读。
+    const messageId = this.readStates.get(channel.id)?.lastMessageId ?? channel.lastMessageId
+    if (!messageId || isSyntheticTopicMessageId(messageId)) return
+    await this.discordApi('POST', `/channels/${channel.id}/messages/${messageId}/ack`, { manual: true, mention_count: 0 })
+    const prev = this.readStates.get(channel.id)
+    this.readStates.set(channel.id, { ...prev, lastMessageId: prev?.lastMessageId ?? messageId, mentionCount: 0 })
+  }
+
+  async updateConversationState(
+    session: PlatformSession,
+    conversationId: string,
+    patch: Pick<IMConversationState, 'mute' | 'archived' | 'pinned' | 'pinOrder' | 'unreadMark'>,
+  ): Promise<void> {
+    await this.ensureReady()
+    if (patch.mute !== undefined) {
+      const payload = formatDiscordMute(patch.mute)
+      const guildId = parseGuildConversationId(conversationId)
+      if (guildId) {
+        // 绕开 `discord.js-selfbot-v13` `GuildSettingManager.edit()` 调错 `/users/@me/settings` 路由的缺陷。
+        await this.discordApi('PATCH', `/users/@me/guilds/${guildId}/settings`, payload)
+        const entry = this.ensureGuildSettings(guildId)
+        entry.mute = { ...patch.mute }
+      } else {
+        const channel = await this.readyChannel(conversationId)
+        const scope = isGuildChannel(channel) ? channel.guild.id : '@me'
+        await this.discordApi('PATCH', `/users/@me/guilds/${scope}/settings`, {
+          channel_overrides: { [channel.id]: payload },
+        })
+        const entry = this.ensureGuildSettings(scope)
+        entry.channelOverrides.set(channel.id, { ...patch.mute })
+      }
+    }
+    if (patch.unreadMark !== undefined) {
+      if (!patch.unreadMark) {
+        await this.markRead(session, { conversationId, markAll: true })
+      } else {
+        const channel = await this.readyChannel(conversationId)
+        const lastId = channel.lastMessageId ?? this.readStates.get(channel.id)?.lastMessageId
+        if (!lastId || !/^\d+$/.test(lastId) || BigInt(lastId) <= 1n) return
+        const cached = [...channel.messages.cache.values()]
+          .filter((item) => isUsableMessage(item) && compareSnowflakes(item.id, lastId) < 0)
+          .sort((a, b) => compareSnowflakes(b.id, a.id))
+        const anchorId = cached[0]?.id ?? String(BigInt(lastId) - 1n)
+        // 显式传 `mention_count: 0`，避免复刻 selfbot 库 `Message.markUnread()` 硬编码 `mention_count: 1` 伪造 `@` 红点。
+        await this.discordApi('POST', `/channels/${channel.id}/messages/${anchorId}/ack`, { manual: true, mention_count: 0 })
+        this.readStates.set(channel.id, { lastMessageId: anchorId, mentionCount: 0, manualUnread: true })
+      }
+    }
+  }
+
+  async blockUser(_session: PlatformSession, userId: string, blocked: boolean): Promise<void> {
+    await this.ensureReady()
+    const maybeDm = this.client.channels.cache.get(userId)
+    const targetUserId = maybeDm?.type === 'DM' ? maybeDm.recipient.id : userId
+    // 绕开 `discord.js-selfbot-v13` `RelationshipManager.addBlocked()` / `deleteRelationship()` 直接抛错的问题。
+    if (blocked) {
+      await this.discordApi('PUT', `/users/@me/relationships/${encodeURIComponent(targetUserId)}`, { type: 2 })
+      this.blockedUsers.add(targetUserId)
+    } else {
+      await this.discordApi('DELETE', `/users/@me/relationships/${encodeURIComponent(targetUserId)}`)
+      this.blockedUsers.delete(targetUserId)
+    }
+  }
+
+  async getBlockedUsers(): Promise<string[]> {
+    await this.ensureReady()
+    const blockedCache = (this.client.relationships as { blockedCache?: Map<string, unknown> } | undefined)?.blockedCache
+    if (!this.blockedUsers.size && blockedCache?.size) {
+      for (const id of blockedCache.keys()) this.blockedUsers.add(id)
+    }
+    return [...this.blockedUsers]
+  }
+
+  async getFolders(): Promise<IMConversationFolder[]> {
+    await this.ensureReady()
+    return this.mapGuildFolders()
+  }
+
+  upsertFolder(_session: PlatformSession, input: { id?: string, title: string, memberIds: readonly string[] }): Promise<IMConversationFolder> {
+    return this.folderQueue.run('folders', async () => {
+      await this.ensureReady()
+      const guildIds = [...new Set(input.memberIds.map((id) => parseGuildConversationId(id)).filter((id): id is string => Boolean(id)))]
+      const moving = new Set(guildIds)
+      const numericId = input.id !== undefined && /^\d+$/.test(input.id) ? Number(input.id) : null
+      const next: RawGuildFolder[] = []
+      let updated: RawGuildFolder | undefined
+      for (const entry of this.guildFolders) {
+        if (numericId !== null && entry.id === numericId) {
+          updated = { ...entry, name: input.title, guild_ids: guildIds }
+          next.push(updated)
+          continue
+        }
+        const remaining = entry.guild_ids.filter((gid) => !moving.has(gid))
+        if (remaining.length) next.push({ ...entry, guild_ids: remaining })
+      }
+      if (!updated) {
+        const usedIds = new Set(next.map((entry) => entry.id).filter((id): id is number => typeof id === 'number'))
+        let newId = 1 + (Date.now() % 1_000_000_000)
+        while (usedIds.has(newId)) newId++
+        updated = { id: numericId ?? newId, name: input.title, guild_ids: guildIds, color: null }
+        next.push(updated)
+      }
+      await this.saveGuildFolders(next)
+      return {
+        id: String(updated.id),
+        title: updated.name ?? input.title,
+        memberIds: updated.guild_ids.map(guildConversationId),
+      }
+    })
+  }
+
+  deleteFolder(_session: PlatformSession, folderId: string): Promise<void> {
+    return this.folderQueue.run('folders', async () => {
+      await this.ensureReady()
+      const numericId = /^\d+$/.test(folderId) ? Number(folderId) : null
+      if (numericId === null) return
+      const next: RawGuildFolder[] = []
+      let removed = false
+      for (const entry of this.guildFolders) {
+        if (entry.id === numericId) {
+          removed = true
+          // 将原文件夹内的服务器拆回未分组条目，避免丢弃排序。
+          for (const gid of entry.guild_ids) next.push({ id: null, name: null, guild_ids: [gid] })
+          continue
+        }
+        next.push(entry)
+      }
+      if (!removed) return
+      await this.saveGuildFolders(next)
+    })
+  }
+
+  reorderFolders(_session: PlatformSession, folderIds: readonly string[]): Promise<void> {
+    return this.folderQueue.run('folders', async () => {
+      await this.ensureReady()
+      const byId = new Map<string, RawGuildFolder>()
+      for (const entry of this.guildFolders) {
+        if (isNamedGuildFolder(entry)) byId.set(String(entry.id), entry)
+      }
+      const ordered: RawGuildFolder[] = []
+      const seen = new Set<string>()
+      for (const id of folderIds) {
+        const entry = byId.get(id)
+        if (!entry || seen.has(id)) continue
+        seen.add(id)
+        ordered.push(entry)
+      }
+      for (const entry of this.guildFolders) {
+        if (isNamedGuildFolder(entry) && seen.has(String(entry.id))) continue
+        ordered.push(entry)
+      }
+      await this.saveGuildFolders(ordered)
+    })
   }
 
   async getAvailableReactions(_session: PlatformSession, target: IMReactionTarget): Promise<IMReactionContext> {
@@ -491,31 +681,190 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
     }
   }
 
+  private async discordApi<T = unknown>(method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T | undefined> {
+    const token = this.config.token ?? (this.client.token ?? undefined)
+    if (!token) throw new Error('Discord user token is required')
+    const headers: Record<string, string> = { authorization: token }
+    let encoded: string | undefined
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json'
+      encoded = JSON.stringify(body)
+    }
+    const response = await this.fetchImpl(`https://discord.com/api/v9${path}`, { method, headers, body: encoded })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`Discord API ${method} ${path} failed (${response.status}): ${detail || response.statusText}`)
+    }
+    if (response.status === 204) return undefined
+    const text = await response.text().catch(() => '')
+    return text ? JSON.parse(text) as T : undefined
+  }
+
+  private async saveGuildFolders(next: RawGuildFolder[]): Promise<void> {
+    await this.discordApi('PATCH', '/users/@me/settings', { guild_folders: next })
+    this.guildFolders = next
+  }
+
+  private ensureGuildSettings(scope: string): GuildSettingsEntry {
+    let entry = this.guildSettings.get(scope)
+    if (!entry) {
+      entry = { channelOverrides: new Map() }
+      this.guildSettings.set(scope, entry)
+    }
+    return entry
+  }
+
   private handleRaw(packet: { t?: string, d?: any }): void {
     if (packet.t === 'READY') {
-      const entries = Array.isArray(packet.d?.read_state?.entries)
-        ? packet.d.read_state.entries
-        : Array.isArray(packet.d?.read_state) ? packet.d.read_state : []
-      for (const entry of entries) this.updateReadState(entry.id ?? entry.channel_id, entry)
+      const readEntries = unwrapDiscordEntries(packet.d?.read_state)
+      for (const entry of readEntries) this.updateReadState(entry?.id ?? entry?.channel_id, entry)
+      const guildSettings = unwrapDiscordEntries(packet.d?.user_guild_settings)
+      for (const entry of guildSettings) this.ingestGuildSettings(entry, false)
+      if (Array.isArray(packet.d?.user_settings?.guild_folders)) {
+        this.ingestGuildFolders(packet.d.user_settings.guild_folders, false)
+      }
+      if (Array.isArray(packet.d?.relationships)) {
+        this.blockedUsers.clear()
+        for (const rel of packet.d.relationships) {
+          const uid = rel?.user?.id ?? rel?.id
+          if (typeof uid === 'string' && rel?.type === 2) this.blockedUsers.add(uid)
+        }
+      }
       return
     }
-    if (packet.t !== 'MESSAGE_ACK') return
-    const { channel_id: channelId, message_id: messageId } = packet.d ?? {}
-    if (typeof channelId !== 'string' || typeof messageId !== 'string') return
-    this.updateReadState(channelId, packet.d)
-    const channel = this.resolveChannel(channelId)
-    const conversationId = channel ? this.mapConversation(channel).id : channelId
-    for (const handler of this.handlers.values()) {
-      this.dispatch(handler, { type: 'read', conversationId, upToMessageId: messageId })
+    if (packet.t === 'MESSAGE_ACK') {
+      const { channel_id: channelId, message_id: messageId, manual } = packet.d ?? {}
+      if (typeof channelId !== 'string' || typeof messageId !== 'string') return
+      const mentionCount = typeof packet.d?.mention_count === 'number' ? Math.max(0, packet.d.mention_count) : 0
+      const channel = this.resolveChannel(channelId)
+      const lastId = channel?.lastMessageId ?? undefined
+      const isManualUnread = manual === true && Boolean(lastId && /^\d+$/.test(lastId) && /^\d+$/.test(messageId) && compareSnowflakes(messageId, lastId) < 0)
+      this.updateReadState(channelId, packet.d, isManualUnread)
+      const conversationId = channel ? this.mapConversation(channel).id : channelId
+      const isAtLatest = Boolean(lastId && messageId === lastId)
+      this.broadcast({
+        type: 'read',
+        conversationId,
+        upToMessageId: messageId,
+        ...(isAtLatest && !isManualUnread ? { unreadCount: 0 } : {}),
+        unreadMentions: { count: mentionCount },
+        clearMentions: mentionCount === 0,
+        clearUnreadMark: !isManualUnread,
+      })
+      if (isManualUnread) {
+        this.broadcast({ type: 'conversation-state', conversationId, patch: { unreadMark: true } })
+      }
+      return
+    }
+    if (packet.t === 'USER_GUILD_SETTINGS_UPDATE') {
+      this.ingestGuildSettings(packet.d, true)
+      return
+    }
+    if (packet.t === 'USER_SETTINGS_UPDATE') {
+      if (Array.isArray(packet.d?.guild_folders)) {
+        this.ingestGuildFolders(packet.d.guild_folders, true)
+      }
+      return
+    }
+    if (packet.t === 'RELATIONSHIP_ADD' || packet.t === 'RELATIONSHIP_UPDATE' || packet.t === 'RELATIONSHIP_REMOVE') {
+      const uid = packet.d?.user?.id ?? packet.d?.id
+      if (typeof uid !== 'string') return
+      const wasBlocked = this.blockedUsers.has(uid)
+      const nextBlocked = packet.t !== 'RELATIONSHIP_REMOVE' && packet.d?.type === 2
+      if (nextBlocked) this.blockedUsers.add(uid)
+      else this.blockedUsers.delete(uid)
+      if (wasBlocked !== nextBlocked) {
+        this.broadcast({ type: 'block', userId: uid, blocked: nextBlocked })
+      }
     }
   }
 
-  private updateReadState(channelId: unknown, input: any): void {
+  private ingestGuildSettings(raw: any, emit: boolean): void {
+    if (!raw || typeof raw !== 'object') return
+    const scope = typeof raw.guild_id === 'string' ? raw.guild_id : '@me'
+    const entry = this.ensureGuildSettings(scope)
+    if (scope !== '@me' && (typeof raw.muted === 'boolean' || raw.mute_config !== undefined)) {
+      const nextMute = parseDiscordMute(raw)
+      const prevMute = entry.mute
+      entry.mute = nextMute
+      if (emit && !jsonEquals(prevMute ?? null, nextMute)) {
+        this.broadcast({
+          type: 'conversation-state',
+          conversationId: guildConversationId(scope),
+          patch: { mute: nextMute },
+        })
+      }
+    }
+    const overrides = Array.isArray(raw.channel_overrides) ? raw.channel_overrides : []
+    const seen = new Set<string>()
+    for (const ov of overrides) {
+      if (typeof ov?.channel_id !== 'string') continue
+      seen.add(ov.channel_id)
+      if (typeof ov.muted !== 'boolean' && ov.mute_config === undefined) continue
+      const nextMute = parseDiscordMute(ov)
+      const prevMute = entry.channelOverrides.get(ov.channel_id)
+      entry.channelOverrides.set(ov.channel_id, nextMute)
+      if (emit && !jsonEquals(prevMute ?? null, nextMute)) {
+        const ch = this.resolveChannel(ov.channel_id)
+        const cid = ch ? this.mapConversation(ch).id : ov.channel_id
+        this.broadcast({ type: 'conversation-state', conversationId: cid, patch: { mute: nextMute } })
+      }
+    }
+    if (emit && Array.isArray(raw.channel_overrides)) {
+      for (const [cid, prevMute] of [...entry.channelOverrides]) {
+        if (seen.has(cid)) continue
+        entry.channelOverrides.delete(cid)
+        if (prevMute.muted) {
+          const fallback = scope !== '@me' ? (entry.mute ?? { muted: false }) : { muted: false }
+          const ch = this.resolveChannel(cid)
+          this.broadcast({ type: 'conversation-state', conversationId: ch ? this.mapConversation(ch).id : cid, patch: { mute: fallback } })
+        }
+      }
+    }
+  }
+
+  private ingestGuildFolders(raw: readonly any[], emit: boolean): void {
+    const prev = this.mapGuildFolders()
+    this.guildFolders = raw
+      .filter((item) => item && typeof item === 'object' && Array.isArray(item.guild_ids))
+      .map((item) => ({
+        id: typeof item.id === 'number' ? item.id : null,
+        name: typeof item.name === 'string' ? item.name : null,
+        guild_ids: item.guild_ids.filter((gid: unknown): gid is string => typeof gid === 'string'),
+        ...(item.color !== undefined ? { color: item.color } : {}),
+      }))
+    const next = this.mapGuildFolders()
+    if (emit && !jsonEquals(prev, next)) {
+      this.broadcast({ type: 'folders-snapshot', folders: next })
+    }
+  }
+
+  private mapGuildFolders(): IMConversationFolder[] {
+    const output: IMConversationFolder[] = []
+    for (const entry of this.guildFolders) {
+      if (!isNamedGuildFolder(entry)) continue
+      output.push({
+        id: String(entry.id),
+        title: entry.name?.trim() || 'Folder',
+        memberIds: entry.guild_ids.map(guildConversationId),
+        order: output.length,
+      })
+    }
+    return output
+  }
+
+  private broadcast(event: IMEvent<DiscordMediaLocator>): void {
+    for (const handler of this.handlers.values()) this.dispatch(handler, event)
+  }
+
+  private updateReadState(channelId: unknown, input: any, manualUnread?: boolean): void {
     if (typeof channelId !== 'string') return
-    const lastMessageId = input.last_message_id ?? input.message_id
+    const lastMessageId = input?.last_message_id ?? input?.message_id
+    const prev = this.readStates.get(channelId)
     this.readStates.set(channelId, {
-      lastMessageId: typeof lastMessageId === 'string' ? lastMessageId : undefined,
-      mentionCount: typeof input.mention_count === 'number' ? input.mention_count : 0,
+      lastMessageId: typeof lastMessageId === 'string' ? lastMessageId : prev?.lastMessageId,
+      mentionCount: typeof input?.mention_count === 'number' ? Math.max(0, input.mention_count) : 0,
+      manualUnread: manualUnread ?? prev?.manualUnread,
     })
   }
 
@@ -585,15 +934,47 @@ export class DiscordPlatform implements IMPlatform<DiscordMediaLocator> {
     const lastMessage = messages[0] ?? await this.fetchUsableMessage(channel, lastId, fetchMessages)
     const readMessage = await this.fetchUsableMessage(channel, readId, fetchMessages)
     const selfId = this.selfUser().id
+    const conversation = this.mapConversation(channel)
+    const convState = this.buildConversationState(channel, conversation)
     return {
-      conversation: this.mapConversation(channel),
+      conversation,
       unreadCount: unread ? Math.max(1, messages.filter((item) => item.author.id !== selfId).length) : 0,
+      ...(convState ? { state: convState } : {}),
       lastMessage: includeTopicPlaceholder && isGuildChannel(channel)
         ? this.topicPlaceholder(channel)
         : this.shouldExposeMessage(lastMessage) ? this.mapMessage(lastMessage) : undefined,
       readInboxMaxMessage: fetchMessages && this.shouldExposeMessage(readMessage)
         ? this.mapMessage(readMessage)
         : undefined,
+    }
+  }
+
+  private buildConversationState(channel: DiscordChannel, conversation: IMConversation<DiscordMediaLocator>): IMConversationState | undefined {
+    const guildId = parseGuildConversationId(conversation.id)
+    let mute: IMMuteState | undefined
+    if (guildId) {
+      mute = this.guildSettings.get(guildId)?.mute
+    } else if (isGuildChannel(channel)) {
+      mute = this.guildSettings.get(channel.guild.id)?.channelOverrides.get(channel.id)
+    } else {
+      mute = this.guildSettings.get('@me')?.channelOverrides.get(channel.id)
+    }
+    const read = this.readStates.get(channel.id)
+    let mentionCount: number | undefined
+    if (guildId && isGuildChannel(channel)) {
+      const visible = visibleGuildChannels(channel.guild, this.selfUser())
+      if (visible.some((ch) => this.readStates.has(ch.id))) {
+        mentionCount = visible.reduce((sum, ch) => sum + (this.readStates.get(ch.id)?.mentionCount ?? 0), 0)
+      }
+    } else if (read) {
+      mentionCount = read.mentionCount
+    }
+    const unreadMark = read?.manualUnread === true ? true : undefined
+    if (mute === undefined && mentionCount === undefined && unreadMark === undefined) return undefined
+    return {
+      ...(mute !== undefined ? { mute } : {}),
+      ...(mentionCount !== undefined ? { unreadMentions: { count: mentionCount } } : {}),
+      ...(unreadMark !== undefined ? { unreadMark } : {}),
     }
   }
 
@@ -1055,4 +1436,40 @@ function compareSnowflakes(left: string, right: string): number {
   const a = BigInt(left)
   const b = BigInt(right)
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+function unwrapDiscordEntries(value: any): any[] {
+  if (Array.isArray(value?.entries)) return value.entries
+  return Array.isArray(value) ? value : []
+}
+
+function isNamedGuildFolder(entry: RawGuildFolder): entry is RawGuildFolder & { id: number } {
+  return typeof entry.id === 'number' && (Boolean(entry.name?.trim()) || entry.guild_ids.length > 0)
+}
+
+function parseDiscordMute(raw: any): IMMuteState {
+  if (raw?.muted !== true) return { muted: false }
+  const endTime = raw?.mute_config?.end_time
+  if (typeof endTime === 'string' && endTime) {
+    const ms = Date.parse(endTime)
+    if (Number.isFinite(ms)) {
+      const sec = Math.floor(ms / 1_000)
+      return sec > unixNow() ? { muted: true, until: sec } : { muted: false }
+    }
+  }
+  return { muted: true }
+}
+
+function formatDiscordMute(mute: IMMuteState): Record<string, unknown> {
+  if (!mute.muted) return { muted: false, mute_config: null }
+  if (mute.until !== undefined && Number.isFinite(mute.until)) {
+    return {
+      muted: true,
+      mute_config: {
+        selected_time_window: Math.max(0, Math.trunc(mute.until - unixNow())),
+        end_time: new Date(mute.until * 1_000).toISOString(),
+      },
+    }
+  }
+  return { muted: true, mute_config: { selected_time_window: -1, end_time: null } }
 }

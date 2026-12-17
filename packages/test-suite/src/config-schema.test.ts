@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { Config as bridgeConfig } from '../../bridge/src/index.js'
+import { Config as bridgeConfig, DEFAULT_SYNC_CONFIG } from '../../bridge/src/index.js'
 import { Config as debugConfig } from '../../mtproto-debug/src/index.js'
 import { Config as mtprotoConfig } from '../../mtproto/src/index.js'
 import { Config as statisticsConfig } from '../../mtproto-statistics/src/index.js'
 import { Config as adminBotConfig } from '../../platform-admin-bot/src/index.js'
 import { Config as qqntConfig } from '../../platform-crossgram/src/index.js'
 import { Config as discordConfig } from '../../platform-discord/src/index.js'
+import { Config as larkConfig } from '../../platform-lark/src/index.js'
 import { Config as matrixConfig } from '../../platform-matrix/src/index.js'
 import { Config as wechatConfig } from '../../platform-wechat/src/index.js'
 import { Config as staticConfig } from '../../platform-static/src/index.js'
@@ -41,15 +42,15 @@ const cases = [
   ]],
   ['qqnt', qqntConfig, [
     'endpoint', 'webSocketEndpoint', 'token', 'grayTipFilters',
-    'generatePreviews', 'previewConcurrency', 'timeouts',
+    'generatePreviews', 'previewConcurrency', 'timeouts', 'sync',
   ]],
-  ['discord', discordConfig, ['token', 'includeBots', 'proxy', 'downloadChunkSize']],
-  ['matrix', matrixConfig, ['homeserver', 'accessToken', 'userId', 'proxy', 'syncTimeoutMs', 'requestTimeoutMs']],
+  ['discord', discordConfig, ['token', 'includeBots', 'proxy', 'downloadChunkSize', 'sync']],
+  ['matrix', matrixConfig, ['homeserver', 'accessToken', 'userId', 'proxy', 'syncTimeoutMs', 'requestTimeoutMs', 'sync']],
   ['wechat', wechatConfig, [
-    'endpoint', 'callbackPort', 'requestTimeoutMs', 'maxCallbackBytes', 'maxCallbackConnections',
+    'endpoint', 'callbackPort', 'requestTimeoutMs', 'maxCallbackBytes', 'maxCallbackConnections', 'sync',
   ]],
-  ['static', staticConfig, ['instanceId', 'mediaPath', 'transferChunkSize', 'eventIntervalMs', 'historySize']],
-  ['satori', satoriConfig, ['bot']],
+  ['static', staticConfig, ['instanceId', 'mediaPath', 'transferChunkSize', 'eventIntervalMs', 'historySize', 'sync']],
+  ['satori', satoriConfig, ['bot', 'sync']],
   ['satori-exporter', exporterConfig, ['platformId', 'platform', 'maxMediaBytes', 'userIdSpace']],
   ['qq-flash-transfer-bot', flashTransferConfig, ['maxFiles', 'maxTotalBytes']],
   ['telegram-bot-api', botApiConfig, ['verifierSecret']],
@@ -146,6 +147,7 @@ describe('plugin config schemas', () => {
       requestTimeoutMs: 30_000,
       maxCallbackBytes: 1_048_576,
       maxCallbackConnections: 32,
+      sync: { ...DEFAULT_SYNC_CONFIG },
     })
     expect(statisticsConfig({})).toEqual({
       sampleIntervalMs: 1_000,
@@ -156,6 +158,37 @@ describe('plugin config schemas', () => {
     })
     expect(databaseUpdateStoreConfig({})).toEqual({ retention: 10_000, retentionSeconds: 259_200 })
     expect(memoryUpdateStoreConfig({})).toEqual({ retention: 1_000 })
+  })
+
+  it('exposes explicit sync defaults and WebUI metadata for every platform adapter', () => {
+    const discordDefaults = { ...DEFAULT_SYNC_CONFIG, block: false }
+    const adapters = [
+      ['qqnt', qqntConfig, {}, DEFAULT_SYNC_CONFIG],
+      ['discord', discordConfig, { token: 'user-token' }, discordDefaults],
+      ['matrix', matrixConfig, { homeserver: 'https://matrix.example.org', accessToken: 'token' }, DEFAULT_SYNC_CONFIG],
+      ['lark', larkConfig, { appId: 'cli_a', appSecret: 'secret' }, DEFAULT_SYNC_CONFIG],
+      ['wechat', wechatConfig, {}, DEFAULT_SYNC_CONFIG],
+      ['static', staticConfig, {}, DEFAULT_SYNC_CONFIG],
+      ['satori', satoriConfig, {}, DEFAULT_SYNC_CONFIG],
+    ] as const
+    for (const [name, schema, input, expected] of adapters) {
+      expect((schema as (v: unknown) => { sync: unknown })(input).sync, `${name}.sync`).toEqual(expected)
+      const json = schema.toJSON()
+      const root = json.refs[json.uid]
+      const syncUid = root.dict?.sync as unknown as number | undefined
+      expect(syncUid, `${name} sync schema uid`).toBeDefined()
+      const syncNode = json.refs[syncUid!]
+      expect(syncNode.meta.description, `${name} sync description`).toBeTruthy()
+      expect(syncNode.meta.default, `${name} sync default`).toEqual(expected)
+      for (const [feature, defaultValue] of Object.entries(expected)) {
+        const fieldUid = syncNode.dict?.[feature] as unknown as number | undefined
+        expect(fieldUid, `${name}.sync.${feature}`).toBeDefined()
+        const fieldNode = json.refs[fieldUid!]
+        expect(fieldNode.type).toBe('boolean')
+        expect(fieldNode.meta.default).toBe(defaultValue)
+        expect(fieldNode.meta.description).toBeTruthy()
+      }
+    }
   })
 
   it('validates and normalizes alternate bridge endpoints', () => {

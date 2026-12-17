@@ -23,7 +23,7 @@ export class MatrixHttpError extends Error {
 }
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT'
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   query?: Record<string, string | number | boolean | undefined>
   headers?: HeadersInit
   body?: unknown
@@ -159,6 +159,50 @@ export class MatrixClient {
     return this.request(roomPath(roomId, 'read_markers'), {
       method: 'POST',
       body: { 'm.fully_read': eventId, 'm.read': eventId },
+    })
+  }
+
+  getAccountData<T = Record<string, unknown>>(userId: string, type: string): Promise<T> {
+    return this.request(`/_matrix/client/v3/user/${enc(userId)}/account_data/${enc(type)}`)
+  }
+
+  setAccountData(userId: string, type: string, content: unknown): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/user/${enc(userId)}/account_data/${enc(type)}`, {
+      method: 'PUT',
+      body: content,
+    })
+  }
+
+  setRoomAccountData(userId: string, roomId: string, type: string, content: unknown): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/user/${enc(userId)}/rooms/${enc(roomId)}/account_data/${enc(type)}`, {
+      method: 'PUT',
+      body: content,
+    })
+  }
+
+  setRoomTag(userId: string, roomId: string, tag: string, content: { order?: number } = {}): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/user/${enc(userId)}/rooms/${enc(roomId)}/tags/${enc(tag)}`, {
+      method: 'PUT',
+      body: content,
+    })
+  }
+
+  deleteRoomTag(userId: string, roomId: string, tag: string): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/user/${enc(userId)}/rooms/${enc(roomId)}/tags/${enc(tag)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  setPushRule(roomId: string, content: unknown): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/pushrules/global/override/${enc(roomId)}`, {
+      method: 'PUT',
+      body: content,
+    })
+  }
+
+  deletePushRule(roomId: string): Promise<unknown> {
+    return this.request(`/_matrix/client/v3/pushrules/global/override/${enc(roomId)}`, {
+      method: 'DELETE',
     })
   }
 

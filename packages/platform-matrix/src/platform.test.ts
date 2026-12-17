@@ -263,6 +263,181 @@ describe('MatrixPlatform', () => {
     await expect(unsubscribe()).resolves.toBeUndefined()
     await expect(platform.subscribe(session, () => {})).rejects.toThrow('Matrix platform has stopped')
   })
+
+  it('syncs push rules, tags, marked_unread, private receipts, mentions, ignored users, and u.* folders', async () => {
+    const requests: Array<{ method: string, path: string, body?: unknown }> = []
+    let ignoredUsers: Record<string, Record<string, never>> = { '@old:example.org': {} }
+    let syncCall = 0
+    const fetch = routeFetch(async (url, init) => {
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      requests.push({ method, path: url.pathname, body })
+      if (url.pathname.endsWith('/sync')) {
+        syncCall++
+        if (syncCall === 1) {
+          return json({
+            next_batch: 's1',
+            account_data: {
+              events: [
+                { type: 'm.ignored_user_list', content: { ignored_users: ignoredUsers } },
+                {
+                  type: 'm.push_rules',
+                  content: {
+                    global: {
+                      override: [{
+                        rule_id: '!r1:example.org',
+                        enabled: true,
+                        conditions: [{ kind: 'event_match', key: 'room_id', pattern: '!r1:example.org' }],
+                        actions: [],
+                      }],
+                    },
+                  },
+                },
+              ],
+            },
+            rooms: {
+              join: {
+                '!r1:example.org': {
+                  state: { events: [event('m.room.name', { name: 'R1' }, { stateKey: '' })] },
+                  account_data: {
+                    events: [
+                      { type: 'm.tag', content: { tags: { 'm.favourite': { order: 0.25 }, 'm.lowpriority': {}, 'u.Work': {} } } },
+                      { type: 'com.famedly.marked_unread', content: { unread: true } },
+                      { type: 'm.fully_read', content: { event_id: '$e1' } },
+                    ],
+                  },
+                  unread_notifications: { notification_count: 2, highlight_count: 1 },
+                  timeline: {
+                    events: [
+                      event('m.room.message', {
+                        msgtype: 'm.text',
+                        body: 'hi @me and @room',
+                        'm.mentions': { user_ids: ['@me:example.org'], room: true },
+                      }, { id: '$e2', sender: '@alice:example.org', ts: 5_000 }),
+                    ],
+                  },
+                },
+              },
+            },
+          } satisfies MatrixSyncResponse)
+        }
+        return pendingUntilAbort(init?.signal)
+      }
+      if (url.pathname.endsWith('/account_data/m.ignored_user_list') && method === 'GET') {
+        return json({ ignored_users: ignoredUsers })
+      }
+      if (url.pathname.endsWith('/account_data/m.ignored_user_list') && method === 'PUT') {
+        ignoredUsers = body.ignored_users
+        return json({})
+      }
+      if (method === 'DELETE' && url.pathname.includes('!missing')) {
+        return new Response(JSON.stringify({ errcode: 'M_NOT_FOUND', error: 'missing' }), { status: 404 })
+      }
+      return json({})
+    })
+
+    const platform = createPlatform(fetch, { userId: '@me:example.org' })
+    const dialogs = await platform.getDialogs(session)
+    expect(dialogs.dialogs[0]).toMatchObject({
+      unreadCount: 2,
+      state: {
+        mute: { muted: true },
+        pinned: true,
+        pinOrder: 0.25,
+        archived: true,
+        unreadMark: true,
+        unreadMentions: { count: 1 },
+      },
+    })
+    expect(dialogs.dialogs[0]?.lastMessage?.content.parts[0]).toMatchObject({
+      type: 'text',
+      entities: expect.arrayContaining([
+        { type: 'mention', offset: 3, length: 3, userId: '@me:example.org' },
+        { type: 'mention-all', offset: 11, length: 5 },
+      ]),
+    })
+    expect(await platform.getBlockedUsers()).toEqual(['@old:example.org'])
+    expect(await platform.getFolders()).toEqual([{ id: 'u.Work', title: 'Work', memberIds: ['!r1:example.org'], order: 0 }])
+
+    // markRead also clears m.marked_unread when currently true
+    await platform.markRead(session, { conversationId: '!r1:example.org', messageId: '$e2' })
+    expect(requests.some((r) => r.method === 'POST' && r.path.endsWith('/read_markers'))).toBe(true)
+    expect(requests.some((r) => r.method === 'PUT' && r.path.endsWith('/account_data/m.marked_unread') && (r.body as any)?.unread === false)).toBe(true)
+
+    // updateConversationState writes push rule, tags, and marked_unread
+    await platform.updateConversationState(session, '!r1:example.org', {
+      mute: { muted: false }, archived: false, pinned: true, pinOrder: 0.5, unreadMark: true,
+    })
+    expect(requests.some((r) => r.method === 'DELETE' && r.path.includes('/pushrules/global/override/'))).toBe(true)
+    expect(requests.some((r) => r.method === 'DELETE' && r.path.endsWith('/tags/m.lowpriority'))).toBe(true)
+    expect(requests.some((r) => r.method === 'PUT' && r.path.endsWith('/tags/m.favourite') && (r.body as any)?.order === 0.5)).toBe(true)
+
+    // Concurrent blockUser calls are serialized without losing either user
+    await Promise.all([
+      platform.blockUser(session, '@b1:example.org', true),
+      platform.blockUser(session, '@b2:example.org', true),
+    ])
+    expect(Object.keys(ignoredUsers).sort()).toEqual(['@b1:example.org', '@b2:example.org', '@old:example.org'])
+
+    // Folder rename + member update
+    const renamed = await platform.upsertFolder(session, { id: 'u.Work', title: 'Projects', memberIds: ['!r1:example.org', '!r2:example.org'] })
+    expect(renamed).toEqual({ id: 'u.Projects', title: 'Projects', memberIds: ['!r1:example.org', '!r2:example.org'] })
+    expect(requests.some((r) => r.method === 'DELETE' && r.path.includes('!r1%3A') && r.path.endsWith('/tags/u.Work'))).toBe(true)
+    expect(requests.some((r) => r.method === 'PUT' && r.path.includes('!r2%3A') && r.path.endsWith('/tags/u.Projects'))).toBe(true)
+    await platform.deleteFolder(session, 'u.Projects')
+    expect(await platform.getFolders()).toEqual([])
+  })
+
+  it('reads m.read.private receipts and separates room account_data from global account_data', async () => {
+    let call = 0
+    const fetch = routeFetch(async (url, init) => {
+      if (!url.pathname.endsWith('/sync')) return json({})
+      call++
+      if (call === 1) {
+        return json({
+          next_batch: 's0',
+          account_data: { events: [{ type: 'm.push_rules', content: { global: { override: [] } } }] },
+          rooms: { join: { '!r:example.org': { state: { events: [] } } } },
+        })
+      }
+      if (call === 2) {
+        return json({
+          next_batch: 's1',
+          account_data: {
+            events: [{
+              type: 'm.push_rules',
+              content: { global: { override: [{ rule_id: '!r:example.org', enabled: true, conditions: [], actions: [] }] } },
+            }],
+          },
+          rooms: {
+            join: {
+              '!r:example.org': {
+                // Room-level fake m.direct must NOT overwrite global m.direct
+                account_data: { events: [{ type: 'm.direct', content: { '@spoof:example.org': ['!r:example.org'] } }] },
+                ephemeral: {
+                  events: [{
+                    type: 'm.receipt',
+                    content: { '$priv': { 'm.read.private': { '@me:example.org': { ts: 9_999 } } } },
+                  }],
+                },
+                unread_notifications: { notification_count: 0, highlight_count: 0 },
+              },
+            },
+          },
+        })
+      }
+      return pendingUntilAbort(init?.signal)
+    })
+    const platform = createPlatform(fetch, { userId: '@me:example.org' })
+    const events: IMEvent[] = []
+    const unsub = await platform.subscribe(session, (e) => { events.push(e) })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'read')).toBe(true))
+    expect(events).toEqual([
+      { type: 'conversation-state', conversationId: '!r:example.org', patch: { mute: { muted: true } } },
+      { type: 'read', conversationId: '!r:example.org', upToMessageId: '$priv', unreadCount: 0, unreadMentions: { count: 0 }, clearMentions: true },
+    ])
+    await unsub()
+  })
 })
 
 function createPlatform(fetch: typeof globalThis.fetch, extra: Record<string, unknown> = {}) {

@@ -45,6 +45,10 @@ export interface MatrixRoomMessageContent {
     'm.in_reply_to'?: { event_id?: string }
   }
   'm.new_content'?: MatrixRoomMessageContent
+  'm.mentions'?: {
+    user_ids?: string[]
+    room?: boolean
+  }
 }
 
 export interface MatrixSyncResponse {
@@ -58,7 +62,7 @@ export interface MatrixJoinedRoom {
   timeline?: { events?: MatrixEvent[] }
   ephemeral?: { events?: MatrixEvent[] }
   account_data?: { events?: MatrixEvent[] }
-  unread_notifications?: { notification_count?: number }
+  unread_notifications?: { notification_count?: number, highlight_count?: number }
   summary?: {
     'm.heroes'?: string[]
     'm.joined_member_count'?: number
