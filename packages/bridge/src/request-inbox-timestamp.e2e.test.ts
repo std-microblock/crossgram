@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
@@ -86,7 +86,7 @@ describe('undated request inbox delivery e2e', () => {
         return platform
       },
     }
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(ctx.database, undefined, updateStore)
     const updates = new UpdateManager({ database: ctx.database, platforms, store, updateStore, sendUpdate: () => 1 })
     const pushed: tl.RawUpdates[] = []

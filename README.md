@@ -12,12 +12,12 @@ CrossGram 是基于 [cordis](https://github.com/cordiverse/cordis) 与 [mtcute](
 插件与配置在 [app.yml](app.yml) 中声明，核心组件如下：
 
 - **MTProto 服务**（`@mtproto-relay/mtproto`）：处理 MTProto 传输、DH 握手与 Auth Key 存储（配置 `wsPath` 时按需挂载到 `server`）。首次启动时在 `data/rsa-key.json` 生成服务器密钥对，并导出公钥 `data/rsa-key.json.pem` 供客户端配置。
-- **更新存储**（`@mtproto-relay/update-store`）：基于数据库表 `mtproto_update_delivery` 持久化更新投递状态；内存测试可使用子路径导出 `@mtproto-relay/update-store/memory`。
+- **更新存储**（`@mtproto-relay/update-store`）：定义 `updateStore` 抽象服务与 `UpdateStoreBackend` 契约；生产默认使用 `@mtproto-relay/update-store-database`（基于数据库表 `mtproto_update_delivery` 持久化），内存/测试可使用 `@mtproto-relay/update-store-memory`。
 - **Bridge**（`@mtproto-relay/bridge`）：实现 Telegram RPC、虚拟号登录、会话/消息投影、媒体收发与更新推送。`server` 与 `webui` 均通过 `ctx.inject` 可选注入，省略后可无头运行。内部按职责拆分为 `src/rpc/*.ts`、`src/projection/`、`src/store/`、`src/util/`、`src/voice/`、`platform-service.ts` / `platform-subscriptions.ts` / `platform-data.ts`、`update-manager.ts`、`auth.ts`、`dashboard.ts`、`session-service.ts`、`rpc-messages.ts` 与 `rpc-stubs.ts`。
 - **WebUI**（`cordis-webui-react`）：可选的 React 控制台（含 `cordis-webui-react/server` 服务监控页），按需加载各插件的前端扩展。
 - **平台适配器**（`@mtproto-relay/platform-*`）：对接具体 IM 平台，实现 [IMPlatform 接口](docs/IM_PLATFORM.zh.md)。`app.yml` 中的每个适配器实例对应一个平台账号和一个可登录的 Telegram 身份。
 
-其中 `@cordisjs/plugin-timer` 为必需基础服务，由 `mtproto`、`update-store`、`bridge`、`mtproto-debug`、`mtproto-statistics`、`telegram-bot-api`、`group-auto-kick`、`history-backfill` 与 `debug-scripts` 注入使用。
+其中 `@cordisjs/plugin-timer` 为必需基础服务，由 `mtproto`、`update-store-database`、`bridge`、`mtproto-debug`、`mtproto-statistics`、`telegram-bot-api`、`history-backfill` 与 `debug-scripts` 注入使用。
 
 ## 平台支持
 
@@ -133,7 +133,7 @@ MTProto 服务的 `host`/`port` 是实际监听地址；Bridge 的 `serverHost`/
     token: your-qqnt-bridge-token # 省略时读取环境变量 QQNT_BRIDGE_TOKEN
 ```
 
-最小可运行配置还需同时启用 `@cordisjs/plugin-timer`、数据库（`@cordisjs/plugin-database` 及对应驱动）与 `@mtproto-relay/update-store`；省略 `@cordisjs/plugin-server` 与 `cordis-webui-react` 即可无头运行（完整示例见 [app.yml](app.yml)）。
+最小可运行配置还需同时启用 `@cordisjs/plugin-timer`、数据库（`@cordisjs/plugin-database` 及对应驱动）与 `@mtproto-relay/update-store-database`（或 `@mtproto-relay/update-store-memory`）；省略 `@cordisjs/plugin-server` 与 `cordis-webui-react` 即可无头运行（完整示例见 [app.yml](app.yml)）。
 
 ### Linux 生产部署
 
@@ -209,7 +209,6 @@ Bridge 为每个平台账号分配 `+888` 开头的虚拟手机号（QQ 账号�
 - **QQ 闪传**（`@mtproto-relay/qq-flash-transfer-bot`）：提供「QQ 闪传」Bot，转发已有 QQ 文件走秒传，直接发送新文件走流式上传，返回闪传分享链接。
 - **贴纸包导入**（`@mtproto-relay/telegram-sticker-importer`）：配置 `TELEGRAM_STICKER_IMPORTER_BOT_TOKEN` 后，向 Bot 发送 `https://t.me/addstickers/<name>` 即可将官方贴纸包导入当前账号。
 - **导出到 Satori**（`@mtproto-relay/satori-exporter`）：将已接入 Bridge 的平台账号重新暴露为 Satori Bot。
-- **群满员自动踢人**（`@mtproto-relay/group-auto-kick`）：群人数达到上限时自动移出最久未发言成员，详见 [文档](packages/group-auto-kick/README.md)。
 
 ## 开发与测试
 

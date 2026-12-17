@@ -7,7 +7,7 @@ import { __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryWriter, TlSerializationCounter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { getApiLayerWriterMap } from '@mtproto-relay/mtproto'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { defineModels } from './models.js'
 import { ACCOUNT_UPDATE_SCOPE, MessageStore } from './message-store.js'
 import type { IMConversation, IMMessage, PlatformSession } from './platform.js'
@@ -39,7 +39,7 @@ async function createStore() {
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  const updateStore = new MemoryUpdateStore()
+  const updateStore = new MemoryUpdateStoreBackend()
   return { ctx, store: new MessageStore(ctx.database, undefined, updateStore), updateStore }
 }
 
@@ -1696,39 +1696,6 @@ describe('MessageStore', () => {
     })
     const [reqRow] = await ctx.database.get('mtproto_im_request', { platformRequestId: 'req-1' })
     expect(reqRow.request).toMatchObject({ requester: { firstName: 'F.' }, message: 'hi.' })
-  })
-
-  it('provides lastSpokeBySender, latestJoinedByUser, and spokeSince query seams', async () => {
-    const { store } = await createStore()
-    const conversation: IMConversation = { id: 'activity', kind: 'group', title: 'Activity' }
-    await store.ingestMany(session, conversation, [
-      { id: 'a1', conversationId: conversation.id, senderId: 'alice', timestamp: 10, content: { parts: [{ type: 'text', text: '1' }] } },
-      { id: 'b1', conversationId: conversation.id, senderId: 'bob', timestamp: 20, content: { parts: [{ type: 'text', text: '2' }] } },
-      { id: 'a2', conversationId: conversation.id, senderId: 'alice', timestamp: 30, content: { parts: [{ type: 'text', text: '3' }] } },
-      { id: 'b2', conversationId: conversation.id, senderId: 'bob', timestamp: 40, content: { parts: [{ type: 'text', text: '4' }] } },
-      {
-        id: 'j1', conversationId: conversation.id, senderId: 'system', timestamp: 15,
-        content: { parts: [], serviceAction: { type: 'members-joined', text: 'joined', members: [{ id: 'carol' }] } },
-      },
-      {
-        id: 'j2', conversationId: conversation.id, senderId: 'system', timestamp: 25,
-        content: { parts: [], serviceAction: { type: 'members-joined', text: 'joined', members: [{ id: 'carol' }, { id: 'dave' }] } },
-      },
-    ])
-    await store.deleteMessages(session, conversation, ['b2'])
-
-    expect(await store.lastSpokeBySender(session.platformSessionId, conversation.id))
-      .toEqual(new Map([['alice', 30], ['bob', 20], ['system', 25]]))
-    expect(await store.latestJoinedByUser(session.platformSessionId, conversation.id))
-      .toEqual(new Map([['carol', 25], ['dave', 25]]))
-    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20))
-      .toEqual(new Map([['alice', 30], ['system', 25]]))
-    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20, { platformId: session.platformId, userId: 'alice' }))
-      .toEqual(new Map([['alice', 30]]))
-    expect(await store.spokeSince(session.platformSessionId, conversation.id, 20, { platformId: session.platformId, userId: 'bob' }))
-      .toEqual(new Map())
-    expect(await store.spokeSince(session.platformSessionId, conversation.id, 0, { platformId: session.platformId, userId: 'missing' }))
-      .toEqual(new Map())
   })
 
   it('does not globally serialize concurrent writes on PostgreSQL drivers', async () => {

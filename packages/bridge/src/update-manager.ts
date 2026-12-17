@@ -1,7 +1,7 @@
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
 import { RpcError, type ServerConnection, type ServerRpcContext } from '@mtproto-relay/mtproto'
-import type { UpdateDelivery, UpdateStore } from '@mtproto-relay/update-store'
+import type { UpdateDelivery, UpdateStoreBackend } from '@mtproto-relay/update-store'
 import Long from 'long'
 import type { BlockedPeerStore } from './blocked-peers.js'
 import type { CardThumbnailCache } from './card-thumbnail.js'
@@ -51,7 +51,7 @@ export interface UpdateManagerOptions {
   database: Database
   platforms: PlatformLookup
   store: MessageStore
-  updateStore: Pick<UpdateStore, 'get' | 'markPublished' | 'setPayload' | 'remove' | 'getPending' | 'getAfter' | 'getFirst' | 'getSince' | 'getChangedChannelScopes' | 'getPtslessChannelUpdatesSince' | 'prune'>
+  updateStore: UpdateStoreBackend
   sendUpdate: (authKeyId: Uint8Array, update: tl.TypeUpdates, excludeConnection?: ServerConnection) => number
   dcId?: number
   onTrace?: (format: string, ...args: unknown[]) => void

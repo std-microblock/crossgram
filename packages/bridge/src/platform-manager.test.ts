@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import Long from 'long'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { DialogRpc } from './rpc/index.js'
 import { defineModels } from './models.js'
 import { MessageStore } from './message-store.js'
@@ -273,7 +273,7 @@ describe('PlatformSubscriptionManager', () => {
     const qqSession = { ...session, platformId: 'qq' }
     const otherSession = { ...session, platformSessionId: 'other-session' }
     const registry = platformsOf([['qq', qq] as const, ['push', other] as const])
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(database, undefined, updateStore)
     const sent: tl.TypeUpdates[] = []
     let throwRecallDelivery = false
@@ -473,7 +473,7 @@ describe('PlatformSubscriptionManager', () => {
     const qq = new TombstonePlatform()
     const qqSession = { ...session, platformId: 'qq', platformSessionId: 'qq-hide-session' }
     const registry = platformsOf([['qq', qq] as const])
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(database, undefined, updateStore)
     const sent: tl.TypeUpdates[] = []
     await database.create('mtproto_auth_binding', {

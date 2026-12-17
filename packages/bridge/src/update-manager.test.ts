@@ -14,7 +14,7 @@ import type { IMConversation, IMMessage, IMPlatform, IMRequest, PlatformSession 
 import { UpdateManager, type UpdateManagerOptions } from './update-manager.js'
 import { BlockedPeerStore, type BlockedContentMode } from './blocked-peers.js'
 import { customReactionDocumentId, ReactionRpc } from './reaction-rpc.js'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
 import { MessageProjectionPipeline } from './projection/pipeline.js'
 import { peerTlSeed, stableId } from './util/ids.js'
@@ -85,7 +85,7 @@ async function createHarness(
   const messageProjection = new MessageProjectionPipeline(ctx)
   // Share the update store with the test so cases can plant deliveries that no
   // publisher of this process owns, the way a restart leaves them behind.
-  const updateStore = new MemoryUpdateStore({ retention: updateDeliveryRetention })
+  const updateStore = new MemoryUpdateStoreBackend({ retention: updateDeliveryRetention })
   const store = new MessageStore(ctx.database, updateDeliveryRetention, updateStore)
   const blockedPeers = blockedMode ? new BlockedPeerStore(ctx.database, blockedMode) : undefined
   const manager = new UpdateManager({
@@ -2631,7 +2631,7 @@ describe('UpdateManager', () => {
     await manager.publish(session, { event: { type: 'message', conversation, message }, result })
     expect(await manager.getState(session.platformSessionId)).toMatchObject({ pts: 2, seq: 1 })
 
-    const restartedUpdateStore = new MemoryUpdateStore()
+    const restartedUpdateStore = new MemoryUpdateStoreBackend()
     const restartedStore = new MessageStore(ctx.database, undefined, restartedUpdateStore)
     const restarted = new UpdateManager({
       database: ctx.database, platforms: platformsFor(session.platformId, platform),

@@ -7,7 +7,7 @@ import Timer from '@cordisjs/plugin-timer'
 import Http from '@cordisjs/plugin-http'
 import Satori, { h } from '@satorijs/core'
 import * as bridge from '@mtproto-relay/bridge'
-import UpdateStore from '@mtproto-relay/update-store'
+import MemoryUpdateStore from '@mtproto-relay/update-store-memory'
 import type {
   IMEvent, IMMedia, IMMessage, IMMessageInput, IMPlatform, PlatformCapabilities, PlatformSession, Unsubscribe,
 } from '@mtproto-relay/bridge'
@@ -76,7 +76,7 @@ describe('standalone Satori exporter lifecycle', () => {
       ...satoriFibers,
     ]
     await Promise.all(base)
-    const updateStoreFiber = ctx.plugin(UpdateStore)
+    const updateStoreFiber = ctx.plugin(MemoryUpdateStore)
     const infrastructure = [...base, updateStoreFiber]
     disposals.push(() => Promise.resolve(provideWebui()), () => Promise.resolve(provideMtproto()), ...infrastructure.map(fiber => () => fiber.dispose()))
     await updateStoreFiber

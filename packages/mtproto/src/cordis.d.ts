@@ -8,7 +8,7 @@ import type {
   MtprotoRpcScope,
   MtprotoTrafficSample,
 } from './rpc/context.js'
-import type { RpcResult } from './rpc/protocol.js'
+import type { Awaitable, RpcResult } from './rpc/protocol.js'
 import type { Mtproto } from './service.js'
 
 declare module 'cordis' {
@@ -36,5 +36,9 @@ declare module 'cordis' {
       request: tl.RpcMethod,
       next: () => Promise<RpcResult | undefined>,
     ): Promise<RpcResult | undefined>
+    [event: `mtproto/rpc:${string}`]: (
+      this: CordisServerRpcContext,
+      request: tl.RpcMethod,
+    ) => Awaitable<RpcResult | undefined>
   }
 }

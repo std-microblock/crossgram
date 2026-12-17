@@ -6,7 +6,7 @@ import type { tl } from '@mtcute/core'
 import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { DialogRpc } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
@@ -82,7 +82,7 @@ async function createStore() {
   disposals.push(async () => {
     for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
   })
-  const updateStore = new MemoryUpdateStore()
+  const updateStore = new MemoryUpdateStoreBackend()
   return { ctx, updateStore, store: new MessageStore(ctx.database, undefined, updateStore) }
 }
 

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import UpdateStore, { Config } from './index.js'
+import DatabaseUpdateStore, { Config } from './index.js'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -32,14 +32,14 @@ async function start(path: string, retention = 2, retentionSeconds?: number) {
   const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: pathToFileURL(path).href })
-  const storeFiber = ctx.plugin(UpdateStore, {
+  const storeFiber = ctx.plugin(DatabaseUpdateStore, {
     retention,
     ...(retentionSeconds === undefined ? {} : { retentionSeconds }),
   })
-  let store!: UpdateStore
+  let store!: DatabaseUpdateStore
   let databaseService!: DatabaseService
   const consumerFiber = ctx.plugin(Object.assign((consumerCtx: Context) => {
-    store = consumerCtx.updateStore
+    store = consumerCtx.updateStore as DatabaseUpdateStore
     databaseService = consumerCtx.database
   }, { inject: ['updateStore', 'database'] }))
   await Promise.all([timer, database, sqlite])

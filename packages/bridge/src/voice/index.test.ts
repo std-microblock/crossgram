@@ -1,6 +1,6 @@
 import Timer from '@cordisjs/plugin-timer'
 import type { tl } from '@mtcute/core'
-import { RpcRouter, type ServerRpcContext } from '@mtproto-relay/mtproto'
+import { invokeRpc, registerRpcRoute, type RpcHandler, type ServerRpcContext } from '@mtproto-relay/mtproto'
 import { Context } from 'cordis'
 import Long from 'long'
 import { describe, expect, it, vi } from 'vitest'
@@ -34,8 +34,7 @@ function makeWorker(): VoiceWorkerClient {
 async function setup(options: { worker?: VoiceWorkerClient, voiceCalls?: IMPlatform['voiceCalls'] } = {}) {
   const ctx = new Context()
   await ctx.plugin(Timer)
-  const router = new RpcRouter()
-  ctx.mtproto = { register: (method: string, handler: Parameters<RpcRouter['register']>[2]) => router.register(ctx, method, handler) } as never
+  ctx.mtproto = { register: (method: string, handler: RpcHandler) => registerRpcRoute(ctx, method, handler) } as never
   const map = new Map<string, IMPlatform>()
   const platform = {
     platformKind: 'not-qq',
@@ -61,22 +60,22 @@ async function setup(options: { worker?: VoiceWorkerClient, voiceCalls?: IMPlatf
     updates,
     requireSession: async () => ({ platform, session } as never),
   })
-  return { ctx, router, runtime, updates }
+  return { ctx, runtime, updates }
 }
 
 describe('registerVoice', () => {
   it('omits the 1s expiry interval when no voice worker is configured', async () => {
-    const { ctx, router } = await setup()
+    const { ctx } = await setup()
     expect(ctx.fiber.getEffects().some((effect) => effect.label === 'ctx.interval()')).toBe(false)
-    expect(router.routes.size).toBe(9)
-    await expect(router.dispatch(ctx, rpcCtx, { _: 'messages.getDhConfig', version: 1, randomLength: 8 }))
+    expect(Object.keys(ctx.events._hooks).filter((key) => key.startsWith('mtproto/rpc:'))).toHaveLength(9)
+    await expect(invokeRpc(ctx, rpcCtx, { _: 'messages.getDhConfig', version: 1, randomLength: 8 }))
       .resolves.toMatchObject({ _: 'messages.dhConfigNotModified' })
-    await expect(router.dispatch(ctx, rpcCtx, { _: 'phone.getCallConfig' }))
+    await expect(invokeRpc(ctx, rpcCtx, { _: 'phone.getCallConfig' }))
       .resolves.toEqual({ _: 'dataJSON', data: '{}' })
-    await expect(router.dispatch(ctx, rpcCtx, {
+    await expect(invokeRpc(ctx, rpcCtx, {
       _: 'phone.requestCall', userId: { _: 'inputUserEmpty' }, randomId: 1, gAHash: new Uint8Array(32), protocol,
     })).resolves.toMatchObject({ _: 'mt_rpc_error', errorCode: 400, errorMessage: 'CALL_PLATFORM_UNSUPPORTED' })
-    await expect(router.dispatch(ctx, rpcCtx, {
+    await expect(invokeRpc(ctx, rpcCtx, {
       _: 'phone.confirmCall', peer: { _: 'inputPhoneCall', id: Long.ONE, accessHash: Long.ONE },
       gA: new Uint8Array(256), keyFingerprint: Long.ONE, protocol,
     })).resolves.toMatchObject({ _: 'mt_rpc_error', errorCode: 400, errorMessage: 'CALL_OUTGOING_UNSUPPORTED' })
@@ -86,10 +85,10 @@ describe('registerVoice', () => {
   it('registers the expiry interval and routes incoming/ended events using platform.voiceCalls capability', async () => {
     const worker = makeWorker()
     const control = vi.fn(async () => {})
-    const { ctx, router, runtime, updates } = await setup({ worker, voiceCalls: { control } })
+    const { ctx, runtime, updates } = await setup({ worker, voiceCalls: { control } })
     expect(ctx.fiber.getEffects().some((effect) => effect.label === 'ctx.interval()')).toBe(true)
 
-    await expect(router.dispatch(ctx, rpcCtx, {
+    await expect(invokeRpc(ctx, rpcCtx, {
       _: 'phone.requestCall', userId: { _: 'inputUserEmpty' }, randomId: 1, gAHash: new Uint8Array(32), protocol,
     })).resolves.toMatchObject({ _: 'mt_rpc_error', errorCode: 400, errorMessage: 'CALL_OUTGOING_UNSUPPORTED' })
 
@@ -111,8 +110,7 @@ describe('registerVoice', () => {
   it('disposes the owned socket worker cleanly when the fiber stops', async () => {
     const ctx = new Context()
     await ctx.plugin(Timer)
-    const router = new RpcRouter()
-    ctx.mtproto = { register: (method: string, handler: Parameters<RpcRouter['register']>[2]) => router.register(ctx, method, handler) } as never
+    ctx.mtproto = { register: (method: string, handler: RpcHandler) => registerRpcRoute(ctx, method, handler) } as never
     registerVoice(ctx, {
       config: { voiceWorkerSocketPath: '/unused/voice-worker.sock' },
       platforms: { get: () => undefined } as unknown as PlatformLookup,

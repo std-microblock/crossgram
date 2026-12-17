@@ -9,7 +9,7 @@ import Long from 'long'
 import type { RpcResult, ServerConnection, ServerRpcContext } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
 import { SendEchoes } from './send-echoes.js'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { DialogRpc } from './rpc/index.js'
 import { peerTlSeed, stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
@@ -107,7 +107,7 @@ describe('sent-message observer reconciliation e2e', () => {
         }
       },
     }
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(ctx.database, undefined, updateStore)
     const observerPushes: Array<{ authKeyId: string, payload: tl.RawUpdates }> = []
     const manager = new UpdateManager({
@@ -210,7 +210,7 @@ describe('sent-message observer reconciliation e2e', () => {
     const pushes: Array<{ authKeyId: string, payload: tl.RawUpdates }> = []
     const manager = new UpdateManager({
       database: ctx.database, platforms: platformsFor(session.platformId, platform), store,
-      updateStore: new MemoryUpdateStore(), sendEchoes,
+      updateStore: new MemoryUpdateStoreBackend(), sendEchoes,
       sendUpdate: (authKeyId, update) => {
         pushes.push({
           authKeyId: Buffer.from(authKeyId).toString('hex'),
@@ -292,7 +292,7 @@ describe('sent-message observer reconciliation e2e', () => {
     const boundDuringPublish: Array<string | undefined> = []
     const manager = new UpdateManager({
       database: ctx.database, platforms: platformsFor(session.platformId, platform), store,
-      updateStore: new MemoryUpdateStore(), sendEchoes, sendUpdate: () => 1,
+      updateStore: new MemoryUpdateStoreBackend(), sendEchoes, sendUpdate: () => 1,
     })
     const dialogs = new DialogRpc(platform, session, store, {
         dcId: 1,

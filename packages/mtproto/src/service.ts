@@ -24,7 +24,7 @@ import type { Awaitable, RpcHandler, RpcResult } from './rpc/protocol.js'
 import {
   hasListeners, type MtprotoClientInfo, type MtprotoConnectionScope, type MtprotoTrafficSample, type ServerRpcContext,
 } from './rpc/context.js'
-import { RpcRouter } from './rpc/router.js'
+import { invokeRpc, registerRpcRoute } from './rpc/router.js'
 import { generateRsaKeyPair, loadOrCreateRsaKeyPair, type ServerRsaKey } from './crypto/rsa-keygen.js'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
@@ -103,8 +103,8 @@ function connectionFiber(ctx: Context, config: { open(ctx: Context): void | (() 
 /**
  * 基于 Cordis 的 MTProto 服务端。
  *
- * 每个客户端连接运行在独立的子 Fiber 中，RPC 通过 O(1) 路由器在派生上下文上派发，
- * 协议扩展点通过携带连接/报文/RPC 上下文的 Cordis 事件触发。
+ * 每个客户端连接运行在独立的子 Fiber 中，RPC 通过 `mtproto/rpc` 与按方法名分桶的
+ * `mtproto/rpc:${method}` Cordis 事件在派生上下文上派发，协议扩展点同样通过 Cordis 事件触发。
  */
 export class Mtproto extends Service {
   static inject = ['timer']
@@ -115,7 +115,6 @@ export class Mtproto extends Service {
   private readonly _readerMap: TlReaderMap
   private readonly _writerMap: TlWriterMap
   private readonly _log: Logger
-  private readonly _router: RpcRouter
   private readonly _authKeyData = new Map<string, { data: unknown, lastUsed: number }>()
   private readonly _connections = new Map<ServerTransportSocket, ConnectionEntry>()
   private readonly _authApiLayers = new Map<string, number>()
@@ -136,7 +135,6 @@ export class Mtproto extends Service {
     this._readerMap = config.readerMap ?? getServerReaderMap()
     this._writerMap = config.writerMap ?? __tlWriterMap
     this._log = config.log ?? ctx.logger('mtproto')
-    this._router = new RpcRouter(this._log)
   }
 
   private *_activeSessions(): IterableIterator<ServerSession> {
@@ -176,15 +174,15 @@ export class Mtproto extends Service {
   register<M extends tl.RpcMethod['_']>(
     method: M,
     handler: (rpc: ServerRpcContext, request: Extract<tl.RpcMethod, { _: M }>) => Awaitable<RpcResult | undefined>,
-  ): () => void
-  register(method: string, handler: RpcHandler): () => void
-  register(method: string, handler: RpcHandler): () => void {
-    return this._router.register(this.ctx, method, handler)
+  ): () => boolean
+  register(method: string, handler: RpcHandler): () => boolean
+  register(method: string, handler: RpcHandler): () => boolean {
+    return registerRpcRoute(this.ctx, method, handler)
   }
 
   /** 在派生上下文中派发一次已解码的 RPC 请求 */
   dispatch(source: ServerRpcContext, request: tl.RpcMethod, unwrapped = false): Promise<RpcResult> {
-    return this._router.dispatch(this.ctx, source, request, unwrapped)
+    return invokeRpc(this.ctx, source, request, unwrapped, this._log)
   }
 
   /** 向所有已授权且未卡死的会话广播服务端主动推送的 Update */

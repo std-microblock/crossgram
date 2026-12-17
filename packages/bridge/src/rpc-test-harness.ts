@@ -1,7 +1,8 @@
 import { Context } from 'cordis'
 import type { tl } from '@mtcute/core'
 import {
-  RpcRouter,
+  invokeRpc,
+  registerRpcRoute,
   type RpcHandler,
   type RpcResult,
   type ServerRpcContext,
@@ -16,13 +17,12 @@ export interface CordisRpcTestHarness {
 
 export function createCordisRpcTestHarness(): CordisRpcTestHarness {
   const ctx = new Context()
-  const router = new RpcRouter()
   return {
     register(method, handler) {
-      router.register(ctx, method, handler)
+      registerRpcRoute(ctx, method, handler)
     },
     dispatch(context, request) {
-      return router.dispatch(ctx, context, request)
+      return invokeRpc(ctx, context, request)
     },
     dispose() {
       void ctx.fiber.dispose()

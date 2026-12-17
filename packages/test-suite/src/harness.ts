@@ -14,7 +14,7 @@ import * as mergedForwardPlugin from '@mtproto-relay/merged-forward'
 import * as staticPlatformPlugin from '@mtproto-relay/platform-static'
 import * as telegramResourcesPlugin from '@mtproto-relay/telegram-resources'
 import * as telegramBotApi from '@mtproto-relay/telegram-bot-api'
-import UpdateStore from '@mtproto-relay/update-store'
+import DatabaseUpdateStore from '@mtproto-relay/update-store-database'
 
 /** Full bridge e2e harness: db + server + timer + mtproto + bridge, real socket client. */
 
@@ -49,7 +49,7 @@ export async function startApp(options: {
       ...(options.wsPort !== undefined ? { wsPort: options.wsPort } : {}),
       ...(options.wsPath !== undefined ? { wsPath: options.wsPath } : {}),
     }),
-    ctx.plugin(UpdateStore, { retention: 10_000 }),
+    ctx.plugin(DatabaseUpdateStore, { retention: 10_000 }),
     ctx.plugin(bridge, options.bridgeConfig ?? {}),
     ctx.plugin(mergedForwardPlugin),
     ...(options.botApi

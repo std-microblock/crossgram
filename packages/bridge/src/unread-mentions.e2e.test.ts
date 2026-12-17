@@ -10,7 +10,7 @@ import {
   isBareVector, type RpcResult, type ServerRpcContext,
 } from '@mtproto-relay/mtproto'
 import { getServerReaderMap } from '../../mtproto/src/rpc/server-reader-map.js'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { DialogRpc } from './rpc/index.js'
 import { stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
@@ -179,7 +179,7 @@ describe('unread mention navigation RPC e2e', () => {
       authKeyId: '0011223344556677', platformId: session.platformId,
       platformSessionId: session.platformSessionId,
     })
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(ctx.database, undefined, updateStore)
     const manager = new UpdateManager({
       database: ctx.database, platforms: platformsFor(session.platformId, platform), store, updateStore, sendUpdate: () => 1,
@@ -510,7 +510,7 @@ describe('unread mention navigation RPC e2e', () => {
       platformSessionId: multiSession.platformSessionId,
     })
 
-    const updateStore = new MemoryUpdateStore()
+    const updateStore = new MemoryUpdateStoreBackend()
     const store = new MessageStore(ctx.database, undefined, updateStore)
     const sentToDeviceB: tl.TypeUpdates[] = []
     let deviceBOnline = true

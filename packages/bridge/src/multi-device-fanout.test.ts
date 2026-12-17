@@ -4,7 +4,7 @@ import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import type { tl } from '@mtcute/core'
 import type { ServerConnection } from '@mtproto-relay/mtproto'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import type { PlatformLookup } from './platform-service.js'
@@ -51,7 +51,7 @@ async function createHarness() {
   // Connections currently reachable per device; a device drops out by being removed.
   const online = new Set([DESKTOP_KEY, MOBILE_KEY])
   const sent: Array<{ authKeyId: string, update: tl.TypeUpdates }> = []
-  const updateStore = new MemoryUpdateStore()
+  const updateStore = new MemoryUpdateStoreBackend()
   const store = new MessageStore(ctx.database, undefined, updateStore)
   const platforms: PlatformLookup = {
     get: (id) => id === session.platformId ? platform : undefined,

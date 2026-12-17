@@ -62,8 +62,7 @@ describe('Crossgram Linux deployment', () => {
     expect(config).toContain('verifierSecret: ${TELEGRAM_BOT_TOKEN_VERIFIER_SECRET}')
     expect(config).toContain("name: '@mtproto-relay/mtproto-statistics'")
     expect(config).toContain("name: '@mtproto-relay/history-backfill'")
-    expect(config).toContain("name: '@mtproto-relay/update-store'")
-    expect(config).not.toContain('@mtproto-relay/update-store-database')
+    expect(config).toContain("name: '@mtproto-relay/update-store-database'")
     expect(config).not.toContain('mediaCachePath')
     expect(config).toContain("name: 'cordis-webui-react'")
     expect(config).toContain("name: 'cordis-webui-react/server'")
@@ -281,11 +280,10 @@ describe('Crossgram Linux deployment', () => {
     )
   })
 
-  it('migrates update-store-database to update-store and respects stateDir', () => {
+  it('preserves update-store-database and respects stateDir', () => {
     const source = `- id: update-store\n  name: '@mtproto-relay/update-store-database'\n  config:\n    retention: 10000\n`
     const migrated = migrateRuntimeConfig(source, { stateDir: '/srv/crossgram/' })
-    expect(migrated).toContain("- id: update-store\n  name: '@mtproto-relay/update-store'\n  config:\n    retention: 10000")
-    expect(migrated).not.toContain('update-store-database')
+    expect(migrated).toContain("- id: update-store\n  name: '@mtproto-relay/update-store-database'\n  config:\n    retention: 10000")
     expect(migrated).toContain('root: /srv/crossgram/debug-scripts')
     expect(migrated).toContain('results: /srv/crossgram/debug-results')
     expect(migrateRuntimeConfig(migrated, { stateDir: '/srv/crossgram' })).toBe(migrated)

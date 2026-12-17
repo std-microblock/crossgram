@@ -56,8 +56,6 @@ const WEBUI_ENGINE = 'cordis-webui-react'
 const LEGACY_WEBUI_MONITOR = '@cordisjs/plugin-server-webui'
 const LEGACY_SOLID_MONITOR = 'cordis-webui-solidjs/server'
 const WEBUI_MONITOR = 'cordis-webui-react/server'
-const LEGACY_UPDATE_STORE = '@mtproto-relay/update-store-database'
-const UPDATE_STORE = '@mtproto-relay/update-store'
 
 /**
  * Point the WebUI group at the React implementation. The engine keeps its entry id and any
@@ -115,7 +113,6 @@ export function migrateRuntimeConfig(
 ) {
   source = migrateDatabaseDriver(source)
   source = migrateWebuiPlugin(source)
-  source = renameEntry(source, LEGACY_UPDATE_STORE, UPDATE_STORE)
   const missing = getRequiredPlugins(stateDir)
     .filter(({ name }) => !hasEntry(source, name))
     .map(({ block }) => block)

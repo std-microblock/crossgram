@@ -4,7 +4,7 @@ export type { MtprotoConfig } from './service.js'
 
 export { bareVector, isBareVector } from './rpc/protocol.js'
 export type { Awaitable, RpcHandler, RpcResult, BareBool, BareVector } from './rpc/protocol.js'
-export { RpcRouter, invokeRpc } from './rpc/router.js'
+export { invokeRpc, registerRpcRoute, rpcMethodEvent, type RpcMethodEvent } from './rpc/router.js'
 export type {
   CordisServerRpcContext,
   MtprotoConnectionScope,

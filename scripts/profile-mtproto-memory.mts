@@ -52,7 +52,7 @@ async function server() {
             import('@cordisjs/plugin-server'), import('cordis-webui-react'),
             import('../packages/bridge/src/index.js'), import('../packages/merged-forward/src/index.js'),
             import('../packages/telegram-resources/src/index.js'), import('../packages/platform-static/src/index.js'),
-            import('@mtproto-relay/update-store'),
+            import('@mtproto-relay/update-store-database'),
         ]);
         const directory = resolve('work/memory-profile');
         await mkdir(directory, { recursive: true });

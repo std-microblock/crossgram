@@ -217,7 +217,7 @@ describe('Crossgram Docker Compose deployment', () => {
     expect(template).toContain('webSocketEndpoint: __CROSSGRAM_QQNT_WS_ENDPOINT__')
     expect(template).toContain('host: __CROSSGRAM_WEBUI_HOST__')
     expect(template).toContain('port: __CROSSGRAM_WEBUI_PORT__')
-    expect(template).toContain("name: '@mtproto-relay/update-store'")
+    expect(template).toContain("name: '@mtproto-relay/update-store-database'")
     expect(template).toContain("name: 'cordis-webui-react/server'")
     expect(template).not.toContain('mediaCachePath')
     expect(template).not.toContain("'@cordisjs/plugin-database-sqlite'")

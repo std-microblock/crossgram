@@ -62,7 +62,7 @@
         database: __CROSSGRAM_POSTGRES_DATABASE__
         max: 10
 - id: update-store
-  name: '@mtproto-relay/update-store'
+  name: '@mtproto-relay/update-store-database'
   config:
     retention: 10000
 - id: debug-scripts

@@ -90,7 +90,7 @@ export interface ServerRpcContext {
   setPlatformData: (data: unknown) => void
 }
 
-export type CordisServerRpcContext = Context & ServerRpcContext & {
+export interface CordisServerRpcContext extends Context, ServerRpcContext {
   readonly mtprotoConnection: MtprotoConnectionScope
   readonly mtprotoRpc: MtprotoRpcScope
 }

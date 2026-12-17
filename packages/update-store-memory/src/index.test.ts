@@ -1,5 +1,6 @@
+import { Context } from 'cordis'
 import { describe, expect, it } from 'vitest'
-import { MemoryUpdateStore } from './memory.js'
+import MemoryUpdateStore, { MemoryUpdateStoreBackend } from './index.js'
 
 function delivery(eventKey: string, platformSessionId: string, pts: number, scope = 'account') {
   return {
@@ -9,12 +10,15 @@ function delivery(eventKey: string, platformSessionId: string, pts: number, scop
 }
 
 describe('MemoryUpdateStore', () => {
-  it('deduplicates, updates rows without mutating prior snapshots, and prunes per scope', async () => {
-    const store = new MemoryUpdateStore({ retention: 2 })
+  it('deduplicates, isolates snapshots, and prunes per scope', async () => {
+    const store = new MemoryUpdateStoreBackend({ retention: 2 })
     const first = await store.create(delivery('a-1', 'a', 2))
     expect(await store.create({ ...delivery('a-1', 'a', 99), payload: { ignored: true } })).toEqual(first)
     await store.setPayload('a-1', { _: 'updates' })
     expect(first.payload).toBeNull()
+    const fetched = await store.get('a-1')
+    expect(fetched?.payload).toEqual({ _: 'updates' })
+    ;(fetched!.payload as { _: string })._ = 'mutated'
     expect((await store.get('a-1'))?.payload).toEqual({ _: 'updates' })
 
     await store.create(delivery('a-ch', 'a', 2, 'channel:10'))
@@ -33,13 +37,13 @@ describe('MemoryUpdateStore', () => {
     await store.remove('a-2')
     expect((await store.getAfter('a', 'account', 1, 10)).map((r) => r.eventKey)).toEqual(['a-3'])
 
-    const zero = new MemoryUpdateStore({ retention: 0 })
+    const zero = new MemoryUpdateStoreBackend({ retention: 0 })
     await zero.create(delivery('dropped', 'a', 2))
     expect(await zero.get('dropped')).toBeUndefined()
   })
 
   it('aggregates changed channel scopes and returns recent pts-less channel updates', async () => {
-    const store = new MemoryUpdateStore({ retention: 100 })
+    const store = new MemoryUpdateStoreBackend({ retention: 100 })
     const payload = { _: 'updates' }
     await store.create({ ...delivery('acct', 'a', 2), payload })
     await store.create({ ...delivery('ch10-1', 'a', 2, 'channel:10'), payload })
@@ -53,6 +57,18 @@ describe('MemoryUpdateStore', () => {
     ])
     expect((await store.getSince('a', 0, 2)).map((r) => r.eventKey)).toEqual(['acct', 'ch10-1'])
     expect((await store.getPtslessChannelUpdatesSince('a', 0, 1)).map((r) => r.eventKey)).toEqual(['read-2'])
-    expect(await store.getPtslessChannelUpdatesSince('a', 0, 0)).toEqual([])
+    expect((await store.getPtslessChannelUpdatesSince('a', 0, 0))).toEqual([])
+  })
+
+  it('registers as a Cordis updateStore service without database dependencies', async () => {
+    const ctx = new Context()
+    const fiber = ctx.plugin(MemoryUpdateStore, { retention: 2 })
+    try {
+      await fiber.await()
+      await ctx.updateStore.create(delivery('svc-1', 's', 2))
+      expect((await ctx.updateStore.get('svc-1'))?.eventKey).toBe('svc-1')
+    } finally {
+      await fiber.dispose()
+    }
   })
 })

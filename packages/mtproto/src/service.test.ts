@@ -7,6 +7,7 @@ import { once } from 'node:events'
 import Long from 'long'
 import { AUTH_KEY_DATA_IDLE_TTL_MS, Mtproto, authKeyIdHex, type MtprotoConfig } from './service.js'
 import type { ServerRpcContext } from './rpc/context.js'
+import { registerRpcRoute } from './rpc/router.js'
 import { generateRsaKeyPair } from './crypto/rsa-keygen.js'
 import { RpcDependencyRegistry } from './session/rpc-registry.js'
 import type { ServerSession } from './session/server-session.js'
@@ -575,8 +576,8 @@ describe('Mtproto stalled-connection handling', () => {
   })
 })
 
-describe('Mtproto O(1) RPC router pipeline', () => {
-  it('dispatches upload.getFile handlers in LIFO order until one returns a result', async () => {
+describe('Mtproto native Cordis RPC event pipeline', () => {
+  it('dispatches mtproto/rpc:${method} listeners in LIFO order until one returns a result', async () => {
     const { ctx, service, stop } = await makeService()
     const order: string[] = []
     const disposeSkipped = service.register('upload.getFile', async () => {
@@ -602,6 +603,29 @@ describe('Mtproto O(1) RPC router pipeline', () => {
       disposeProbe()
       disposeFallback()
       disposeSkipped()
+      await stop()
+    }
+  })
+
+  it('allows direct mtproto/rpc:${method} event subscriptions and honors Context.filter', async () => {
+    const { ctx, service, stop } = await makeService()
+    const scoped = ctx.extend({ [Context.filter]: (target: Context) => Boolean((target as { allowed?: boolean }).allowed) })
+    const allowedCtx = ctx.extend({ allowed: true })
+    const deniedCtx = ctx.extend({ allowed: false })
+    const disposeAllowed = registerRpcRoute(allowedCtx, 'help.getNearestDc', async () => ({
+      _: 'nearestDc', country: 'SG', thisDc: 1, nearestDc: 1,
+    }))
+    const disposeDenied = deniedCtx.on('mtproto/rpc:help.getNearestDc', async () => ({
+      _: 'nearestDc', country: 'NO', thisDc: 2, nearestDc: 2,
+    }), { prepend: true })
+    try {
+      const request = { _: 'help.getNearestDc' } as never
+      await expect(service.dispatch(makeRpcContext(scoped, request), request)).resolves.toEqual({
+        _: 'nearestDc', country: 'SG', thisDc: 1, nearestDc: 1,
+      })
+    } finally {
+      disposeDenied()
+      disposeAllowed()
       await stop()
     }
   })

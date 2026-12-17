@@ -14,12 +14,12 @@ Mtproto service fiber
 ```
 
 - 关闭底层连接会自动销毁 `connectionFiber` 及其下属所有监听器与资源。
-- **RPC 派发（`RpcRouter`）**：单次 RPC 不再创建独立 `Fiber`，也不再经由线性事件遍历。路由由 `RpcRouter`（`Map<string, RpcHandler[]>`）按方法名 `O(1)` 查找，同一方法按 **LIFO（后注册优先）** 依次调用，直到返回非 `undefined`。通过带类型推导的 `ctx.mtproto.register<M extends tl.RpcMethod['_']>(method, handler)` 注册（亦提供字符串重载），底层绑定为调用方 `ctx.effect`，插件卸载后自动注销并恢复旧路由。
+- **RPC 派发（`mtproto/rpc:${method}`）**：单次 RPC 不再创建独立 `Fiber`，也不再维护手写路由表。`ctx.mtproto.register<M extends tl.RpcMethod['_']>(method, handler)`（亦提供字符串重载与 `registerRpcRoute`）直接以 `{ prepend: true }` 订阅按方法名分桶的 Cordis 原生事件 `mtproto/rpc:${method}`，兼顾 `O(1)` 查表、Cordis `Context.filter` 隔离、**LIFO（后注册优先）** `serial` 派发与插件卸载自动注销；外部插件也可直接 `ctx.on('mtproto/rpc:...', ...)` 监听。
 - `mtproto/packet`：原始帧处理拦截链（Waterfall），用于追踪、校验或限流。观察者若不拒绝数据包，必须调用 `next()`。
-- `mtproto/rpc`：RPC 路由拦截链（Waterfall），在 `RpcRouter` 执行路由前挂载跨切面策略。
+- `mtproto/rpc`：RPC 路由拦截链（Waterfall），在派发 `mtproto/rpc:${method}` 前挂载跨切面策略。
 - `mtproto/connection`：连接状态变更事件，参数为 `(connection, 'open' | 'close')`。
 - `mtproto/debug` 与 `mtproto/traffic`：协议调试与流量采样观测事件。
-- **零监听器跳过**：`mtproto/rpc`、`mtproto/packet`、`mtproto/debug`、`mtproto/traffic` 派发前都会通过 `hasListeners()` 检查；**监听器数为 0 时直接跳过**（不构造事件对象或 `packetCtx`，也不走 waterfall）。例如 `mtproto-debug` 仅在开启捕获（capturing）时挂载 `mtproto/debug` 监听器，暂停时立即移除。
+- **零监听器跳过**：`mtproto/rpc`、`mtproto/rpc:${method}`、`mtproto/packet`、`mtproto/debug`、`mtproto/traffic` 派发前都会通过 `hasListeners()` 检查；**监听器数为 0 时直接跳过**（不构造事件对象或 `packetCtx`，也不走 waterfall）。例如 `mtproto-debug` 仅在开启捕获（capturing）时挂载 `mtproto/debug` 监听器，暂停时立即移除。
 
 ## 平台事件管线
 

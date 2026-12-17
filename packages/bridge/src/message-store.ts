@@ -1,8 +1,8 @@
 import { $, type Database } from '@cordisjs/plugin-database'
-import type { UpdateStore } from '@mtproto-relay/update-store'
-import { MemoryUpdateStore } from '@mtproto-relay/update-store/memory'
+import type { UpdateStoreBackend } from '@mtproto-relay/update-store'
+import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { messageNativeSequence, messageReplyNativeSequence } from './message-id.js'
-import { messageSearchKinds, messageSearchText, SEARCH_KIND, type MessageSearchContext } from './message-search.js'
+import { messageSearchKinds, messageSearchText, type MessageSearchContext } from './message-search.js'
 import type { IMConversationRow, IMMediaRow, IMMessageAliasRow, IMMessageRow, IMUserRow, TlMessagePartRow } from './models.js'
 import {
   isServiceMessage, messageText, sessionNumericUserId, telegramReplyToMessageId,
@@ -86,13 +86,13 @@ export class MessageStore {
   constructor(
     private readonly _database: Database,
     updateDeliveryRetention = UPDATE_DELIVERY_RETENTION,
-    private readonly _updateStore: UpdateStore | MemoryUpdateStore = new MemoryUpdateStore({ retention: updateDeliveryRetention }),
+    private readonly _updateStore: UpdateStoreBackend = new MemoryUpdateStoreBackend({ retention: updateDeliveryRetention }),
     private readonly _onTrace?: (format: string, ...args: unknown[]) => void,
   ) {}
 
   get revision(): number { return this._revision }
   get peerRevision(): number { return this._peerRevision }
-  get updateStore(): UpdateStore | MemoryUpdateStore { return this._updateStore }
+  get updateStore(): UpdateStoreBackend { return this._updateStore }
 
   upsertUser(session: PlatformSession, user: IMUser): Promise<IMUserRow> {
     return this._tx(async (db) => (await this._upsertUsers(db, session.platformId, [user], new Date())).get(user.id)!)
@@ -655,60 +655,6 @@ export class MessageStore {
       },
       timestamp: message.timestamp,
     }
-  }
-
-  /** 每个发送者在该会话中的最新发言时间（Unix 秒），键为 `platformUserId`。 */
-  lastSpokeBySender(sessionId: string, conversationId: string): Promise<Map<string, number>> {
-    return this.spokeSince(sessionId, conversationId, 0)
-  }
-
-  /** 返回在 `since` 之后发言的成员及其最新发言时间；传入 `sender` 时仅做单人索引查找。 */
-  async spokeSince(sessionId: string, conversationId: string, since: number, sender?: { platformId: string, userId: string }): Promise<Map<string, number>> {
-    const cid = await this._conversationId(sessionId, conversationId)
-    const result = new Map<string, number>()
-    if (cid === undefined) return result
-    const threshold = Math.max(0, since)
-    if (sender) {
-      const [user] = await this._database.get('mtproto_im_user', { platformId: sender.platformId, platformUserId: sender.userId }, ['id'])
-      if (!user) return result
-      const [latest] = await this._database.select('mtproto_im_message', {
-        conversationId: cid, senderUserId: user.id, deleted: false, timestamp: { $gt: threshold },
-      }).orderBy('timestamp', 'desc').limit(1).execute()
-      const at = Number(latest?.timestamp)
-      if (Number.isFinite(at) && at > threshold) result.set(sender.userId, at)
-      return result
-    }
-    const rows = await this._database
-      .select('mtproto_im_message', { conversationId: cid, deleted: false, timestamp: { $gt: threshold } })
-      .groupBy('senderUserId', (r) => ({ lastAt: $.max(r.timestamp) }))
-      .execute() as unknown as Array<{ senderUserId: number, lastAt: number | string | null }>
-    const bySender = new Map<number, number>()
-    for (const r of rows) {
-      const at = Number(r.lastAt)
-      if (Number.isFinite(at) && at > threshold) bySender.set(Number(r.senderUserId), at)
-    }
-    const ids = [...bySender.keys()]
-    for (let i = 0; i < ids.length; i += 500) {
-      for (const u of await this._database.get('mtproto_im_user', { id: { $in: ids.slice(i, i + 500) } }, ['id', 'platformUserId'])) {
-        result.set(u.platformUserId, bySender.get(Number(u.id))!)
-      }
-    }
-    return result
-  }
-
-  /** 每个成员最新的 `members-joined` 系统消息时间戳（Unix 秒），键为成员 `id`。 */
-  async latestJoinedByUser(sessionId: string, conversationId: string): Promise<Map<string, number>> {
-    const cid = await this._conversationId(sessionId, conversationId)
-    const joins = new Map<string, number>()
-    if (cid === undefined) return joins
-    const rows = await this._database.get('mtproto_im_message', { conversationId: cid, deleted: false, searchKinds: { $bitsAnySet: SEARCH_KIND.SERVICE } }, ['timestamp', 'content'])
-    for (const r of rows) {
-      const action = (r.content as unknown as IMMessageContent | undefined)?.serviceAction
-      const at = Number(r.timestamp)
-      if (action?.type !== 'members-joined' || !Number.isFinite(at) || at <= 0) continue
-      for (const m of action.members) if (m?.id && at > (joins.get(m.id) ?? 0)) joins.set(m.id, at)
-    }
-    return joins
   }
 
   async getUpdateState(platformSessionId: string) {
