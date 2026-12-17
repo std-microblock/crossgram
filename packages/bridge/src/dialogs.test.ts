@@ -806,6 +806,45 @@ describe('DialogRpc', () => {
       getDialogsRequest({ folderId: 1, limit: 100 }),
     ) as tl.messages.RawDialogs
     expect(peerIds(archive)).toEqual(Array.from({ length: 30 }, (_, index) => peerStableId(`group-${String(index).padStart(3, '0')}`)))
+    expect(second._).toBe('messages.dialogs')
+  })
+
+  it('ends main-folder pagination with messages.dialogs when archive sync is disabled and the final page still reports full total', async () => {
+    const dialogs = Array.from({ length: 123 }, (_, index) => ({
+      conversation: { id: `chat-${String(index).padStart(3, '0')}`, kind: 'group' as const, title: `Chat ${index}` },
+      unreadCount: 0,
+    }))
+    const platform: IMPlatform = {
+      platformKind: 'qq',
+      capabilities: {
+        history: true,
+        countFilteredFolderTotals: true,
+        sync: QQ_TEST_SYNC_CAPABILITIES,
+        send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
+        conversations: { groups: true, channels: true, subchannels: false },
+      },
+      async subscribe() { return () => {} },
+      async getDialogs(_session, query) {
+        const start = query?.afterId ? dialogs.findIndex((d) => d.conversation.id === query.afterId) + 1 : 0
+        const limit = query?.limit ?? dialogs.length
+        const slice = dialogs.slice(Math.max(0, start), Math.max(0, start) + limit)
+        return { dialogs: slice, total: dialogs.length, ...(start + slice.length < dialogs.length ? { nextCursor: String(start + slice.length) } : {}) }
+      },
+      async getHistory() { return { messages: [] } },
+      async sendMessage() { throw new Error('unused') },
+    }
+    const { sync, dialogFolders, notificationSettings } = createTestSyncEngine({
+      database: defaultDatabase, platform, store: defaultStore, syncConfig: { archive: false },
+    })
+    const rpc = new DialogRpc(platform, session, defaultStore, { sync, dialogFolders, notificationSettings })
+    const p1 = await rpc.getDialogs(getDialogsRequest({ folderId: 0, limit: 100 }))
+    expect(p1).toMatchObject({ _: 'messages.dialogsSlice', count: 123 })
+    const p2 = await rpc.getDialogs(getDialogsRequest({
+      folderId: 0, limit: 100,
+      offsetPeer: { _: 'inputPeerChannel', channelId: peerStableId('chat-099'), accessHash: Long.ONE },
+    }))
+    expect(p2._).toBe('messages.dialogs')
+    expect((p2 as tl.messages.RawDialogs).dialogs).toHaveLength(23)
   })
 
   it('reports the upstream total instead of the limit-plus-one probe size', async () => {

@@ -54,7 +54,9 @@ export async function getDialogs(state: RpcState, req: tl.messages.RawGetDialogs
   const loadAt = performance.now()
   const query = { limit: clampPageLimit(req.limit) + pinnedIds.size + 1, afterId: requestedOffsetPeer }
   const unscoped = folderId === undefined && !customMatcher ? await state.loadDialogPage(query) : undefined
-  const initialMain = !unscoped && !customMatcher && folderId === 0 && !archived.size
+  const mayHaveUnloadedArchive = state.platform.capabilities.sync?.archive?.read === true
+    && (!state.sync || state.sync.canPull(state.session, 'archive'))
+  const initialMain = !unscoped && !customMatcher && !mayHaveUnloadedArchive && folderId === 0 && !archived.size
     ? await state.loadDialogPage(query) : undefined
   const latestArchived = initialMain ? await archivedSet(state) : archived
   if (initialMain) {
@@ -120,7 +122,11 @@ export async function getDialogs(state: RpcState, req: tl.messages.RawGetDialogs
   const limit = leadingPinned.length ? leadingPinned.length + Math.max(1, requestedLimit - leadingPinned.length) : requestedLimit
   const page = materialized.slice(start, start + limit)
   const total = loaded.total !== undefined ? loaded.total - folderPinned.length + leadingPinned.length : loaded.nextCursor ? all.length + 1 : all.length
-  const sliced = start > 0 || page.length < total
+  // 续页请求（带 `afterId`）时平台返回的 `total` 是全量而非剩余条数，必须看本页之后是否真有剩余项，
+  // 否则末页仍会返回 `messages.dialogsSlice`，导致客户端继续翻页收到空页。
+  const sliced = requestedOffsetPeer !== undefined
+    ? start + page.length < all.length || Boolean(loaded.nextCursor)
+    : start > 0 || page.length < total
   const result = {
     _: sliced ? 'messages.dialogsSlice' : 'messages.dialogs', ...(sliced ? { count: total } : {}),
     dialogs: page.map((i) => i.dialog), messages: page.flatMap((i) => i.message ? [i.message] : []),
@@ -524,6 +530,7 @@ async function archiveFolderDialog(state: RpcState, loaded?: readonly IMDialog[]
   await state.hydrateUsers()
   const archivedIds = await archivedSet(state)
   const supportsArchiveSync = state.platform.capabilities.sync?.archive?.read === true
+    && (!state.sync || state.sync.canPull(state.session, 'archive'))
   if (!loaded && !supportsArchiveSync && !archivedIds.size) return
   const allDialogs = loaded ?? await loadAllDialogs(state)
   const finalArchivedIds = loaded ? archivedIds : await archivedSet(state)
