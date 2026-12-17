@@ -94,10 +94,10 @@ describe('QQ Flash Transfer bot', () => {
     await plugin.dispose()
   })
 
-  it('is unavailable for non-QQ platform sessions even when they expose a similarly named provider', async () => {
+  it('is available for non-QQ platform sessions that expose flashTransfer', async () => {
     const ctx = new Context()
     const platforms = new IMPlatformService(ctx)
-    const peers = new SystemPeerService(ctx)
+    const peers = new SystemPeerService(ctx, async () => ({} as never))
     const platform: IMPlatform = {
       platformKind: 'discord',
       capabilities: {
@@ -109,13 +109,13 @@ describe('QQ Flash Transfer bot', () => {
       async subscribe() { return () => {} },
       async sendMessage() { throw new Error('not used') },
     }
-    platforms.activateSession('discord', platform, { ...session, platformId: 'discord' })
+    const discordSession = { ...session, platformId: 'discord', platformSessionId: 'discord-session' }
+    platforms.activateSession('discord', platform, discordSession)
     const plugin = ctx.plugin(bot)
     await plugin
 
-    await expect(peers.resolve(
-      { ...session, platformId: 'discord' }, bot.QQ_FLASH_TRANSFER_CONVERSATION_ID,
-    )).resolves.toBeUndefined()
+    await expect(peers.resolve(discordSession, bot.QQ_FLASH_TRANSFER_CONVERSATION_ID))
+      .resolves.toMatchObject({ peer: { id: bot.QQ_FLASH_TRANSFER_CONVERSATION_ID } })
     await plugin.dispose()
   })
 
@@ -158,23 +158,28 @@ describe('QQ Flash Transfer bot', () => {
     await plugin.dispose()
   })
 
-  it('keeps stale bot dialogs resolvable when the platform provider is misconfigured', async () => {
-    const { plugin, peers, events, create, resolution } = await fixture({}, { flashTransfer: false })
-    events.length = 0
-    await resolution.provider.receive?.(session, resolution.peer, outgoing(), peers, { parts: [{
-      type: 'media',
-      media: {
-        kind: 'file', name: 'alpha.bin', size: 3,
-        source: { size: 3, async *stream() { throw new Error('must not stream') } },
+  it('is unavailable when the platform does not expose flashTransfer', async () => {
+    const ctx = new Context()
+    const platforms = new IMPlatformService(ctx)
+    const events: IMEvent[] = []
+    const peers = new SystemPeerService(ctx, async (_session, event) => { events.push(event); return {} as never })
+    const platform: IMPlatform = {
+      platformKind: 'qq',
+      capabilities: {
+        history: true,
+        send: { text: true, images: true, files: true, mixed: true, maxTextLength: 4096, maxMedia: 9 },
+        conversations: { groups: true, channels: false, subchannels: false },
       },
-    }] })
+      async subscribe() { return () => {} },
+      async sendMessage() { throw new Error('not used') },
+    }
+    platforms.activateSession('qqnt', platform, session)
+    const plugin = ctx.plugin(bot)
+    await plugin
 
-    expect(create).not.toHaveBeenCalled()
-    expect(events).toMatchObject([{
-      type: 'message', message: { content: { parts: [{
-        text: expect.stringContaining('QQ 闪传服务未初始化'),
-      }] } },
-    }])
+    await expect(peers.resolve(session, bot.QQ_FLASH_TRANSFER_CONVERSATION_ID)).resolves.toBeUndefined()
+    await peers.bootstrap(session)
+    expect(events).toEqual([])
     await plugin.dispose()
   })
 })

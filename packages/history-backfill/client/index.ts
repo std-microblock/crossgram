@@ -6,7 +6,7 @@ export default {
     {
       path: '/history-backfill',
       title: 'History backfill',
-      icon: '↺',
+      icon: 'clock',
       group: 'Observe',
       component: Page0,
     },

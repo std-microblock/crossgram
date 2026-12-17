@@ -7,8 +7,10 @@
   "cordis": {
     "service": {
       "required": [
+        "http",
         "imPlatform",
-        "imSticker"
+        "imSticker",
+        "satori"
       ]
     }
   },

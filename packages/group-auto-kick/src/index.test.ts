@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Timer from '@cordisjs/plugin-timer'
 import {
-  IMPlatformService, defineModels,
+  IMPlatformService, SEARCH_KIND, defineModels,
   type IMConversationMember, type IMConversationMemberModeration, type IMConversationRef,
   type IMPlatform, type PlatformSession,
 } from '@mtproto-relay/bridge'
+import * as groupAutoKick from './index.js'
 import { GroupAutoKickRunner, telegramChannelIdFor, type Config } from './index.js'
 
 const PLATFORM_ID = 'qqnt'
@@ -44,6 +46,7 @@ interface FixtureOptions {
   messages?: Array<{ userId: string, timestamp: number, deleted?: boolean }>
   kickError?: (userId: string) => Error | undefined
   session?: PlatformSession
+  createRunner?: boolean
 }
 
 const disposals: Array<() => Promise<void>> = []
@@ -71,7 +74,7 @@ async function fixture(options: FixtureOptions = {}) {
   const activeSession = options.session ?? session
   const members = options.members ?? []
   const ctx = new Context()
-  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' }), ctx.plugin(Timer)]
   await Promise.all(fibers)
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
@@ -172,7 +175,7 @@ async function fixture(options: FixtureOptions = {}) {
 
   const config: Config = { kickIntervalMs: 0, ...options.config }
   config.groups ??= [{ conversationId: GROUP_CODE }]
-  const runner = new GroupAutoKickRunner(ctx, config)
+  const runner = options.createRunner === false ? undefined! : new GroupAutoKickRunner(ctx, config)
   return { ctx, runner, kicks, platforms, userIds }
 }
 
@@ -217,6 +220,7 @@ async function addJoinNotice(
     senderUserId: actorUserId,
     text: '',
     content: { parts: [], serviceAction: { type: 'members-joined', text: '加入了群聊。', members } },
+    searchKinds: SEARCH_KIND.SERVICE,
     timestamp,
     outgoing: false,
     deleted: false,
@@ -529,8 +533,8 @@ describe('group auto kick', () => {
     // freshness probe narrows the query to one sender and the join scan to the
     // notices that name joined members.
     const aggregations = () => select.mock.calls.filter(([table, query]) => {
-      const filter = query as { senderUserId?: number, content?: unknown } | undefined
-      return table === 'mtproto_im_message' && !filter?.senderUserId && !filter?.content
+      const filter = query as { senderUserId?: number, searchKinds?: unknown } | undefined
+      return table === 'mtproto_im_message' && !filter?.senderUserId && !filter?.searchKinds
     }).length
 
     await runner.run('first')
@@ -673,5 +677,26 @@ describe('group auto kick', () => {
     const [result] = await runner.run('test')
 
     expect(result.planned.map((item) => item.userId)).toEqual(['u_old', 'u_new', 'u_silent'])
+  })
+
+  it('halts a sweep immediately when disposed between kicks and mounts via plugin with timer', async () => {
+    const { ctx, kicks } = await fixture({
+      total: 2000,
+      members: [{ id: 'u_a' }, { id: 'u_b' }, { id: 'u_c' }],
+      createRunner: false,
+    })
+    const fiber = ctx.plugin(groupAutoKick, {
+      startupDelayMs: 60_000,
+      intervalMs: 60_000,
+      kickIntervalMs: 60_000,
+      groups: [{ conversationId: GROUP_CODE }],
+    })
+    await fiber
+    const sweep = ctx.groupAutoKick.run('manual')
+    await vi.waitFor(() => expect(kicks).toHaveLength(1))
+    await fiber.dispose()
+    const [result] = await sweep
+    expect(result!.kicked.map((item) => item.userId)).toEqual(['u_a'])
+    expect(kicks).toHaveLength(1)
   })
 })

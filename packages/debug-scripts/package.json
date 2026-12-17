@@ -11,10 +11,14 @@
     "service": {
       "implements": [
         "debugScripts"
+      ],
+      "required": [
+        "timer"
       ]
     }
   },
   "peerDependencies": {
+    "@cordisjs/plugin-timer": "^1.1.2",
     "cordis": "^4.0.0-rc.7"
   },
   "dependencies": {

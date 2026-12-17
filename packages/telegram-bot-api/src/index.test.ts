@@ -7,6 +7,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import Bot from 'node-telegram-bot-api'
 import { defineModels, IMPlatformService, SystemPeerService, type IMEvent, type IMMessage, type PlatformSession } from '@mtproto-relay/bridge'
 import * as telegramBotApi from './index.js'
@@ -33,10 +34,11 @@ afterEach(async () => {
 
 async function createFixture(path = ':memory:'): Promise<Fixture> {
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: path === ':memory:' ? path : pathToFileURL(path).href })
   const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
-  await Promise.all([database, sqlite, server])
+  await Promise.all([timer, database, sqlite, server])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
@@ -48,20 +50,26 @@ async function createFixture(path = ':memory:'): Promise<Fixture> {
     id: 'bot-owner-auth', virtualPhone: '888123456789012', totpSecret: '11'.repeat(20),
     platformId: session.platformId, platformSessionId: session.platformSessionId,
   })
-  const imPlatform = new IMPlatformService(ctx)
+  let imPlatform!: IMPlatformService
   const events: IMEvent[] = []
   const emittedSessions: PlatformSession[] = []
-  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
-    emittedSessions.push(eventSession)
-    events.push(event)
-    if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
-  })
+  const bridge = await ctx.plugin({
+    inject: ['database'],
+    apply(sctx) {
+      imPlatform = new IMPlatformService(sctx)
+      new SystemPeerService(sctx, async (eventSession, event) => {
+        emittedSessions.push(eventSession)
+        events.push(event)
+        if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
+      })
+    },
+  }).await()
   imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'test-verifier-secret' })
   await api
   const issued = await ctx.botRegistry.create({ platformId: session.platformId, platformSessionId: session.platformSessionId, userId: session.userId }, 'Echo Bot', 'echo_bot')
   const fixture = { ctx, token: issued.token, conversationId: issued.bot.conversationId, events, emittedSessions, async stop() {
-    await api.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose()
+    await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose()
   } }
   fixtures.push(fixture)
   return fixture
@@ -86,6 +94,23 @@ describe('dynamic Telegram Bot API', () => {
     const rows = await fixture.ctx.database.get('mtproto_bot_identity', {})
     expect(JSON.stringify(rows)).not.toContain(fixture.token)
     expect(rows[0].tokenVerifier).not.toBe(fixture.token)
+  })
+
+  it('authenticates each HTTP request once and supports negative getUpdates offsets', async () => {
+    const fixture = await createFixture()
+    const verifySpy = vi.spyOn(fixture.ctx.botRegistry, 'verifyToken')
+    await expect((await fetch(endpoint(fixture, 'getMe'))).json()).resolves.toMatchObject({ ok: true, result: { username: 'echo_bot' } })
+    expect(verifySpy).toHaveBeenCalledTimes(1)
+    verifySpy.mockClear()
+    await expect((await fetch(endpoint(fixture, 'getUpdates'))).json()).resolves.toMatchObject({ ok: true, result: [] })
+    expect(verifySpy).toHaveBeenCalledTimes(1)
+
+    await userMessage(fixture, 'first')
+    await userMessage(fixture, 'second')
+    await userMessage(fixture, 'third')
+    await vi.waitFor(async () => expect((await (await fetch(endpoint(fixture, 'getUpdates'))).json()).result).toHaveLength(3))
+    const tail = await (await fetch(endpoint(fixture, 'getUpdates?offset=-1'))).json()
+    expect(tail).toMatchObject({ ok: true, result: [{ message: { text: 'third' } }] })
   })
 
   it('isolates bot conversations and emits SDK replies into only the observed chat', async () => {

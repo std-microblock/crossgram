@@ -7,8 +7,8 @@ import {
   type PlatformSession,
 } from '@mtproto-relay/bridge'
 import {
+  MergedForwardProjection,
   collectVirtualMessages,
-  makeMergedForwardProvider,
   searchTranscript,
   selectTranscriptPage,
   snapshotPreview,
@@ -66,7 +66,7 @@ function input(adapter: IMPlatform): MessageProjectionInput {
 
 describe('merged-forward projection', () => {
   it('owns only ephemeral bundle addressing and never needs a conversation/store record', async () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const record = projection.remember(session.platformSessionId, bundle)
     const chatId = stableId(`merged-forward-chat:${bundle.id}`)
 
@@ -88,12 +88,12 @@ describe('merged-forward projection', () => {
       _: 'chat', left: true, id: chatId, title: bundle.title,
     })
     expect(await projection.resolveUsername({ platform: platform(), session }, `bridgebundle_${chatId}`)).toBe(record)
-    expect(await projection.resolveUsername({ platform: platform(), session }, `bridgechat_${chatId}`)).toBe(record)
+    expect(await projection.resolveUsername({ platform: platform(), session }, `bridgechat_${chatId}`)).toBeUndefined()
     expect(await projection.resolveUsername({ platform: platform(), session }, 'bridgebundle_999')).toBeUndefined()
   })
 
   it('anchors the deep link at the first bundle message instead of the newest one', async () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const adapter = platform(vi.fn(async () => [{
       id: 'middle', senderId: 'bob', timestamp: 200,
       content: { parts: [{ type: 'text' as const, text: 'middle' }] },
@@ -127,7 +127,7 @@ describe('merged-forward projection', () => {
   })
 
   it('projects bundle parts through the message waterfall and deduplicates complete bundle loading', async () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     let release!: () => void
     const wait = new Promise<void>((resolve) => { release = resolve })
     const load = vi.fn(async () => {
@@ -165,7 +165,7 @@ describe('merged-forward projection', () => {
   })
 
   it('never invents placeholder text when the platform supplies no summary', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const record = projection.remember(session.platformSessionId, { ...bundle, preview: undefined })
     const webpage = projection.makePreview(record).webpage
     if (webpage._ !== 'webPage') throw new Error('merged-forward preview is not a webpage')
@@ -174,7 +174,7 @@ describe('merged-forward projection', () => {
   })
 
   it('builds the card preview from the archived messages when the bundle has none', async () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const adapter = platform(vi.fn(async () => [{
       id: 'second', senderId: 'bob', timestamp: 200,
       sender: { id: 'bob', firstName: 'Bob' },

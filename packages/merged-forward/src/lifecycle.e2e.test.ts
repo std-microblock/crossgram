@@ -108,6 +108,9 @@ describe('merged-forward Cordis lifecycle e2e', () => {
         messages: [{ _: 'message', id: targetId, message: 'hello' }],
       })
       expect(load).toHaveBeenCalledOnce()
+      ctx.emit('im-platform/session', 'deactivate', { registrationId: 'test', platform, session })
+      await expect(ctx.mtproto.dispatch(rpc, request)).resolves.toEqual({ _: 'boolTrue' })
+      expect(fallbackRoute).toHaveBeenCalledTimes(1)
       await plugin.dispose()
 
       const afterDispose = projectionInput()
@@ -120,7 +123,7 @@ describe('merged-forward Cordis lifecycle e2e', () => {
       }))
       expect(afterDispose.draft.source.content.parts[0]).toMatchObject({ type: 'message-bundle' })
       await expect(ctx.mtproto.dispatch(rpc, request)).resolves.toEqual({ _: 'boolTrue' })
-      expect(fallbackRoute).toHaveBeenCalledOnce()
+      expect(fallbackRoute).toHaveBeenCalledTimes(2)
     } finally {
       await plugin.dispose()
       await mtproto.dispose()

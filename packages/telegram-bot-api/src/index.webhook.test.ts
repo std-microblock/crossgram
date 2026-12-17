@@ -3,6 +3,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import { defineModels, IMPlatformService, SystemPeerService, type IMEvent, type PlatformSession } from '@mtproto-relay/bridge'
 
 const postPublicWebhook = vi.fn()
@@ -19,26 +20,33 @@ afterEach(async () => { postPublicWebhook.mockReset(); await Promise.all(fixture
 
 async function createFixture(): Promise<Fixture> {
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: ':memory:' })
   const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
-  await Promise.all([database, sqlite, server])
+  await Promise.all([timer, database, sqlite, server])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
   await ctx.database.create('mtproto_platform_session', { id: session.platformSessionId, platformId: session.platformId, userId: session.userId, credentials: {}, metadata: {}, active: true, createdAt: new Date() })
-  const imPlatform = new IMPlatformService(ctx)
+  let imPlatform!: IMPlatformService
   const events: IMEvent[] = []
-  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
-    events.push(event)
-    if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
-  })
+  const bridge = await ctx.plugin({
+    inject: ['database'],
+    apply(sctx) {
+      imPlatform = new IMPlatformService(sctx)
+      new SystemPeerService(sctx, async (eventSession, event) => {
+        events.push(event)
+        if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
+      })
+    },
+  }).await()
   imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'test-verifier-secret' })
   await api
   const issued = await ctx.botRegistry.create({ platformId: session.platformId, platformSessionId: session.platformSessionId, userId: session.userId }, 'Webhook Bot', 'webhook_bot')
   const fixture = { ctx, token: issued.token, conversationId: issued.bot.conversationId, events, async stop() {
-    await api.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose()
+    await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose()
   } }
   fixtures.push(fixture)
   return fixture
@@ -97,7 +105,7 @@ describe('Telegram Bot API webhook delivery', () => {
     let release!: () => void
     const blocked = new Promise<void>((resolve) => { release = resolve })
     vi.spyOn(fixture.ctx.botRegistry, 'get').mockImplementation(async (id) => {
-      if (++calls === 2) await blocked
+      if (++calls === 1) await blocked
       return originalGet(id)
     })
 

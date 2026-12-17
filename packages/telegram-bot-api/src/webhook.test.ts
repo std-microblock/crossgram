@@ -38,7 +38,7 @@ describe('public webhook transport', () => {
   it('accepts a public IPv6 URL literal without DNS resolution', async () => {
     const seam = transport(['2606:4700:4700::1111'])
     await postPublicWebhook(new URL('https://[2606:4700:4700::1111]/'), '{}', undefined, seam)
-    expect(seam.resolve).toHaveBeenCalledWith('2606:4700:4700::1111')
+    expect(seam.resolve).not.toHaveBeenCalled()
     expect(seam.request).toHaveBeenCalledWith(expect.objectContaining({ hostname: '2606:4700:4700::1111', servername: '2606:4700:4700::1111', headers: expect.objectContaining({ host: '[2606:4700:4700::1111]' }) }), '{}')
   })
 

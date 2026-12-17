@@ -1,4 +1,5 @@
 import { Context } from 'cordis'
+import Timer from '@cordisjs/plugin-timer'
 import {
   copyFileSync,
   existsSync,
@@ -11,8 +12,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import * as debugScripts from './index.js'
-import type { DebugScriptStatus } from './index.js'
+import DebugScripts, { type DebugScriptStatus } from './index.js'
 
 const temporary: string[] = []
 
@@ -65,17 +65,23 @@ describe('debug scripts runtime', () => {
     const results = join(root, 'results')
     const disposed = join(root, 'disposed.txt')
     const ctx = new Context()
+    const timer = ctx.plugin(Timer)
+    await timer
     const database = ctx.plugin((serviceCtx) =>
       serviceCtx.provide('database', { ready: true }),
     )
     await database
-    const runner = ctx.plugin(debugScripts, {
+    mkdirSync(join(scripts, '.hidden-dir'), { recursive: true })
+    writeFileSync(join(scripts, '.hidden.ts'), 'export function apply() { throw new Error("ignored") }')
+    writeFileSync(join(scripts, '.hidden-dir', 'skip.ts'), 'export function apply() {}')
+    const runner = ctx.plugin(DebugScripts, {
       root: scripts,
       results,
       debounce: 25,
       ttl: 10_000,
     })
     await runner
+    expect(ctx.get('debugScripts')).toBeInstanceOf(DebugScripts)
 
     const probe = join(scripts, 'probe.ts')
     const source = (version: number) => `
@@ -125,8 +131,11 @@ describe('debug scripts runtime', () => {
     expect(readFileSync(disposed, 'utf8')).toBe('12')
     expect(readIndex(results)).toEqual([])
 
+    expect(existsSync(join(results, '.hidden.ts.json'))).toBe(false)
+    expect(existsSync(join(results, '.hidden-dir', 'skip.ts.json'))).toBe(false)
     await runner.dispose()
     await database.dispose()
+    await timer.dispose()
   })
 
   it('expires probes and disposes their Cordis effects at the configured TTL', async () => {
@@ -147,7 +156,9 @@ describe('debug scripts runtime', () => {
     `,
     )
     const ctx = new Context()
-    const runner = ctx.plugin(debugScripts, {
+    const timer = ctx.plugin(Timer)
+    await timer
+    const runner = ctx.plugin(DebugScripts, {
       root: scripts,
       results,
       debounce: 20,
@@ -163,6 +174,7 @@ describe('debug scripts runtime', () => {
     expect(readIndex(results)).toEqual([])
 
     await runner.dispose()
+    await timer.dispose()
   })
 
   it('runs the bundled MTProto statistics probe against the injected read-only service', async () => {
@@ -171,6 +183,8 @@ describe('debug scripts runtime', () => {
     const scripts = join(root, 'scripts')
     const results = join(root, 'results')
     const ctx = new Context()
+    const timer = ctx.plugin(Timer)
+    await timer
     let readOptions: unknown
     const statistics = ctx.plugin((serviceCtx) =>
       serviceCtx.provide('mtprotoStatistics', {
@@ -196,7 +210,7 @@ describe('debug scripts runtime', () => {
       }),
     )
     await statistics
-    const runner = ctx.plugin(debugScripts, {
+    const runner = ctx.plugin(DebugScripts, {
       root: scripts,
       results,
       debounce: 25,
@@ -232,5 +246,6 @@ describe('debug scripts runtime', () => {
 
     await runner.dispose()
     await statistics.dispose()
+    await timer.dispose()
   })
 })

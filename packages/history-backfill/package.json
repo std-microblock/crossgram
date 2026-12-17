@@ -15,6 +15,9 @@
     "service": {
       "required": [
         "historySync",
+        "timer"
+      ],
+      "optional": [
         "webui"
       ]
     },
@@ -32,9 +35,15 @@
     }
   },
   "peerDependencies": {
+    "@cordisjs/plugin-timer": "^1.1.2",
     "@mtproto-relay/bridge": "workspace:*",
     "cordis": "^4.0.0-rc.5",
     "cordis-webui-react": "workspace:*"
+  },
+  "peerDependenciesMeta": {
+    "cordis-webui-react": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.0",

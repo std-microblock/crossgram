@@ -3,6 +3,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import {
   ACCOUNT_UPDATE_SCOPE, defineModels, IMPlatformService, MessageStore, SystemPeerService, UpdateManager,
   type IMEvent, type PlatformSession,
@@ -17,10 +18,11 @@ afterEach(async () => Promise.all(fixtures.splice(0).map((stop) => stop())))
 
 async function createFixture() {
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: ':memory:' })
   const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
-  await Promise.all([database, sqlite, server])
+  await Promise.all([timer, database, sqlite, server])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
@@ -28,23 +30,31 @@ async function createFixture() {
     id: owner.platformSessionId, platformId: owner.platformId, userId: owner.userId,
     credentials: {}, metadata: {}, active: true, createdAt: new Date(),
   })
-  const imPlatform = new IMPlatformService(ctx)
+  let imPlatform!: IMPlatformService
   const events: IMEvent[] = []
-  const peers = new SystemPeerService(ctx, async (_session, event) => { events.push(event) })
+  let peers!: SystemPeerService
+  const bridge = await ctx.plugin({
+    inject: ['database'],
+    apply(sctx) {
+      imPlatform = new IMPlatformService(sctx)
+      peers = new SystemPeerService(sctx, async (_session, event) => { events.push(event) })
+    },
+  }).await()
   imPlatform.activateSession('static', platform, owner)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'stable-test-secret' })
+  fixtures.push(async () => { await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose() })
   await api
   await peers.bootstrap(owner)
-  fixtures.push(async () => { await api.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose() })
   return { ctx, events, peers }
 }
 
 async function startBootstrapUpdate(active: boolean, virtualPhone?: string) {
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: ':memory:' })
   const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
-  await Promise.all([database, sqlite, server])
+  await Promise.all([timer, database, sqlite, server])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
@@ -58,28 +68,34 @@ async function startBootstrapUpdate(active: boolean, virtualPhone?: string) {
       platformId: owner.platformId, platformSessionId: owner.platformSessionId,
     })
   }
-  const imPlatform = new IMPlatformService(ctx)
   const store = new MessageStore(ctx.database)
-  imPlatform.register(platform, owner.platformId)
-  const updates = new UpdateManager({
-    database: ctx.database, platforms: imPlatform, store, updateStore: store.updateStore, sendUpdate: () => 0,
-  })
-  new SystemPeerService(ctx, async (eventSession, event) => {
-    if (event.type === 'conversation') {
-      await store.upsertConversation(eventSession, event.conversation)
-      return
-    }
-    if (event.type === 'message') {
-      const result = await store.ingest(eventSession, event.conversation, event.message)
-      return updates.publish(eventSession, { event, result })
-    }
-  })
+  let imPlatform!: IMPlatformService
+  const bridge = await ctx.plugin({
+    inject: ['database'],
+    apply(sctx) {
+      imPlatform = new IMPlatformService(sctx)
+      imPlatform.register(platform, owner.platformId)
+      const updates = new UpdateManager({
+        database: sctx.database, platforms: imPlatform, store, updateStore: store.updateStore, sendUpdate: () => 0,
+      })
+      new SystemPeerService(sctx, async (eventSession, event) => {
+        if (event.type === 'conversation') {
+          await store.upsertConversation(eventSession, event.conversation)
+          return
+        }
+        if (event.type === 'message') {
+          const result = await store.ingest(eventSession, event.conversation, event.message)
+          return updates.publish(eventSession, { event, result })
+        }
+      })
+    },
+  }).await()
   if (active) imPlatform.activateSession('static', platform, owner)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'recovery-test-secret' })
   await api
   return {
     store,
-    async stop() { await api.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose() },
+    async stop() { await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose() },
   }
 }
 
@@ -174,6 +190,55 @@ describe('BotRegistry and BotFather system peer', () => {
     await expect(bootstrapPayload(true, '888123456789012')).resolves.toMatchObject({
       users: expect.arrayContaining([expect.objectContaining({ self: true, phone: '888123456789012' })]),
     })
+  })
+
+  it('emits bot-registry/change on create, reset, and revoke', async () => {
+    const { ctx } = await createFixture()
+    const seen: Array<{ id: string, tokenVersion: number, enabled: boolean }> = []
+    ctx.on('bot-registry/change', (bot) => seen.push({ id: bot.id, tokenVersion: bot.tokenVersion, enabled: bot.enabled }))
+    const issued = await ctx.botRegistry.create(owner, 'Event Bot', 'event_bot')
+    await ctx.botRegistry.reset(owner, 'event_bot')
+    await ctx.botRegistry.revoke(owner, 'event_bot')
+    expect(seen).toEqual([
+      { id: issued.bot.id, tokenVersion: 1, enabled: true },
+      { id: issued.bot.id, tokenVersion: 2, enabled: true },
+      { id: issued.bot.id, tokenVersion: 2, enabled: false },
+    ])
+  })
+
+  it('does not re-bootstrap unrelated systemPeer providers during startup recovery', async () => {
+    const ctx = new Context()
+    const timer = ctx.plugin(Timer)
+    const database = ctx.plugin(Database)
+    const sqlite = ctx.plugin(SQLiteDriver, { path: ':memory:' })
+    const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
+    await Promise.all([timer, database, sqlite, server])
+    defineModels(ctx)
+    await ctx.database.prepared()
+    for (const s of [owner, other]) {
+      await ctx.database.create('mtproto_platform_session', {
+        id: s.platformSessionId, platformId: s.platformId, userId: s.userId,
+        credentials: {}, metadata: {}, active: true, createdAt: new Date(),
+      })
+    }
+    let imPlatform!: IMPlatformService
+    let peers!: SystemPeerService
+    const bridge = await ctx.plugin({
+      inject: ['database'],
+      apply(sctx) {
+        imPlatform = new IMPlatformService(sctx)
+        peers = new SystemPeerService(sctx, async () => undefined)
+      },
+    }).await()
+    imPlatform.activateSession('static', platform, owner)
+    const unrelatedBootstrap = vi.fn(async () => {})
+    peers.register({ bootstrap: unrelatedBootstrap, resolve: async () => undefined })
+    await vi.waitFor(() => expect(unrelatedBootstrap).toHaveBeenCalledTimes(1))
+    unrelatedBootstrap.mockClear()
+    const api = ctx.plugin(telegramBotApi, { verifierSecret: 'isolation-test-secret' })
+    fixtures.push(async () => { await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose() })
+    await api
+    expect(unrelatedBootstrap).not.toHaveBeenCalled()
   })
 
   it('omits the self phone when the active session has no auth row', async () => {

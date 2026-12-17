@@ -1,16 +1,9 @@
-import { watch, type FSWatcher } from 'chokidar'
-import { Context, type Fiber, type Plugin, Service } from 'cordis'
+import { watch } from 'chokidar'
+import { Context, Service, type Fiber, type Logger, type Plugin } from 'cordis'
+import type {} from '@cordisjs/plugin-timer'
 import { randomUUID } from 'node:crypto'
-import {
-  lstat,
-  mkdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises'
-import { basename, dirname, isAbsolute, resolve, sep } from 'node:path'
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import z from 'schemastery'
 import { tsImport } from 'tsx/esm/api'
@@ -28,14 +21,11 @@ export interface Config {
   maxResultBytes?: number
 }
 
-export const Config: z<Config> = z.object({
+export const Config = z.object({
   root: z.string().default('./data/debug-scripts'),
   results: z.string().default('./data/debug-results'),
   debounce: z.natural().role('ms').default(150),
-  ttl: z
-    .natural()
-    .role('ms')
-    .default(30 * 60 * 1000),
+  ttl: z.natural().role('ms').default(30 * 60 * 1000),
   maxFiles: z.natural().default(32),
   maxFileBytes: z.natural().default(256 * 1024),
   maxResults: z.natural().default(100),
@@ -48,12 +38,7 @@ export interface DebugScriptResult {
   value: unknown
 }
 
-export type DebugScriptState =
-  | 'loading'
-  | 'active'
-  | 'failed'
-  | 'unloaded'
-  | 'expired'
+export type DebugScriptState = 'loading' | 'active' | 'failed' | 'unloaded' | 'expired'
 
 export interface DebugScriptStatus {
   script: string
@@ -89,51 +74,51 @@ interface LoadedScript {
 interface ScriptRecord {
   status: DebugScriptStatus
   loaded?: LoadedScript
-  timer?: NodeJS.Timeout
+  cancelTimer?: () => void
 }
 
 type ImportScript = (filename: string) => Promise<Record<string, unknown>>
 
+const formatError = (error: unknown): string => error instanceof Error ? error.stack || error.message : String(error)
+
+class KeyedQueue {
+  private readonly tails = new Map<string, Promise<void>>()
+
+  enqueue(key: string, task: () => Promise<void>, onError: (error: unknown) => void): void {
+    const prev = this.tails.get(key) ?? Promise.resolve()
+    const next = prev.then(task, task).catch(onError).finally(() => {
+      if (this.tails.get(key) === next) this.tails.delete(key)
+    })
+    this.tails.set(key, next)
+  }
+
+  async drain(): Promise<void> {
+    while (this.tails.size) await Promise.allSettled([...this.tails.values()])
+  }
+}
+
 const defaultImport: ImportScript = async (filename) => {
-  const temporary = resolve(
-    dirname(filename),
-    `.${basename(filename)}.${randomUUID()}.mts`,
-  )
+  const temporary = resolve(dirname(filename), `.${basename(filename)}.${randomUUID()}.mts`)
   try {
     await writeFile(temporary, await readFile(filename), { mode: 0o600 })
-    return (await tsImport(
-      pathToFileURL(temporary).href,
-      import.meta.url,
-    )) as Record<string, unknown>
+    return (await tsImport(pathToFileURL(temporary).href, import.meta.url)) as Record<string, unknown>
   } finally {
     await rm(temporary, { force: true })
   }
 }
 
-export function resolveConfiguredPath(
-  baseUrl: string | undefined,
-  value: string,
-): string {
+export function resolveConfiguredPath(baseUrl: string | undefined, value: string): string {
   if (isAbsolute(value)) return resolve(value)
-  if (baseUrl) return fileURLToPath(new URL(value, baseUrl))
-  return resolve(value)
+  return baseUrl ? fileURLToPath(new URL(value, baseUrl)) : resolve(value)
 }
 
 export function normalizeScriptName(value: string): string {
   const normalized = value.replaceAll('\\', '/')
-  if (
-    !normalized.endsWith('.ts') ||
-    normalized.endsWith('.d.ts') ||
-    normalized.startsWith('/') ||
-    normalized.includes('\0')
-  ) {
-    throw new Error(`Invalid debug script path: ${value}`)
-  }
   const parts = normalized.split('/')
   if (
-    parts.some(
-      (part) => !part || part === '.' || part === '..' || part.startsWith('.'),
-    )
+    !normalized.endsWith('.ts') || normalized.endsWith('.d.ts') ||
+    normalized.startsWith('/') || normalized.includes('\0') ||
+    parts.some((part) => !part || part === '.' || part === '..' || part.startsWith('.'))
   ) {
     throw new Error(`Invalid debug script path: ${value}`)
   }
@@ -144,18 +129,12 @@ export function serializeResult(value: unknown, maxBytes: number): unknown {
   const seen = new WeakSet<object>()
   const json = JSON.stringify(value, (_key, current) => {
     if (typeof current === 'bigint') return `${current}n`
-    if (current instanceof Error) {
-      return {
-        name: current.name,
-        message: current.message,
-        stack: current.stack,
-      }
-    }
+    if (current instanceof Error) return { name: current.name, message: current.message, stack: current.stack }
     if (current instanceof Uint8Array) {
       return {
         type: 'bytes',
         length: current.length,
-        base64: Buffer.from(current).toString('base64'),
+        base64: Buffer.from(current.buffer, current.byteOffset, current.byteLength).toString('base64'),
       }
     }
     if (current && typeof current === 'object') {
@@ -165,83 +144,65 @@ export function serializeResult(value: unknown, maxBytes: number): unknown {
     return current
   })
   if (json === undefined) return null
-  if (Buffer.byteLength(json) > maxBytes) {
-    throw new Error(`Debug script result exceeds ${maxBytes} bytes`)
-  }
+  if (Buffer.byteLength(json) > maxBytes) throw new Error(`Debug script result exceeds ${maxBytes} bytes`)
   return JSON.parse(json)
 }
 
 export class DebugScripts extends Service {
+  static inject = ['timer']
+  static Config = Config
+
   public readonly root: string
   public readonly resultsRoot: string
   private readonly config: Required<Config>
+  private readonly logger: Logger
   private readonly records = new Map<string, ScriptRecord>()
-  private readonly queues = new Map<string, Promise<void>>()
+  private readonly queue = new KeyedQueue()
   private readonly importScript: ImportScript
-  private watcher?: FSWatcher
   private writeQueue = Promise.resolve()
 
-  constructor(
-    ctx: Context,
-    config: Config = {},
-    importScript: ImportScript = defaultImport,
-  ) {
+  constructor(ctx: Context, config: Config = {}, importScript: ImportScript = defaultImport) {
     super(ctx, 'debugScripts')
-    this.config = {
-      root: config.root ?? './data/debug-scripts',
-      results: config.results ?? './data/debug-results',
-      debounce: config.debounce ?? 150,
-      ttl: config.ttl ?? 30 * 60 * 1000,
-      maxFiles: config.maxFiles ?? 32,
-      maxFileBytes: config.maxFileBytes ?? 256 * 1024,
-      maxResults: config.maxResults ?? 100,
-      maxResultBytes: config.maxResultBytes ?? 1024 * 1024,
-    }
+    this.config = Config(config)
+    this.logger = ctx.logger('debug-scripts')
     this.root = resolveConfiguredPath(ctx.baseUrl, this.config.root)
     this.resultsRoot = resolveConfiguredPath(ctx.baseUrl, this.config.results)
     this.importScript = importScript
   }
 
-  async start(): Promise<() => Promise<void>> {
+  async *[Service.init]() {
     await mkdir(this.root, { recursive: true, mode: 0o700 })
     await mkdir(this.resultsRoot, { recursive: true, mode: 0o700 })
-    this.watcher = watch('.', {
+    const watcher = watch('.', {
       cwd: this.root,
       ignoreInitial: false,
       followSymlinks: false,
+      ignored: (file) => relative(this.root, resolve(this.root, file)).split(/[\\/]/).some((part) => part.startsWith('.')),
       awaitWriteFinish: {
         stabilityThreshold: this.config.debounce,
         pollInterval: Math.max(25, Math.min(this.config.debounce, 100)),
       },
     })
-    this.watcher.on('add', (path) => this.enqueue(path, () => this.load(path)))
-    this.watcher.on('change', (path) =>
-      this.enqueue(path, () => this.load(path)),
-    )
-    this.watcher.on('unlink', (path) =>
-      this.enqueue(path, () => this.unload(path, 'unloaded')),
-    )
-    this.watcher.on('error', (error) =>
-      this.ctx.logger('debug-scripts').warn(error),
-    )
-    await new Promise<void>((resolveReady, reject) => {
-      this.watcher!.once('ready', resolveReady)
-      this.watcher!.once('error', reject)
-    })
-
-    return async () => {
-      await this.watcher?.close()
-      await Promise.allSettled([...this.queues.values()])
-      await Promise.allSettled(
-        [...this.records.keys()].map((path) => this.unload(path, 'unloaded')),
-      )
+    watcher.on('add', (path) => this.enqueue(path, () => this.load(path)))
+    watcher.on('change', (path) => this.enqueue(path, () => this.load(path)))
+    watcher.on('unlink', (path) => this.enqueue(path, () => this.unload(path, 'unloaded')))
+    watcher.on('error', (error) => this.logger.warn(error))
+    yield async () => {
+      await watcher.close()
+      await this.queue.drain()
+      await Promise.allSettled([...this.records.keys()].map((path) => this.unload(path, 'unloaded')))
+      await this.writeQueue.catch(() => {})
     }
+    await new Promise<void>((resolveReady, reject) => {
+      const onReady = () => { watcher.off('error', onError); resolveReady() }
+      const onError = (error: unknown) => { watcher.off('ready', onReady); reject(error) }
+      watcher.once('ready', onReady)
+      watcher.once('error', onError)
+    })
   }
 
   list(): DebugScriptStatus[] {
-    return [...this.records.values()].map((record) =>
-      structuredClone(record.status),
-    )
+    return [...this.records.values()].map((record) => structuredClone(record.status))
   }
 
   get(name: string): DebugScriptStatus | undefined {
@@ -250,41 +211,21 @@ export class DebugScripts extends Service {
   }
 
   private enqueue(path: string, task: () => Promise<void>): void {
-    let name: string
-    try {
-      name = normalizeScriptName(path)
-    } catch {
-      return
-    }
-    const previous = this.queues.get(name) ?? Promise.resolve()
-    const next = previous
-      .then(task, task)
-      .catch((error) => {
-        this.ctx.logger('debug-scripts').warn(error)
-      })
-      .finally(() => {
-        if (this.queues.get(name) === next) this.queues.delete(name)
-      })
-    this.queues.set(name, next)
+    let key: string
+    try { key = normalizeScriptName(path) } catch { return }
+    this.queue.enqueue(key, task, (error) => this.logger.warn(error))
   }
 
   private async verifyFile(name: string): Promise<string> {
     const filename = resolve(this.root, ...name.split('/'))
-    const rootPrefix = this.root.endsWith(sep)
-      ? this.root
-      : `${this.root}${sep}`
-    if (!filename.startsWith(rootPrefix))
-      throw new Error(`Debug script escapes root: ${name}`)
+    const rootPrefix = this.root.endsWith(sep) ? this.root : `${this.root}${sep}`
+    if (!filename.startsWith(rootPrefix)) throw new Error(`Debug script escapes root: ${name}`)
     const info = await lstat(filename)
-    if (!info.isFile() || info.isSymbolicLink())
-      throw new Error(`Debug script is not a regular file: ${name}`)
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error(`Debug script is not a regular file: ${name}`)
     if (info.size > this.config.maxFileBytes) {
-      throw new Error(
-        `Debug script ${name} exceeds ${this.config.maxFileBytes} bytes`,
-      )
+      throw new Error(`Debug script ${name} exceeds ${this.config.maxFileBytes} bytes`)
     }
-    const actual = await realpath(filename)
-    const actualRoot = await realpath(this.root)
+    const [actual, actualRoot] = await Promise.all([realpath(filename), realpath(this.root)])
     if (actual !== actualRoot && !actual.startsWith(`${actualRoot}${sep}`)) {
       throw new Error(`Debug script escapes root: ${name}`)
     }
@@ -297,17 +238,18 @@ export class DebugScripts extends Service {
     if (this.records.size >= this.config.maxFiles) {
       throw new Error(`Debug script limit reached (${this.config.maxFiles})`)
     }
-    record = {
-      status: {
-        script: name,
-        state: 'loading',
-        generation: 0,
-        updatedAt: Date.now(),
-        results: [],
-      },
-    }
+    record = { status: { script: name, state: 'loading', generation: 0, updatedAt: Date.now(), results: [] } }
     this.records.set(name, record)
     return record
+  }
+
+  private mount(record: ScriptRecord, generation: number, plugin: Plugin): Fiber {
+    const session: DebugScriptSession = {
+      name: record.status.script,
+      generation,
+      publish: (value) => this.publish(record, generation, value),
+    }
+    return this.ctx.extend({ debugScript: session }).plugin(plugin)
   }
 
   private async load(path: string): Promise<void> {
@@ -321,23 +263,16 @@ export class DebugScripts extends Service {
 
     let candidate: Plugin
     try {
-      const filename = await this.verifyFile(name)
-      const exports = await this.importScript(filename)
-      const unwrapped =
-        exports.default && typeof exports.default === 'object'
-          ? (exports.default as Record<string, unknown>)
-          : exports
-      if (typeof unwrapped.apply !== 'function')
-        throw new Error(`${name} must export function apply(ctx)`)
+      const exports = await this.importScript(await this.verifyFile(name))
+      const unwrapped = exports.default && typeof exports.default === 'object'
+        ? exports.default as Record<string, unknown>
+        : exports
+      if (typeof unwrapped.apply !== 'function') throw new Error(`${name} must export function apply(ctx)`)
       const apply = unwrapped.apply as Plugin.Function
       candidate = {
         name: `debug-script:${name}`,
         inject: Object.entries(this.ctx.reflect.props)
-          .filter(
-            ([service, property]) =>
-              property.type === 'service' &&
-              this.ctx.get(service) !== undefined,
-          )
+          .filter(([service, prop]) => prop.type === 'service' && this.ctx.get(service, true) !== undefined)
           .map(([service]) => service),
         apply: (ctx) => apply(ctx, undefined),
       }
@@ -347,47 +282,29 @@ export class DebugScripts extends Service {
     }
 
     const previous = record.loaded
-    const previousResults = structuredClone(record.status.results)
+    const previousResults = record.status.results.slice()
     if (previous) await previous.fiber.dispose()
 
-    const session: DebugScriptSession = {
-      name,
-      generation,
-      publish: (value) => this.publish(record, generation, value),
-    }
-    const scope = this.ctx.extend({ debugScript: session })
     let fiber: Fiber | undefined
     try {
-      fiber = scope.plugin(candidate)
+      fiber = this.mount(record, generation, candidate)
       await fiber
+      const now = Date.now()
       record.loaded = { module: candidate, fiber, generation }
-      record.status.state = 'active'
-      record.status.activeGeneration = generation
-      record.status.loadedAt = Date.now()
-      record.status.updatedAt = record.status.loadedAt
-      record.status.results = record.status.results.filter(
-        (result) => result.id >= generation * 1_000_000,
-      )
+      Object.assign(record.status, {
+        state: 'active', activeGeneration: generation, loadedAt: now, updatedAt: now,
+        results: record.status.results.filter((result) => result.id >= generation * 1_000_000),
+      })
       this.armExpiry(name, record)
       await this.persist(record)
-      this.ctx
-        .logger('debug-scripts')
-        .info('loaded %s generation %d', name, generation)
+      this.logger.info('loaded %s generation %d', name, generation)
     } catch (error) {
       await fiber?.dispose().catch(() => {})
       record.loaded = undefined
       record.status.results = previousResults
       if (previous) {
         try {
-          const rollbackSession: DebugScriptSession = {
-            name,
-            generation: previous.generation,
-            publish: (value) =>
-              this.publish(record, previous.generation, value),
-          }
-          const rollback = this.ctx
-            .extend({ debugScript: rollbackSession })
-            .plugin(previous.module)
+          const rollback = this.mount(record, previous.generation, previous.module)
           await rollback
           record.loaded = { ...previous, fiber: rollback }
           record.status.state = 'active'
@@ -403,23 +320,14 @@ export class DebugScripts extends Service {
     }
   }
 
-  private async publish(
-    record: ScriptRecord,
-    generation: number,
-    value: unknown,
-  ): Promise<void> {
+  private async publish(record: ScriptRecord, generation: number, value: unknown): Promise<void> {
     const normalized = serializeResult(value, this.config.maxResultBytes)
     const generationBase = generation * 1_000_000
-    const ordinal =
-      record.status.results.filter((result) => result.id >= generationBase)
-        .length + 1
-    record.status.results.push({
-      id: generationBase + ordinal,
-      timestamp: Date.now(),
-      value: normalized,
-    })
+    const ordinal = record.status.results.filter((result) => result.id >= generationBase).length + 1
+    const now = Date.now()
+    record.status.results.push({ id: generationBase + ordinal, timestamp: now, value: normalized })
     record.status.results = record.status.results.slice(-this.config.maxResults)
-    record.status.updatedAt = Date.now()
+    record.status.updatedAt = now
     await this.persist(record)
   }
 
@@ -428,99 +336,57 @@ export class DebugScripts extends Service {
     record.status.error = formatError(error)
     record.status.updatedAt = Date.now()
     await this.persist(record)
-    this.ctx
-      .logger('debug-scripts')
-      .warn(
-        '%s generation %d failed: %s',
-        record.status.script,
-        record.status.generation,
-        record.status.error,
-      )
+    this.logger.warn('%s generation %d failed: %s', record.status.script, record.status.generation, record.status.error)
   }
 
   private armExpiry(name: string, record: ScriptRecord): void {
-    if (record.timer) clearTimeout(record.timer)
+    record.cancelTimer?.()
+    record.cancelTimer = undefined
     if (!this.config.ttl) {
       record.status.expiresAt = undefined
       return
     }
     record.status.expiresAt = Date.now() + this.config.ttl
-    record.timer = setTimeout(
-      () => this.enqueue(name, () => this.unload(name, 'expired')),
-      this.config.ttl,
-    )
-    record.timer.unref()
+    record.cancelTimer = this.ctx.timeout(() => this.enqueue(name, () => this.unload(name, 'expired')), this.config.ttl)
   }
 
-  private async unload(
-    path: string,
-    state: 'unloaded' | 'expired',
-  ): Promise<void> {
+  private async unload(path: string, state: 'unloaded' | 'expired'): Promise<void> {
     const name = normalizeScriptName(path)
     const record = this.records.get(name)
     if (!record) return
-    if (record.timer) clearTimeout(record.timer)
-    record.timer = undefined
+    record.cancelTimer?.()
+    record.cancelTimer = undefined
     await record.loaded?.fiber.dispose()
     record.loaded = undefined
-    record.status.state = state
-    record.status.updatedAt = Date.now()
-    record.status.expiresAt = undefined
+    Object.assign(record.status, { state, updatedAt: Date.now(), expiresAt: undefined })
     this.records.delete(name)
     await this.persist(record)
-    this.ctx.logger('debug-scripts').info('%s %s', state, name)
+    this.logger.info('%s %s', state, name)
   }
 
   private persist(record: ScriptRecord): Promise<void> {
-    const status = structuredClone(record.status)
-    const filename = resolve(
-      this.resultsRoot,
-      ...`${status.script}.json`.split('/'),
-    )
-    const index = this.list().map((item) => ({
-      script: item.script,
-      state: item.state,
-      generation: item.generation,
-      activeGeneration: item.activeGeneration,
-      updatedAt: item.updatedAt,
-      loadedAt: item.loadedAt,
-      expiresAt: item.expiresAt,
-      error: item.error,
-      resultCount: item.results.length,
-    }))
-    this.writeQueue = this.writeQueue
-      .catch(() => {})
-      .then(async () => {
-        await atomicJson(filename, status)
-        await atomicJson(resolve(this.resultsRoot, 'index.json'), index)
-      })
+    const filename = resolve(this.resultsRoot, ...`${record.status.script}.json`.split('/'))
+    const statusJson = `${JSON.stringify(record.status, null, 2)}\n`
+    const indexJson = `${JSON.stringify([...this.records.values()].map(({ status: { results, ...s } }) => ({
+      ...s, resultCount: results.length,
+    })), null, 2)}\n`
+    this.writeQueue = this.writeQueue.catch(() => {}).then(async () => {
+      await atomicWrite(filename, statusJson)
+      await atomicWrite(resolve(this.resultsRoot, 'index.json'), indexJson)
+    })
     return this.writeQueue
   }
 }
 
-async function atomicJson(filename: string, value: unknown): Promise<void> {
+async function atomicWrite(filename: string, content: string): Promise<void> {
   await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
-  const temporary = `${filename}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`
+  const temporary = `${filename}.tmp-${process.pid}-${randomUUID()}`
   try {
-    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
+    await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 })
     await rename(temporary, filename)
   } finally {
     await rm(temporary, { force: true })
   }
 }
 
-function formatError(error: unknown): string {
-  if (error instanceof Error) return error.stack || error.message
-  return String(error)
-}
-
-export async function apply(
-  ctx: Context,
-  config: Config = {},
-): Promise<() => Promise<void>> {
-  const runner = new DebugScripts(ctx, config)
-  return runner.start()
-}
+export default DebugScripts

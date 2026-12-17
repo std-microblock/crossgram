@@ -1,11 +1,52 @@
-import type { Database } from '@cordisjs/plugin-database'
-import type {
-  IMMediaSource, IMSticker, IMStickerAsset, IMStickerPack, IMStickerPackSummary, IMStickerProvider,
-  StickerPageQuery, StickerProviderContext,
+import type { Context } from 'cordis'
+import { $, type Database } from '@cordisjs/plugin-database'
+import {
+  clampInt,
+  streamResponseSlice,
+  type IMMediaSource,
+  type IMSticker,
+  type IMStickerAsset,
+  type IMStickerPack,
+  type IMStickerPackSummary,
+  type IMStickerProvider,
+  type JsonValue,
+  type StickerPageQuery,
+  type StickerProviderContext,
 } from '@mtproto-relay/bridge'
 import type { HostedTelegramBotApi, ImportedSticker, ImportedStickerSet } from './api.js'
 
 export const TELEGRAM_STICKER_IMPORTER_PROVIDER_ID = 'telegram-sticker-importer'
+
+export interface TelegramStickerImportRow {
+  platformSessionId: string
+  shortName: string
+  title: string
+  count: number
+  version: number
+  payload: JsonValue
+  updatedAt: Date
+}
+
+declare module '@cordisjs/plugin-database' {
+  interface Tables {
+    telegram_sticker_import: TelegramStickerImportRow
+  }
+}
+
+export function defineTelegramStickerImportModels(ctx: Context): void {
+  ctx.model.extend('telegram_sticker_import', {
+    platformSessionId: 'string',
+    shortName: 'string',
+    title: 'text',
+    count: 'unsigned',
+    version: 'unsigned',
+    payload: 'json',
+    updatedAt: 'timestamp',
+  }, {
+    primary: ['platformSessionId', 'shortName'],
+    indexes: [['platformSessionId', 'updatedAt']],
+  })
+}
 
 type FileLocator = { fileId: string }
 
@@ -30,61 +71,46 @@ export class TelegramStickerImporterProvider implements IMStickerProvider {
   ) {}
 
   async listPacks(context: StickerProviderContext, query: StickerPageQuery = {}) {
+    const parsed = query.cursor ? Number.parseInt(query.cursor, 10) : 0
+    const offset = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
+    const limit = clampInt(query.limit, 200, 1, 200)
     const rows = await this._database.get('telegram_sticker_import', {
       platformSessionId: context.session.platformSessionId,
-    })
-    const offset = query.cursor ? Number.parseInt(query.cursor, 10) : 0
-    const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
-    const limit = Math.max(1, Math.min(query.limit ?? 200, 200))
-    const page = rows.sort((left, right) => left.shortName.localeCompare(right.shortName)).slice(start, start + limit)
+    }, { fields: ['shortName', 'title', 'count', 'version'], sort: { shortName: 'asc' }, offset, limit: limit + 1 })
+    const hasMore = rows.length > limit
+    const page = hasMore ? rows.slice(0, limit) : rows
     return {
-      packs: page.map((row): IMStickerPackSummary => ({
-        providerId: this._providerId,
-        packId: row.shortName,
-        shortName: row.shortName,
-        title: row.title,
-        count: row.count,
-        version: row.version,
+      packs: page.map(({ shortName, title, count, version }): IMStickerPackSummary => ({
+        providerId: this._providerId, packId: shortName, shortName, title, count, version,
       })),
-      nextCursor: start + page.length < rows.length ? String(start + page.length) : undefined,
+      nextCursor: hasMore ? String(offset + page.length) : undefined,
     }
   }
 
   async getPack(context: StickerProviderContext, packId: string): Promise<IMStickerPack | null> {
-    const row = await this._summary(context.session.platformSessionId, packId)
-    if (!row) return null
-    return this._pack(row.payload as unknown as ImportedStickerSet)
+    const [row] = await this._database.get('telegram_sticker_import', {
+      platformSessionId: context.session.platformSessionId, shortName: packId,
+    }, ['payload'])
+    return row ? this._pack(row.payload as unknown as ImportedStickerSet) : null
   }
 
   async getSticker(context: StickerProviderContext, stickerId: string): Promise<IMSticker | null> {
     const parsed = parseStickerId(stickerId)
-    if (!parsed || !await this._summary(context.session.platformSessionId, parsed.shortName)) return null
-    const pack = await this.getPack(context, parsed.shortName)
-    return pack?.stickers.find((item) => item.stickerId === stickerId) ?? null
+    if (!parsed) return null
+    return (await this.getPack(context, parsed.shortName))?.stickers.find((item) => item.stickerId === stickerId) ?? null
   }
 
   async openAsset(_context: StickerProviderContext, sticker: IMSticker): Promise<IMStickerAsset> {
     const locator = sticker.locator as unknown as FileLocator | undefined
     if (!locator?.fileId) throw new Error(`Imported Telegram sticker ${sticker.stickerId} has no file reference.`)
-    return {
-      source: this._source(locator.fileId, sticker.size),
-      mimeType: sticker.mimeType,
-      size: sticker.size,
-      width: sticker.width,
-      height: sticker.height,
-    }
+    return { source: this._source(locator.fileId, sticker.size), mimeType: sticker.mimeType, size: sticker.size, width: sticker.width, height: sticker.height }
   }
 
   async openThumbnail(_context: StickerProviderContext, sticker: IMSticker): Promise<IMStickerAsset | null> {
-    const locator = sticker.thumbnail?.locator as unknown as FileLocator | undefined
-    if (!locator?.fileId || !sticker.thumbnail) return null
-    return {
-      source: this._source(locator.fileId, sticker.thumbnail.size),
-      mimeType: sticker.thumbnail.mimeType,
-      size: sticker.thumbnail.size,
-      width: sticker.thumbnail.width,
-      height: sticker.thumbnail.height,
-    }
+    const thumb = sticker.thumbnail
+    const locator = thumb?.locator as unknown as FileLocator | undefined
+    if (!locator?.fileId || !thumb) return null
+    return { source: this._source(locator.fileId, thumb.size), mimeType: thumb.mimeType, size: thumb.size, width: thumb.width, height: thumb.height }
   }
 
   async upsert(platformSessionId: string, set: ImportedStickerSet, database: Database = this._database): Promise<void> {
@@ -94,22 +120,17 @@ export class TelegramStickerImporterProvider implements IMStickerProvider {
       title: set.title,
       count: set.count,
       version: set.version,
-      payload: set as unknown as import('@mtproto-relay/bridge').JsonValue,
+      payload: set as unknown as JsonValue,
       updatedAt: new Date(),
     }], ['platformSessionId', 'shortName'])
   }
 
   async hasPack(platformSessionId: string, shortName: string): Promise<boolean> {
-    return !!await this._summary(platformSessionId, shortName)
+    return (await this._database.get('telegram_sticker_import', { platformSessionId, shortName }, { fields: ['shortName'], limit: 1 })).length > 0
   }
 
-  async countPacks(platformSessionId: string): Promise<number> {
-    return (await this._database.get('telegram_sticker_import', { platformSessionId })).length
-  }
-
-  private async _summary(platformSessionId: string, shortName: string) {
-    const [row] = await this._database.get('telegram_sticker_import', { platformSessionId, shortName })
-    return row
+  countPacks(platformSessionId: string): Promise<number> {
+    return this._database.eval('telegram_sticker_import', (row) => $.count(row.shortName), { platformSessionId })
   }
 
   private _pack(set: ImportedStickerSet): IMStickerPack {
@@ -154,37 +175,13 @@ export class TelegramStickerImporterProvider implements IMStickerProvider {
     return {
       size,
       stream: (options = {}) => this._stream(fileId, options),
-      streamRange: ({ offset, limit, signal }) => this._stream(fileId, { offset, limit, signal }),
+      streamRange: (options) => this._stream(fileId, options),
     }
   }
 
   private async *_stream(fileId: string, options: { offset?: number, limit?: number, signal?: AbortSignal }): AsyncIterable<Uint8Array> {
-    const offset = Math.max(0, Math.trunc(options.offset ?? 0))
-    const limit = options.limit === undefined ? undefined : Math.max(0, Math.trunc(options.limit))
-    if (limit === 0) return
-    const response = await this._api.download(fileId, { offset, limit, signal: options.signal })
-    const reader = response.body!.getReader()
-    let skip = response.status === 206 ? 0 : offset
-    let remaining = limit ?? Number.POSITIVE_INFINITY
-    try {
-      while (remaining > 0) {
-        const { done, value } = await reader.read()
-        if (done) return
-        let chunk = value
-        if (skip) {
-          if (chunk.length <= skip) {
-            skip -= chunk.length
-            continue
-          }
-          chunk = chunk.subarray(skip)
-          skip = 0
-        }
-        if (chunk.length > remaining) chunk = chunk.subarray(0, remaining)
-        remaining -= chunk.length
-        if (chunk.length) yield chunk
-      }
-    } finally {
-      await reader.cancel().catch(() => {})
-    }
+    if (options.limit !== undefined && Math.max(0, Math.trunc(options.limit)) === 0) return
+    const response = await this._api.download(fileId, options)
+    yield* streamResponseSlice(response, options)
   }
 }

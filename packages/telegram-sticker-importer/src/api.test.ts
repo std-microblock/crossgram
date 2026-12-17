@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { HostedTelegramBotApi, importShortName, mapStickerSet, parseStickerSetUrl } from './api.js'
+import { HostedTelegramBotApi, importShortName, mapStickerSet, parseStickerSetUrl, type TelegramBotHttp } from './api.js'
 
 describe('Telegram sticker URL parser', () => {
   it('accepts official URLs, query strings, decoded legacy names, and /import', () => {
@@ -61,7 +61,7 @@ describe('Hosted Telegram Bot API mapping', () => {
         file_id: 'download', file_unique_id: 'stable', file_path: 'stickers/file.webp',
       } }), { status: 200 }))
       .mockResolvedValueOnce(new Response(Uint8Array.of(1), { status: 206 }))
-    const api = new HostedTelegramBotApi('token', 'https://bot.test', request as typeof fetch)
+    const api = new HostedTelegramBotApi('token', 'https://bot.test', request as TelegramBotHttp)
 
     await api.download('download', { offset: 5, limit: 7 })
 
@@ -74,7 +74,7 @@ describe('Hosted Telegram Bot API mapping', () => {
     const token = '123:super-secret-token'
     const api = new HostedTelegramBotApi(token, 'https://bot.test', vi.fn(async () => new Response(JSON.stringify({
       ok: false, description: `bad ${token}`,
-    }), { status: 400 })) as unknown as typeof fetch)
+    }), { status: 400 })) as unknown as TelegramBotHttp)
 
     await expect(api.getStickerSet('missing')).rejects.not.toThrow(token)
   })

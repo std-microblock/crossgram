@@ -4,8 +4,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Timer from '@cordisjs/plugin-timer'
 import {
-  IMPlatformService, defineModels, type PlatformSession,
+  IMPlatformService, SEARCH_KIND, defineModels, type PlatformSession,
 } from '@mtproto-relay/bridge'
 import { QQNTPlatform } from '../../platform-crossgram/src/index.js'
 import { GroupAutoKickRunner, telegramChannelIdFor, type Config } from './index.js'
@@ -97,7 +98,7 @@ async function startBridge(list: WireMember[] = members): Promise<{ endpoint: st
 
 async function openContext(list: WireMember[] = members): Promise<Context> {
   const ctx = new Context()
-  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+  const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' }), ctx.plugin(Timer)]
   await Promise.all(fibers)
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
@@ -250,6 +251,7 @@ describe('group auto kick E2E', () => {
           members: [{ id: 'u_silent', name: 'Silent' }],
         },
       },
+      searchKinds: SEARCH_KIND.SERVICE,
       timestamp: 1_795_000_000,
       outgoing: false,
       deleted: false,

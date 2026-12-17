@@ -1,9 +1,10 @@
 import type { Context } from 'cordis'
-import type {} from 'cordis-webui-react'
-import type {} from '@mtproto-relay/bridge'
+import type {} from '@cordisjs/plugin-timer'
+import type { Entry } from 'cordis-webui-react'
+import { formatError } from '@mtproto-relay/bridge'
 import z from 'schemastery'
 import { HistoryBackfillWorker } from './worker.js'
-import type { HistoryBackfillData } from './types.js'
+import type { BackfillSettings, HistoryBackfillData } from './types.js'
 import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 
@@ -12,18 +13,11 @@ export * from './worker.js'
 export * from './types.js'
 
 export const name = 'history-backfill'
-export const inject = ['historySync', 'webui']
+export const inject = ['historySync', 'timer']
 
-export interface Config {
-  enabled?: boolean
-  idleAfterMs?: number
-  intervalMs?: number
-  pageSize?: number
-  dailyRequestCap?: number
-  maxAgeDays?: number
-}
+export type Config = Partial<BackfillSettings> & { enabled?: boolean }
 
-export const Config: z<Config> = z.object({
+export const Config = z.object({
   enabled: z.boolean().default(true),
   idleAfterMs: z.natural().role('ms').min(1_000).default(60_000),
   intervalMs: z.natural().role('ms').min(200).default(3_000),
@@ -32,76 +26,93 @@ export const Config: z<Config> = z.object({
   maxAgeDays: z.natural().default(180),
 }).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
-const DEFAULTS = {
-  enabled: true,
-  idleAfterMs: 60_000,
-  intervalMs: 3_000,
-  pageSize: 50,
-  dailyRequestCap: 3_000,
-  maxAgeDays: 180,
-} as const
-
 /**
  * 空闲回填插件：账号一段时间没有客户端操作时，按 msgSeq 空洞或最早锚点慢慢回读各会话历史，
- * 只写入本地投影库，不向客户端推送 update。全部进度只保存在内存里，在 WebUI 展示并提供开关。
+ * 只写入本地投影库，不向客户端推送 update。全部进度只保存在内存里；WebUI 可选挂载。
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const logger = ctx.logger('history-backfill')
   const worker = new HistoryBackfillWorker(ctx.historySync, {
-    enabled: config.enabled ?? DEFAULTS.enabled,
-    idleAfterMs: config.idleAfterMs ?? DEFAULTS.idleAfterMs,
-    intervalMs: config.intervalMs ?? DEFAULTS.intervalMs,
-    pageSize: config.pageSize ?? DEFAULTS.pageSize,
-    dailyRequestCap: config.dailyRequestCap ?? DEFAULTS.dailyRequestCap,
-    maxAgeDays: config.maxAgeDays ?? DEFAULTS.maxAgeDays,
+    ...Config(config),
     log: (level, format, ...args) => logger[level](format, ...args),
   })
 
-  const publish = () => entry.mutate((value) => { value.snapshot = worker.snapshot() })
-  const data: HistoryBackfillData = {
-    snapshot: worker.snapshot(),
-    async setEnabled(enabled) {
-      worker.enabled = Boolean(enabled)
-      logger.info('history backfill %s from WebUI', worker.enabled ? 'enabled' : 'disabled')
-      publish()
-      if (worker.enabled) schedule(0)
-    },
-    async resetConversation(platformSessionId, conversationId) {
-      worker.resetConversation(platformSessionId, conversationId)
-      publish()
-    },
-  }
-  const entry = ctx.webui.addEntry({
-    baseUrl: import.meta.url,
-    source: '../client/index.ts',
-    manifest: '../dist/manifest.json',
-    routes: ['/history-backfill'],
-  }, data)
+  let entry: Entry<HistoryBackfillData> | undefined
+  let data: HistoryBackfillData | undefined
+  let published = -1
+  let recentRev = -1
 
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const sync = (keepData = false) => {
+    if (!entry || !data || worker.revision === published) return
+    if (!entry.hasSubscribers && !keepData) return
+    const next = worker.snapshot()
+    const recentChanged = recentRev !== worker.recentRevision
+    const update = (value: HistoryBackfillData) => {
+      const target = value.snapshot
+      if (target.enabled !== next.enabled) target.enabled = next.enabled
+      if (target.busy !== next.busy) target.busy = next.busy
+      if (target.sessions.length || next.sessions.length) target.sessions = next.sessions
+      if (recentChanged) target.recent = next.recent
+    }
+    if (entry.hasSubscribers) entry.mutate(update)
+    else update(data)
+    published = worker.revision
+    recentRev = worker.recentRevision
+  }
+
+  let cancel: (() => void) | undefined
   let disposed = false
   const schedule = (delay: number) => {
     if (disposed) return
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(run, delay)
-    timer.unref?.()
+    cancel?.()
+    cancel = ctx.timeout(run, delay)
   }
   const run = async () => {
-    timer = undefined
+    cancel = undefined
     try {
       await worker.tick()
     } catch (error) {
-      logger.warn('history backfill tick failed: %s', error instanceof Error ? error.stack ?? error.message : String(error))
+      logger.warn('history backfill tick failed: %s', formatError(error, true))
     }
-    publish()
+    if (disposed) return
+    sync()
     schedule(worker.nextDelay())
   }
+
+  ctx.inject(['webui'], (wctx) => {
+    published = worker.revision
+    recentRev = worker.recentRevision
+    const nextData: HistoryBackfillData = {
+      snapshot: worker.snapshot(),
+      async setEnabled(enabled) {
+        worker.enabled = Boolean(enabled)
+        logger.info('history backfill %s from WebUI', worker.enabled ? 'enabled' : 'disabled')
+        sync(true)
+        if (worker.enabled) schedule(0)
+      },
+      async resetConversation(platformSessionId, conversationId) {
+        worker.resetConversation(platformSessionId, conversationId)
+        sync(true)
+      },
+    }
+    const mounted = wctx.webui.addEntry({
+      baseUrl: import.meta.url,
+      manifest: '../dist/manifest.json',
+      routes: ['/history-backfill'],
+    }, nextData)
+    entry = mounted
+    data = nextData
+    wctx.on('webui/connection', () => sync(true))
+    wctx.effect(() => () => {
+      if (entry === mounted) entry = data = undefined
+    }, 'history-backfill.webui')
+  })
 
   ctx.effect(() => {
     schedule(worker.nextDelay())
     return () => {
       disposed = true
-      if (timer) clearTimeout(timer)
+      cancel?.()
     }
   }, 'history-backfill.loop')
 }

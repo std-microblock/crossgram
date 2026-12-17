@@ -1,15 +1,17 @@
-import { describe, expect, it, vi } from 'vitest'
-import type {
-  BridgeManagementService, IMMessage, PlatformSession, SystemPeerService,
-} from '@mtproto-relay/bridge'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from 'cordis'
 import {
-  PLATFORM_ADMIN_CONVERSATION_ID, PlatformAdminBotProvider,
-} from './index.js'
+  SystemPeerService, type IMMessage, type PlatformSession,
+} from '@mtproto-relay/bridge'
+import * as platformAdminBot from './index.js'
+import { PLATFORM_ADMIN_CONVERSATION_ID } from './index.js'
 
 const session: PlatformSession = {
   platformId: 'qq-main', platformSessionId: 'session-a', userId: '10001',
   credentials: {}, metadata: { firstName: 'Alice' },
 }
+const disposals: Array<() => Promise<void>> = []
+afterEach(async () => { await Promise.all(disposals.splice(0).map((dispose) => dispose())) })
 
 function management() {
   return {
@@ -60,33 +62,35 @@ function outgoing(text: string): IMMessage {
   }
 }
 
-function peerService(messages: IMMessage[]) {
-  return {
-    emit: vi.fn(async (_session, event) => {
-      if (event.type === 'message') messages.push(event.message)
-      return { committed: true }
-    }),
-  } as unknown as SystemPeerService
+async function fixture(config: platformAdminBot.Config = {}) {
+  const ctx = new Context()
+  const api = management()
+  const messages: IMMessage[] = []
+  const emit = vi.fn(async (_session, event) => {
+    if (event.type === 'message') messages.push(event.message)
+    return {} as never
+  })
+  const peers = new SystemPeerService(ctx, emit)
+  ctx.provide('bridgeManagement', api as never)
+  const plugin = ctx.plugin(platformAdminBot, config)
+  await plugin
+  disposals.push(() => plugin.dispose())
+  return { api, peers, messages, emit }
 }
 
-describe('PlatformAdminBotProvider', () => {
+describe('platform-admin-bot', () => {
   it('boots a button menu and supports standalone status/server commands with bot entities', async () => {
-    const api = management()
-    const provider = new PlatformAdminBotProvider(api as unknown as BridgeManagementService, {
-      webuiUrl: 'https://admin.example.com/',
-    })
-    const messages: IMMessage[] = []
-    const peers = peerService(messages)
-    await provider.bootstrap(session, peers)
-    const peer = (await provider.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
+    const { peers, messages } = await fixture({ webuiUrl: 'https://admin.example.com/' })
+    await peers.bootstrap(session)
+    const { peer, provider } = (await peers.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
     const status = outgoing('/status@CrossGramAdminBot')
     status.content.parts[0] = { type: 'text', text: '/status@CrossGramAdminBot', entities: [
       { type: 'code', offset: 0, length: 8 },
     ] }
-    await provider.receive(session, peer, status, peers)
-    await provider.receive(session, peer, outgoing('/server'), peers)
+    await provider.receive?.(session, peer, status, peers)
+    await provider.receive?.(session, peer, outgoing('/server'), peers)
 
-    expect(messages[0]!.content.inlineKeyboard?.rows.flatMap(row => row.buttons))
+    expect(messages[0]!.content.inlineKeyboard?.rows.flatMap((row) => row.buttons))
       .toEqual(expect.arrayContaining([expect.objectContaining({ type: 'url', url: 'https://admin.example.com/' })]))
     expect(messages[1]!.content.parts[0]).toMatchObject({ type: 'text', text: expect.stringContaining('MTProto：0.0.0.0:4430') })
     expect(messages[2]!.content.parts[0]).toMatchObject({
@@ -96,15 +100,12 @@ describe('PlatformAdminBotProvider', () => {
   })
 
   it('scopes identities and login approval to the current platform session by default', async () => {
-    const api = management()
-    const provider = new PlatformAdminBotProvider(api as unknown as BridgeManagementService)
-    const messages: IMMessage[] = []
-    const peers = peerService(messages)
-    const peer = (await provider.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
+    const { api, peers, messages } = await fixture()
+    const { peer, provider } = (await peers.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
 
-    await provider.receive(session, peer, outgoing('/identities'), peers)
-    await provider.receive(session, peer, outgoing('/approve qq-main opaque-token'), peers)
-    await provider.receive(session, peer, outgoing('/approve discord opaque-token'), peers)
+    await provider.receive?.(session, peer, outgoing('/identities'), peers)
+    await provider.receive?.(session, peer, outgoing('/approve qq-main opaque-token'), peers)
+    await provider.receive?.(session, peer, outgoing('/approve discord opaque-token'), peers)
 
     expect(api.identities).toHaveBeenCalledWith('session-a')
     expect(api.accounts).toHaveBeenCalledWith('session-a')
@@ -116,31 +117,25 @@ describe('PlatformAdminBotProvider', () => {
   })
 
   it('uses callback metadata to toggle a sticker assignment and rejects stale buttons', async () => {
-    const api = management()
-    const provider = new PlatformAdminBotProvider(api as unknown as BridgeManagementService)
-    const messages: IMMessage[] = []
-    const peers = peerService(messages)
-    const peer = (await provider.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
-    await provider.receive(session, peer, outgoing('/stickers'), peers)
+    const { api, peers, messages } = await fixture()
+    const { peer, provider } = (await peers.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID))!
+    await provider.receive?.(session, peer, outgoing('/stickers'), peers)
     const list = messages.at(-1)!
     const packButton = list.content.inlineKeyboard!.rows[0]!.buttons[0]!
-    await provider.callback(session, peer, { message: list, data: (packButton as any).data }, peers)
+    await provider.callback?.(session, peer, { message: list, data: (packButton as any).data }, peers)
     const detail = messages.at(-1)!
     const toggleButton = detail.content.inlineKeyboard!.rows[0]!.buttons[0]!
-    await provider.callback(session, peer, { message: detail, data: (toggleButton as any).data }, peers)
+    await provider.callback?.(session, peer, { message: detail, data: (toggleButton as any).data }, peers)
 
     expect(api.setStickerPackAssigned).toHaveBeenCalledWith('session-a', 'qq-main', 'favorites', true)
-    await expect(provider.callback(session, peer, { message: detail, data: 'cgadmin:missing' }, peers))
+    await expect(provider.callback?.(session, peer, { message: detail, data: 'cgadmin:missing' }, peers))
       .rejects.toMatchObject({ code: 'DATA_INVALID' })
   })
 
   it('honors the explicit platform-session allowlist', async () => {
-    const provider = new PlatformAdminBotProvider(management() as unknown as BridgeManagementService, {
-      allowedPlatformSessionIds: ['another-session'],
-    })
-    await expect(provider.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID)).resolves.toBeUndefined()
-    const peers = peerService([])
-    await provider.bootstrap(session, peers)
-    expect(peers.emit).not.toHaveBeenCalled()
+    const { peers, emit } = await fixture({ allowedPlatformSessionIds: ['another-session'] })
+    await expect(peers.resolve(session, PLATFORM_ADMIN_CONVERSATION_ID)).resolves.toBeUndefined()
+    await peers.bootstrap(session)
+    expect(emit).not.toHaveBeenCalled()
   })
 })

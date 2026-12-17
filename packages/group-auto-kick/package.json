@@ -4,12 +4,21 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
-  "cordis": {},
+  "cordis": {
+    "service": {
+      "required": [
+        "database",
+        "imPlatform",
+        "timer"
+      ]
+    }
+  },
   "peerDependencies": {
+    "@cordisjs/plugin-database": "^4.0.0",
+    "@cordisjs/plugin-timer": "^1.1.2",
     "cordis": "^4.0.0-rc.5"
   },
   "dependencies": {
-    "@cordisjs/plugin-database": "^4.0.0",
     "@mtproto-relay/bridge": "workspace:*",
     "schemastery": "^3.18.0"
   }

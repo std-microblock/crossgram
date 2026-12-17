@@ -1,4 +1,5 @@
 import type { Context } from 'cordis'
+import type {} from '@mtproto-relay/bridge'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from 'schemastery'
@@ -6,14 +7,8 @@ import enUS from './locales/en-US.yml'
 import zhCN from './locales/zh-CN.yml'
 import { TelegramResources } from './store.js'
 
-export {
-  TelegramResources,
-  createTelegramResources,
-} from './store.js'
-export type {
-  AssetRef,
-  StickerKind,
-} from './store.js'
+export { TelegramResources } from './store.js'
+export type { AssetRef, StickerKind } from './store.js'
 
 export const name = 'telegram-resources'
 export const inject = ['telegramResource']
@@ -28,17 +23,10 @@ export interface Config {
 export const Config = z.object({
   assetsPath: z.string(),
   providerId: z.string().default('telegram-official'),
-}).i18n({
-  'en-US': enUS,
-  'zh-CN': zhCN,
-})
+}).i18n({ 'en-US': enUS, 'zh-CN': zhCN })
 
 export function apply(ctx: Context, config: Config = {}): void {
-  const assetsBase = config.assetsPath
-    ? new URL('./', pathToFileURL(resolve(config.assetsPath, 'index.json')))
-    : undefined
-  ctx.telegramResource.register(
-    new TelegramResources(assetsBase),
-    config.providerId ?? 'telegram-official',
-  )
+  const { assetsPath, providerId } = Config(config)
+  const assetsBase = assetsPath ? new URL('./', pathToFileURL(resolve(assetsPath, 'index.json'))) : undefined
+  ctx.telegramResource.register(new TelegramResources(assetsBase), providerId)
 }

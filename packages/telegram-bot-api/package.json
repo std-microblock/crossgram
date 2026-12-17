@@ -6,16 +6,23 @@
   "main": "./src/index.ts",
   "cordis": {
     "service": {
+      "implements": [
+        "botRegistry"
+      ],
       "required": [
+        "database",
+        "model",
         "imPlatform",
         "server",
-        "systemPeer"
+        "systemPeer",
+        "timer"
       ]
     }
   },
   "peerDependencies": {
     "@cordisjs/plugin-database": "^4.0.0",
     "@cordisjs/plugin-server": "^1.6.0",
+    "@cordisjs/plugin-timer": "^1.1.2",
     "cordis": "^4.0.0-rc.5"
   },
   "dependencies": {

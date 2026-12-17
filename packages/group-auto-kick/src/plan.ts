@@ -1,5 +1,5 @@
-import type { IMConversationMember, IMConversationRole, IMUser } from '@mtproto-relay/bridge'
-import { stableId } from '@mtproto-relay/bridge'
+import type { IMConversationMember, IMConversationRole } from '@mtproto-relay/bridge'
+import { peerTlSeed, stableId, userDisplayName } from '@mtproto-relay/bridge'
 
 /** Telegram 频道/超级群 `chatId` 的 `-100` 前缀偏移量。 */
 export const TELEGRAM_CHANNEL_OFFSET = 1_000_000_000_000
@@ -16,7 +16,7 @@ export function telegramChannelId(value: string | number): number | undefined {
 }
 
 export function telegramChannelIdFor(platformSessionId: string, platformConversationId: string): number {
-  return stableId(`peer:${platformSessionId}:${platformConversationId}`)
+  return stableId(peerTlSeed(platformSessionId, platformConversationId))
 }
 
 /** 判断配置的群选择器（平台会话 ID 或 `-100…` Telegram `chatId`）是否匹配当前平台会话。 */
@@ -64,7 +64,7 @@ export function rankSilentMembers(
     if (protectedRoles.has(member.role)) continue
     ranked.push({
       userId,
-      name: displayName(member.user),
+      name: userDisplayName(member.user),
       ...(member.user.username ? { account: member.user.username } : {}),
       role: member.role,
       lastSpokeAt: lastSpokeAt.get(userId) ?? 0,
@@ -98,8 +98,4 @@ export function planKicks(
   budget: KickBudget,
 ): KickCandidate[] {
   return ranked.slice(0, Math.min(kickBudget(budget), ranked.length))
-}
-
-function displayName(user: IMUser<unknown>): string {
-  return [user.firstName, user.lastName].filter(Boolean).join(' ').trim() || user.id
 }

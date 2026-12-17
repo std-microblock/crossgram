@@ -625,10 +625,22 @@ describe('SatoriExporter', () => {
   it('fails guild member lookups when the guild cannot be resolved', async () => {
     const discordSession: PlatformSession = { ...session, platformId: 'discord', platformSessionId: 'discord-session' }
     const { ctx, platform } = await createExporter({}, discordSession)
+    Object.assign(platform, { capabilities: { ...capabilities, conversations: { groups: true, channels: true, subchannels: true } } })
 
     await expect(ctx.bots[0]!.getGuildMember('guild:7', 'alice'))
       .rejects.toThrow('Satori exporter cannot resolve guild: guild:7')
     expect(platform.getConversationMember).not.toHaveBeenCalled()
+  })
+
+  it('uses the guild ID directly for flat-group platforms regardless of platformId', async () => {
+    const secondarySession: PlatformSession = { ...session, platformId: 'qq-secondary', platformSessionId: 'qq-secondary-session' }
+    const { ctx, platform } = await createExporter({}, secondarySession)
+    platform.getConversationMember.mockResolvedValueOnce(guildMember)
+
+    await expect(ctx.bots[0]!.getGuildMember('guild:7', 'alice')).resolves.toMatchObject({
+      user: { id: 'alice', name: 'Alice Member' },
+    })
+    expect(platform.getConversationMember).toHaveBeenCalledWith(secondarySession, { id: 'guild:7' }, 'alice')
   })
 
   it('fails guild member lookups when the member is unavailable', async () => {
@@ -1404,9 +1416,14 @@ describe('SatoriExporter', () => {
   it('rejects outbound messages after the exporter session stops', async () => {
     const { ctx, exporter } = await createExporter()
     const bot = ctx.bots[0]!
+    exporter.handleDelete(session, { id: 'group:cached', kind: 'group', title: 'Cached' }, [])
+    const cache = (exporter as unknown as { _conversations: Map<string, IMConversation> & { maxSize: number } })._conversations
+    expect(cache.maxSize).toBeGreaterThan(0)
+    expect(cache.size).toBe(1)
 
     exporter.stop('qqnt')
 
+    expect(cache.size).toBe(0)
     expect(ctx.bots).toHaveLength(0)
     await expect(bot.createMessage('group:42', [h.text('offline')])).rejects.toThrow('not ready')
   })

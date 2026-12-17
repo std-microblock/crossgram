@@ -1,5 +1,23 @@
 import type { Context } from 'cordis'
+import type {} from '@cordisjs/plugin-database'
 import type { JsonObject } from '@mtproto-relay/bridge'
+
+export interface BotIdentityRow {
+  id: string
+  ownerPlatformId: string
+  ownerPlatformSessionId: string
+  ownerUserId: string
+  name: string
+  username: string
+  usernameNormalized: string
+  conversationId: string
+  tokenVersion: number
+  tokenVerifier: string
+  enabled: boolean
+  revokedAt: Date | null
+  createdAt: Date
+  updatedAt: Date
+}
 
 export interface BotApiStateRow {
   botId: string
@@ -52,6 +70,7 @@ export interface BotApiMessageCounterRow {
 
 declare module '@cordisjs/plugin-database' {
   interface Tables {
+    mtproto_bot_identity: BotIdentityRow
     mtproto_bot_api_state: BotApiStateRow
     mtproto_bot_api_update: BotApiUpdateRow
     mtproto_bot_api_chat: BotApiChatRow
@@ -60,8 +79,19 @@ declare module '@cordisjs/plugin-database' {
   }
 }
 
-/** Telegram Bot API state belongs to its adapter, not the bridge's canonical models. */
+/** Telegram Bot API and BotFather identity state belong to this adapter, not the bridge's canonical models. */
 export function defineTelegramBotApiModels(ctx: Context): void {
+  ctx.model.extend('mtproto_bot_identity', {
+    id: 'string', ownerPlatformId: 'string', ownerPlatformSessionId: 'string', ownerUserId: 'string',
+    name: 'text', username: 'text', usernameNormalized: 'string', conversationId: 'string',
+    tokenVersion: 'unsigned', tokenVerifier: 'string', enabled: 'boolean',
+    revokedAt: { type: 'timestamp', nullable: true }, createdAt: 'timestamp', updatedAt: 'timestamp',
+  }, {
+    primary: 'id',
+    unique: ['usernameNormalized', 'conversationId'],
+    indexes: ['ownerPlatformSessionId', 'conversationId'],
+  })
+
   ctx.model.extend('mtproto_bot_api_state', {
     botId: 'string', tokenVersion: 'unsigned', nextUpdateId: 'unsigned', nextChatId: 'unsigned',
     webhookUrl: { type: 'text', nullable: true }, webhookSecretToken: { type: 'text', nullable: true },

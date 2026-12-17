@@ -7,6 +7,7 @@ import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
 import Server from '@cordisjs/plugin-server'
+import Timer from '@cordisjs/plugin-timer'
 import { defineModels, IMPlatformService, SystemPeerService, type IMEvent, type PlatformSession } from '@mtproto-relay/bridge'
 
 const postPublicWebhook = vi.fn().mockRejectedValue(new Error('offline'))
@@ -31,10 +32,11 @@ interface Fixture {
 
 async function start(path: string, token?: string, conversationId?: string): Promise<Fixture> {
   const ctx = new Context()
+  const timer = ctx.plugin(Timer)
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: pathToFileURL(path).href })
   const server = ctx.plugin(Server, { host: '127.0.0.1', port: 0 })
-  await Promise.all([database, sqlite, server])
+  await Promise.all([timer, database, sqlite, server])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
@@ -43,12 +45,18 @@ async function start(path: string, token?: string, conversationId?: string): Pro
     id: session.platformSessionId, platformId: session.platformId, userId: session.userId,
     credentials: {}, metadata: {}, active: true, createdAt: new Date(),
   })
-  const imPlatform = new IMPlatformService(ctx)
+  let imPlatform!: IMPlatformService
   const events: IMEvent[] = []
-  const peers = new SystemPeerService(ctx, async (eventSession, event) => {
-    events.push(event)
-    if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
-  })
+  const bridge = await ctx.plugin({
+    inject: ['database'],
+    apply(sctx) {
+      imPlatform = new IMPlatformService(sctx)
+      new SystemPeerService(sctx, async (eventSession, event) => {
+        events.push(event)
+        if (event.type === 'message') imPlatform.emitCommittedEvent(eventSession, { event, result: {} as never })
+      })
+    },
+  }).await()
   imPlatform.activateSession('static', platform, session)
   const api = ctx.plugin(telegramBotApi, { verifierSecret: 'durable-test-verifier-secret' })
   await api
@@ -58,7 +66,7 @@ async function start(path: string, token?: string, conversationId?: string): Pro
   if (!bot) throw new Error('durable bot did not restore')
   return {
     ctx, token: issued?.token ?? token!, conversationId: issued?.bot.conversationId ?? conversationId ?? bot.conversationId, events,
-    async stop() { await api.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose() },
+    async stop() { await api.dispose(); await bridge.dispose(); await server.dispose(); await sqlite.dispose(); await database.dispose(); await timer.dispose() },
   }
 }
 

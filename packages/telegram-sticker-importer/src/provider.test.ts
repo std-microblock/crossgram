@@ -52,7 +52,9 @@ describe('Telegram sticker asset source', () => {
     await expect(provider.getSticker(context, 'not-json')).resolves.toBeNull()
     await expect(provider.getSticker(context, '["unknown","unique"]')).resolves.toBeNull()
     expect(getStickerSet).not.toHaveBeenCalled()
+    database.get.mockClear()
     await expect(provider.getSticker(context, set.stickers[0]!.stickerId)).resolves.toMatchObject({ stickerId: set.stickers[0]!.stickerId })
+    expect(database.get).toHaveBeenCalledTimes(1)
     expect(getStickerSet).not.toHaveBeenCalled()
   })
 
@@ -72,6 +74,9 @@ describe('Telegram sticker asset source', () => {
     } as never)
 
     await expect(provider.listPacks(context)).resolves.toMatchObject({ packs: [{ packId: 'first' }] })
+    expect(database.get).toHaveBeenLastCalledWith('telegram_sticker_import', { platformSessionId: 'session' }, {
+      fields: ['shortName', 'title', 'count', 'version'], sort: { shortName: 'asc' }, offset: 0, limit: 201,
+    })
     await expect(provider.listPacks(otherContext)).resolves.toMatchObject({ packs: [{ packId: 'second' }] })
     const firstPack = await provider.getPack(context, 'first')
     const secondPack = await provider.getPack(otherContext, 'second')

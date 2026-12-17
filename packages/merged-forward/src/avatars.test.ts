@@ -8,7 +8,7 @@ import {
   type IMPlatform,
   type PlatformSession,
 } from '@mtproto-relay/bridge'
-import { makeMergedForwardProvider } from './index.js'
+import { MergedForwardProjection } from './index.js'
 
 const session: PlatformSession = {
   platformId: 'test', platformSessionId: 'avatar-session', userId: 'self',
@@ -53,7 +53,7 @@ function state(): any {
 
 describe('merged-forward avatars', () => {
   it('projects the archived sender avatar as the temporary user photo', () => {
-    const projection = makeMergedForwardProvider(3)
+    const projection = new MergedForwardProjection(3)
     const sender = media('avatar:user:alice:original-v1')
     const user = projection.makeBundleUser(state(), snapshot('alice', sender))
     const photoId = stableId(`avatar:${sender.id}`)
@@ -69,13 +69,13 @@ describe('merged-forward avatars', () => {
   })
 
   it('keeps the empty photo when the archive carries no sender avatar', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const user = projection.makeBundleUser(state(), snapshot('bob'))
     expect(user.photo).toEqual({ _: 'userProfilePhotoEmpty' })
   })
 
   it('does not answer photo locations of other peers or sessions', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const sender = media('avatar:user:carol:original-v1')
     const user = projection.makeBundleUser(state(), snapshot('carol', sender))
     const photoId = Long.fromNumber(stableId(`avatar:${sender.id}`))
@@ -98,7 +98,7 @@ describe('merged-forward avatars', () => {
 
   it('gives the synthetic chat the archived chat avatar and keeps it off the card', async () => {
     const adapter = platform(media('avatar:group:1234:original-v1', { width: 640, height: 640 }))
-    const projection = makeMergedForwardProvider(2)
+    const projection = new MergedForwardProjection(2)
     const record = projection.remember(session.platformSessionId, bundle)
     const input = { platform: adapter, session }
     const avatar = await projection.loadAvatar(input, record)
@@ -127,7 +127,7 @@ describe('merged-forward avatars', () => {
     const lookup = vi.fn(async () => avatar)
     const adapter = platform(avatar)
     Object.assign(adapter, { messageBundles: { load: async () => [], avatar: lookup } })
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const record = projection.remember(session.platformSessionId, bundle)
 
     await expect(projection.loadAvatar({ platform: adapter, session }, record)).resolves.toBe(avatar)
@@ -144,7 +144,7 @@ describe('merged-forward avatars', () => {
     })
     const broken = platform()
     Object.assign(broken, { messageBundles: { load: async () => [], avatar: attempts as never } })
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const record = projection.remember(session.platformSessionId, bundle)
 
     await expect(projection.loadAvatar({ platform: broken, session }, record)).resolves.toBeUndefined()
@@ -168,7 +168,7 @@ describe('merged-forward avatars', () => {
   })
 
   it('keeps one avatar media addressable from every transcript that uses it', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const shared = media('avatar:group:shared:original-v1')
     const first = projection.remember(session.platformSessionId, { ...bundle, id: 'bundle:first' })
     const second = projection.remember(session.platformSessionId, { ...bundle, id: 'bundle:second' })
@@ -187,7 +187,7 @@ describe('merged-forward avatars', () => {
   })
 
   it('routes only file locations it knows back to this feature', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const peerPhotoId = Long.fromNumber(stableId('avatar:avatar:user:erin:original-v1'))
     const photoReference = new TextEncoder().encode('crossgram-merged-forward-avatar:v1')
 
@@ -223,7 +223,7 @@ describe('merged-forward avatars', () => {
   })
 
   it('drops remembered photos when the feature is unloaded', () => {
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const sender = media('avatar:user:dan:original-v1')
     const user = projection.makeBundleUser(state(), snapshot('dan', sender))
     const photoId = Long.fromNumber(stableId(`avatar:${sender.id}`))
@@ -235,5 +235,28 @@ describe('merged-forward avatars', () => {
     expect(projection.resolveAvatarLocation(session.platformSessionId, location)).toBeDefined()
     projection.clear()
     expect(projection.resolveAvatarLocation(session.platformSessionId, location)).toBeUndefined()
+  })
+
+  it('releases avatars and photo IDs only for the deactivated session', () => {
+    const projection = new MergedForwardProjection()
+    const shared = media('avatar:user:shared:v1')
+    const userA = projection.makeBundleUser(state(), snapshot('shared', shared))
+    const otherSession = { ...session, platformSessionId: 'other-session' }
+    const userB = projection.makeBundleUser({ session: otherSession } as any, snapshot('shared', shared))
+    const photoId = Long.fromNumber(stableId(`avatar:${shared.id}`))
+    const locA = {
+      _: 'inputPeerPhotoFileLocation' as const, big: false,
+      peer: { _: 'inputPeerUser' as const, userId: userA.id, accessHash: Long.ONE }, photoId,
+    }
+    const locB = {
+      _: 'inputPeerPhotoFileLocation' as const, big: false,
+      peer: { _: 'inputPeerUser' as const, userId: userB.id, accessHash: Long.ONE }, photoId,
+    }
+    projection.releaseSession(session.platformSessionId)
+    expect(projection.resolveAvatarLocation(session.platformSessionId, locA)).toBeUndefined()
+    expect(projection.mightServeLocation(locB)).toBe(true)
+    expect(projection.resolveAvatarLocation(otherSession.platformSessionId, locB)?.media).toBe(shared)
+    projection.releaseSession(otherSession.platformSessionId)
+    expect(projection.mightServeLocation(locB)).toBe(false)
   })
 })

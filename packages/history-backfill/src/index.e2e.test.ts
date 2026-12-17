@@ -2,11 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Timer from '@cordisjs/plugin-timer'
 import {
   defineModels, HistorySyncService, IMPlatformService, MessageStore,
   type IMConversation, type IMHistoryQuery, type IMMessage, type IMPlatform, type PlatformSession,
 } from '@mtproto-relay/bridge'
-import { apply } from './index.js'
+import * as historyBackfill from './index.js'
 import { HistoryBackfillWorker } from './worker.js'
 import type { HistoryBackfillData } from './types.js'
 
@@ -18,6 +19,7 @@ const BASE = 1_800_000_000
 
 const disposals: Array<() => Promise<void>> = []
 afterEach(async () => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
   await Promise.all(disposals.splice(0).map((dispose) => dispose()))
 })
@@ -120,46 +122,110 @@ describe('history backfill e2e', () => {
     }
   })
 
-  it('runs as a plugin loop with a WebUI switch and live snapshot', async () => {
+  it('runs headless without WebUI and uses the Cordis timer service', async () => {
     vi.useFakeTimers()
-    let data!: HistoryBackfillData
-    let routes: string[] = []
-    const cleanups: Array<() => void> = []
+    const ctx = new Context()
     const tick = vi.fn(async () => false)
-    const historySync = {
+    vi.spyOn(HistoryBackfillWorker.prototype, 'tick').mockImplementation(tick)
+    const timer = ctx.plugin(Timer)
+    await timer
+    const disposeSync = ctx.provide('historySync', {
       sessions: () => [],
       lastActivityAt: () => undefined,
-    }
-    vi.spyOn(HistoryBackfillWorker.prototype, 'tick').mockImplementation(tick)
-    const fake = {
-      historySync,
-      logger: () => ({ info() {}, warn() {}, debug() {} }),
-      webui: {
-        addEntry(files: { routes: string[] }, value: HistoryBackfillData) {
-          routes = files.routes
-          data = value
-          return { mutate(callback: (target: HistoryBackfillData) => void) { callback(data) } }
-        },
-      },
-      effect(callback: () => () => void) {
-        cleanups.push(callback())
-      },
-    }
-
-    apply(fake as never, { intervalMs: 1_000, enabled: false })
-    expect(routes).toEqual(['/history-backfill'])
-    expect(data.snapshot).toMatchObject({ enabled: false, settings: { intervalMs: 1_000 } })
+    } as never)
+    const plugin = ctx.plugin(historyBackfill, { intervalMs: 1_000, enabled: false })
+    disposals.push(async () => {
+      await plugin.dispose()
+      disposeSync()
+      await timer.dispose()
+    })
+    await plugin
 
     await vi.advanceTimersByTimeAsync(1_600)
     expect(tick).toHaveBeenCalledTimes(1)
 
-    await data.setEnabled(true)
-    expect(data.snapshot.enabled).toBe(true)
-    await vi.advanceTimersByTimeAsync(0)
-    expect(tick).toHaveBeenCalledTimes(2)
-
-    cleanups.forEach((cleanup) => cleanup())
+    await plugin.dispose()
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(tick).toHaveBeenCalledTimes(2)
+    expect(tick).toHaveBeenCalledTimes(1)
+  })
+
+  it('gates WebUI mutations on state change and subscribers, mutating snapshot in place', async () => {
+    vi.useFakeTimers()
+    const ctx = new Context()
+    let data!: HistoryBackfillData
+    let files!: { routes?: string[], source?: string }
+    let hasSubscribers = false
+    let mutations = 0
+    let activeSessions: unknown[] = []
+    let lastActivity: number | undefined
+    const timer = ctx.plugin(Timer)
+    await timer
+    const disposeSync = ctx.provide('historySync', {
+      sessions: () => activeSessions,
+      lastActivityAt: () => lastActivity,
+      supportsHistory: () => false,
+      supportsSequenceHistory: () => false,
+    } as never)
+    const disposeWebui = ctx.provide('webui', {
+      addEntry(entryFiles: typeof files, value: HistoryBackfillData) {
+        files = entryFiles
+        data = value
+        return {
+          get hasSubscribers() { return hasSubscribers },
+          mutate(callback: (target: HistoryBackfillData) => void) {
+            mutations++
+            callback(data)
+          },
+        }
+      },
+    } as never)
+    const plugin = ctx.plugin(historyBackfill, { intervalMs: 1_000, enabled: false })
+    disposals.push(async () => {
+      await plugin.dispose()
+      disposeWebui()
+      disposeSync()
+      await timer.dispose()
+    })
+    await plugin
+
+    expect(files.routes).toEqual(['/history-backfill'])
+    expect('source' in files).toBe(false)
+    const initialSnapshot = data.snapshot
+    expect(initialSnapshot).toMatchObject({ enabled: false, settings: { intervalMs: 1_000 } })
+
+    // No-op tick and state-changing tick without subscribers both skip entry.mutate.
+    await vi.advanceTimersByTimeAsync(1_600)
+    expect(mutations).toBe(0)
+
+    activeSessions = [{ session: { platformSessionId: 's1', platformId: 'qq' } }]
+    await vi.advanceTimersByTimeAsync(1_600)
+    expect(mutations).toBe(0)
+    expect(data.snapshot.sessions).toHaveLength(0)
+
+    // A WebUI connection refreshes snapshot in place without replacing the root object.
+    ;(ctx.emit as Function)('webui/connection', {})
+    expect(data.snapshot).toBe(initialSnapshot)
+    expect(data.snapshot.sessions).toHaveLength(1)
+    expect(mutations).toBe(0)
+
+    // With a subscriber attached, unchanged ticks still do not call entry.mutate.
+    hasSubscribers = true
+    await vi.advanceTimersByTimeAsync(1_600)
+    expect(mutations).toBe(0)
+
+    // State changes push in place via entry.mutate.
+    await data.setEnabled(true)
+    expect(data.snapshot).toBe(initialSnapshot)
+    expect(data.snapshot.enabled).toBe(true)
+    expect(mutations).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(data.snapshot.sessions[0].status).toBe('unsupported')
+    expect(mutations).toBe(2)
+
+    lastActivity = 123_456
+    await vi.advanceTimersByTimeAsync(1_600)
+    expect(data.snapshot.sessions[0].lastActivityAt).toBe(123_456)
+    expect(mutations).toBe(3)
   })
 })

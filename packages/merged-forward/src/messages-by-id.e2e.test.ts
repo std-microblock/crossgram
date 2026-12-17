@@ -135,7 +135,7 @@ async function startRelay() {
     plugin = ctx.plugin(mergedForward)
     await plugin
   }
-  return { ctx, dialogs, restart }
+  return { ctx, dialogs, pipeline, restart }
 }
 
 function getMessagesRequest(ids: number[]) {
@@ -252,5 +252,30 @@ describe('merged-forward messages.getMessages ownership', () => {
     await expect(ctx.mtproto.dispatch(rpc, getMessagesRequest([2000]) as never)).resolves.toMatchObject({
       messages: [{ _: 'message', id: 2000, message: 'ordinary' }],
     })
+  })
+
+  it('materializes only the unique owner bundle matching requested ids', async () => {
+    const { ctx, dialogs, pipeline } = await startRelay()
+    const rpc = { connection: { remoteAddress: '127.0.0.1' } } as never
+    await dialogs.getDialogs({
+      _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+      offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
+    })
+    const projected = vi.spyOn(pipeline, 'project')
+    ctx.mtproto.register('messages.getMessages', async () => ({
+      _: 'messages.messages', messages: [], topics: [], chats: [], users: [],
+    }))
+
+    // Below base ID, out-of-range ID, and ambiguous ID (1000) materialize zero bundles.
+    await ctx.mtproto.dispatch(rpc, getMessagesRequest([555]) as never)
+    await ctx.mtproto.dispatch(rpc, getMessagesRequest([9000]) as never)
+    await ctx.mtproto.dispatch(rpc, getMessagesRequest([1000]) as never)
+    expect(projected).not.toHaveBeenCalled()
+
+    // 2000 belongs exclusively to the second bundle (2 snapshots): only those 2 snapshots are projected.
+    await expect(ctx.mtproto.dispatch(rpc, getMessagesRequest([2000]) as never)).resolves.toMatchObject({
+      messages: [{ _: 'message', id: 2000, message: 'b1' }],
+    })
+    expect(projected).toHaveBeenCalledTimes(2)
   })
 })

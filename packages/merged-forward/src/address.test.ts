@@ -9,10 +9,9 @@ import {
   type PlatformSession,
 } from '@mtproto-relay/bridge'
 import {
+  MergedForwardProjection,
   decodeBundleChatId,
   encodeBundleChatId,
-  makeMergedForwardProvider,
-  type BundleAddress,
   type BundleSessionState,
 } from './index.js'
 
@@ -85,7 +84,7 @@ function projectInput(adapter: IMPlatform, storedMessageId?: number): MessagePro
   }
 }
 
-async function render(projection: ReturnType<typeof makeMergedForwardProvider>, input: MessageProjectionInput) {
+async function render(projection: MergedForwardProjection, input: MessageProjectionInput) {
   await projection.project(input, async () => ({
     message: { _: 'message', id: input.tlMessageId, peerId: input.target.peer, date: 1, message: '' },
     chats: input.draft.chats,
@@ -146,41 +145,21 @@ describe('merged-forward durable bundle addresses', () => {
     expect(decodeBundleChatId(1.5)).toBeUndefined()
   })
 
-  it('still decodes links minted under the retired 2^31 base without confusing the two ranges', () => {
-    // 基址从 2^31 抬到 2^32 之前发出的链接只差一个基址，客户端缓存里的旧消息仍然带着它。
-    const legacyChatId = (address: BundleAddress) => 2 ** 31 + encodeBundleChatId(address)! - 2 ** 32
-    const cases: BundleAddress[] = [
-      { storedMessageId: 1, path: [0] },
-      { storedMessageId: 1_406_235, path: [0] },
-      { storedMessageId: 4242, path: [1] },
-      { storedMessageId: 4242, path: [0, 0] },
-    ]
-    for (const address of cases) {
-      const chatId = legacyChatId(address)
-      // 旧基址有效期内的最大行号仍让 ID 停在新基址以下：两个区间互不相交。
-      expect(chatId, JSON.stringify(address)).toBeGreaterThanOrEqual(2 ** 31)
-      expect(chatId, JSON.stringify(address)).toBeLessThan(2 ** 32)
-      expect(decodeBundleChatId(chatId), String(chatId)).toEqual(address)
-    }
-    // 同一条地址的两种编码解回同一个行号与路径，且现行链接不会被旧公式抢先解释
-    // （现行 ID 减掉旧基址也是一个「合法」的旧行号，解码顺序因此必须现行优先）。
-    for (const address of cases) {
-      const current = encodeBundleChatId(address)!
-      expect(decodeBundleChatId(current)).toEqual(address)
-      expect(current - legacyChatId(address)).toBe(2 ** 31)
-    }
+  it('rejects retired 2^31 base ids', () => {
+    expect(decodeBundleChatId(2 ** 31 + 1024)).toBeUndefined()
+    expect(decodeBundleChatId(2 ** 31 + 1_406_235 * 1024)).toBeUndefined()
   })
 
   it('addresses stored bundles by their message row and keeps unstored ones process-local', async () => {
     const adapter = platform()
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const links = await render(projection, projectInput(adapter, 4242))
     const outerId = encodeBundleChatId({ storedMessageId: 4242, path: [0] })!
     const secondId = encodeBundleChatId({ storedMessageId: 4242, path: [1] })!
     expect(links[0]).toMatchObject({ url: expect.stringMatching(new RegExp(`/bridgebundle_${outerId}/\\d+$`)) })
     expect(links[1]).toMatchObject({ url: expect.stringMatching(new RegExp(`/bridgebundle_${secondId}/\\d+$`)) })
 
-    const local = makeMergedForwardProvider()
+    const local = new MergedForwardProjection()
     const localLinks = await render(local, projectInput(adapter))
     expect(localLinks[0]).toMatchObject({
       url: expect.stringContaining(`/bridgebundle_${stableId(`merged-forward-chat:${outerBundle.id}`)}/`),
@@ -190,14 +169,14 @@ describe('merged-forward durable bundle addresses', () => {
   it('rebuilds a transcript from the stored message after the registry is gone', async () => {
     const adapter = platform()
     const current = state(adapter)
-    const restarted = makeMergedForwardProvider()
+    const restarted = new MergedForwardProjection()
     const secondId = encodeBundleChatId({ storedMessageId: 4242, path: [1] })!
 
     const record = await restarted.lookup(current, secondId)
     expect(record).toMatchObject({ chatId: secondId, bundle: { id: secondBundle.id } })
     expect(current.dialogs.readStoredMessage).toHaveBeenCalledWith(4242)
     await expect(restarted.resolveUsername(current, `bridgebundle_${secondId}`)).resolves.toBe(record)
-    await expect(restarted.resolveUsername(current, `BridgeChat_${secondId}`)).resolves.toBe(record)
+    await expect(restarted.resolveUsername(current, `BridgeChat_${secondId}`)).resolves.toBeUndefined()
     // Cached afterwards: no second store read.
     expect(current.dialogs.readStoredMessage).toHaveBeenCalledOnce()
   })
@@ -207,14 +186,14 @@ describe('merged-forward durable bundle addresses', () => {
       snapshots[(locator as { root: string }).root] ?? [])
     const adapter = platform(load)
     const nestedId = encodeBundleChatId({ storedMessageId: 4242, path: [0, 0] })!
-    const record = await makeMergedForwardProvider().lookup(state(adapter), nestedId)
+    const record = await new MergedForwardProjection().lookup(state(adapter), nestedId)
     expect(record).toMatchObject({ chatId: nestedId, bundle: { id: nestedBundle.id } })
     expect(load).toHaveBeenCalledWith(session, outerBundle.locator)
   })
 
   it('links nested bundles to their durable address while the parent renders', async () => {
     const adapter = platform()
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const outerId = encodeBundleChatId({ storedMessageId: 4242, path: [0] })!
     const nestedId = encodeBundleChatId({ storedMessageId: 4242, path: [0, 0] })!
     const record = await projection.lookup(state(adapter), outerId)
@@ -232,7 +211,7 @@ describe('merged-forward durable bundle addresses', () => {
 
   it('answers nothing for deleted rows, missing bundles and sessions without a store', async () => {
     const adapter = platform()
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     await expect(projection.lookup(state(adapter),
       encodeBundleChatId({ storedMessageId: 1, path: [0] })!)).resolves.toBeUndefined()
     await expect(projection.lookup(state(adapter),
@@ -248,7 +227,7 @@ describe('merged-forward durable bundle addresses', () => {
 
   it('reports genuine dead links as undefined in strict mode too', async () => {
     const adapter = platform()
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const dead = [
       // 行已被删除
       encodeBundleChatId({ storedMessageId: 1, path: [0] })!,
@@ -268,7 +247,7 @@ describe('merged-forward durable bundle addresses', () => {
 
   it('lets transient rebuild failures escape only in strict mode', async () => {
     const adapter = platform()
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const chatId = encodeBundleChatId({ storedMessageId: 4242, path: [0] })!
 
     // 宽松模式：DB 抖动仍表示「这不是合并转发的 peer」，messages.getHistory 等分支据此回退默认实现。
@@ -288,23 +267,10 @@ describe('merged-forward durable bundle addresses', () => {
       .rejects.toThrow('qq archive timeout')
   })
 
-  it('rebuilds a transcript from a legacy deep link under the id the client asked for', async () => {
-    const adapter = platform()
-    const current = state(adapter)
-    const projection = makeMergedForwardProvider()
-    // 旧基址的编码与现行方案只差基址，客户端缓存里的链接正是这一个。
-    const legacyId = 2 ** 31 + encodeBundleChatId({ storedMessageId: 4242, path: [1] })! - 2 ** 32
-    const record = await projection.resolveUsername(current, `bridgebundle_${legacyId}`, { strict: true })
-    expect(record).toMatchObject({ chatId: legacyId, bundle: { id: secondBundle.id } })
-    // 回显请求的 ID 很重要：客户端拿 resolvedPeer 里的 chatId 去取历史，换 ID 就等于换了会话。
-    expect(record?.chatId).toBe(legacyId)
-    expect(current.dialogs.readStoredMessage).toHaveBeenCalledWith(4242)
-  })
-
   it('deduplicates concurrent rebuilds and bounds the cache without losing links', async () => {
     const adapter = platform()
     const current = state(adapter)
-    const projection = makeMergedForwardProvider()
+    const projection = new MergedForwardProjection()
     const outerId = encodeBundleChatId({ storedMessageId: 4242, path: [0] })!
     const [one, two] = await Promise.all([projection.lookup(current, outerId), projection.lookup(current, outerId)])
     expect(one).toBe(two)

@@ -4,9 +4,20 @@
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
-  "cordis": {},
+  "cordis": {
+    "service": {
+      "required": [
+        "database",
+        "http",
+        "imSticker",
+        "model",
+        "systemPeer"
+      ]
+    }
+  },
   "peerDependencies": {
     "@cordisjs/plugin-database": "^4.0.0",
+    "@cordisjs/plugin-http": "^1.5.0",
     "cordis": "^4.0.0-rc.5"
   },
   "dependencies": {

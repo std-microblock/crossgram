@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import { Context } from 'cordis'
 import Database from '@cordisjs/plugin-database'
 import SQLiteDriver from '@cordisjs/plugin-database-sqlite'
+import Http from '@cordisjs/plugin-http'
 import Long from 'long'
 import {
   defineModels, IMPlatformService, IMStickerService, StickerRpc, SystemPeerService, type IMEvent, type PlatformSession,
@@ -60,7 +61,8 @@ async function fixture(options: Partial<importer.Config> = {}) {
   const ctx = new Context()
   const database = ctx.plugin(Database)
   const sqlite = ctx.plugin(SQLiteDriver, { path: ':memory:' })
-  await Promise.all([database, sqlite])
+  const http = ctx.plugin(Http)
+  await Promise.all([database, sqlite, http])
   await new Promise((resolve) => setTimeout(resolve, 25))
   defineModels(ctx)
   await ctx.database.prepared()
@@ -70,7 +72,9 @@ async function fixture(options: Partial<importer.Config> = {}) {
   })
   const platforms = new IMPlatformService(ctx)
   platforms.activateSession('static', { platformKind: 'static' } as never, session)
-  const stickers = new IMStickerService(ctx)
+  let stickers!: IMStickerService
+  const stickerService = ctx.plugin({ name: 'test-im-sticker', inject: ['database'], apply: (sctx) => { stickers = new IMStickerService(sctx) } })
+  await stickerService
   const events: IMEvent[] = []
   let onEmit: ((session: PlatformSession, event: IMEvent) => Promise<any>) | undefined
   const peers = new SystemPeerService(ctx, (s, event) => {
@@ -87,6 +91,8 @@ async function fixture(options: Partial<importer.Config> = {}) {
   }
   fixtures.push(async () => {
     await plugin.dispose()
+    await stickerService.dispose()
+    await http.dispose()
     await sqlite.dispose()
     await database.dispose()
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
