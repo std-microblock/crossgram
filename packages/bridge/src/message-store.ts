@@ -13,7 +13,7 @@ import { getDatabaseDriver } from './postgres-search.js'
 import { REQUEST_INBOX_CONVERSATION_ID, requestInboxConversation, requestInboxMessage, requestTimestamp } from './request-inbox.js'
 import {
   conversationRowValues, groupByMessageId, hydrateMessage, mediaRowValues, mergePlatformUser, messageUserInputs,
-  persistMessageContent, reactionComparable, rowHasServiceAction, toConversation, toUser,
+  persistMessageContent, reactionComparable, rowHasServiceAction, rowIsRecalled, toConversation, toUser,
 } from './store/codec.js'
 import { allocateIds, ensureProjection, type ProjectionAllocationCache } from './store/id-allocator.js'
 import {
@@ -363,7 +363,7 @@ export class MessageStore {
             }
           }
         }
-        const candidates = [...byId.values()].filter((c) => c.id !== boundary.id && !c.recalled && !rowHasServiceAction(c))
+        const candidates = [...byId.values()].filter((c) => c.id !== boundary.id && !rowIsRecalled(c) && !rowHasServiceAction(c))
         const candidateParts = candidates.length
           ? await db.get('mtproto_tl_message_part', { messageId: { $in: candidates.map((c) => c.id) }, ordinal: 0 })
           : []

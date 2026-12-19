@@ -1716,4 +1716,91 @@ describe('MessageStore', () => {
     expect(first).toEqual([1])
     expect(second).toEqual([1])
   })
+
+  it('hydrates legacy metadata-backed reply, senderTitle, recalled, reactionMaxSelected, and conversation role fields', async () => {
+    const { ctx, store } = await createStore()
+    const selfPermissions = {
+      manageConversation: true, manageMembers: true, deleteAnyMessage: true,
+      editAnyMessage: false, pinMessages: true, inviteMembers: true, manageAdministrators: false,
+    }
+    const conversation: IMConversation = { id: 'legacy-group', kind: 'group', title: 'Legacy Group' }
+    await store.ingest(session, conversation, {
+      id: 'm1', conversationId: conversation.id, senderId: 'alice', timestamp: 10,
+      content: { parts: [{ type: 'text', text: 'base' }] },
+    })
+    const second = await store.ingest(session, conversation, {
+      id: 'm2', conversationId: conversation.id, senderId: 'bob', timestamp: 20,
+      content: { parts: [{ type: 'text', text: 'reply' }] },
+      reactionContext: {
+        available: [{ key: 'like', presentation: { type: 'emoji', emoticon: '👍' } }],
+        reactions: [{ key: 'like', count: 1, selected: false, recentActors: [] }],
+        maxSelected: 1,
+      },
+    })
+    const third = await store.ingest(session, conversation, {
+      id: 'm3', conversationId: conversation.id, senderId: 'bob', timestamp: 30,
+      content: { parts: [{ type: 'text', text: 'recalled' }] },
+    })
+
+    // Simulate pre-column migration rows stored in production PostgreSQL.
+    await ctx.database.set('mtproto_im_conversation', { platformConversationId: conversation.id }, {
+      selfRole: null,
+      selfPermissions: null,
+      metadata: {
+        qqGroupCode: '123',
+        __mtprotoRelaySelfRole: 'administrator',
+        __mtprotoRelaySelfPermissions: selfPermissions,
+      },
+    })
+    await ctx.database.set('mtproto_im_message', { id: second.message.id }, {
+      replyToId: null,
+      senderTitle: null,
+      recalled: false,
+      reactionMaxSelected: null,
+      metadata: {
+        qqMsgSeq: '20',
+        __mtprotoRelayReplyToId: 'm1',
+        __mtprotoRelaySenderTitle: 'Legacy Title',
+        reactionMaxSelected: 20,
+      },
+    })
+    await ctx.database.set('mtproto_im_message', { id: third.message.id }, {
+      recalled: false,
+      metadata: { qqMsgSeq: '30', __mtprotoRelayRecalled: true },
+    })
+
+    const [conv] = await store.listConversations(session.platformSessionId)
+    expect(conv).toMatchObject({
+      id: conversation.id,
+      selfRole: 'administrator',
+      selfPermissions,
+      metadata: { qqGroupCode: '123' },
+    })
+
+    const history = await store.readHistory(session.platformSessionId, conversation.id)
+    expect(history.find((m) => m.id === 'm2')).toMatchObject({
+      replyToId: 'm1',
+      senderTitle: 'Legacy Title',
+      metadata: { qqMsgSeq: '20', reactionMaxSelected: 20 },
+      reactionContext: { maxSelected: 20 },
+    })
+    expect(history.find((m) => m.id === 'm3')).toMatchObject({
+      recalled: true,
+      metadata: { qqMsgSeq: '30' },
+    })
+
+    // Marking m1 read should count m2 as unread but exclude legacy-recalled m3.
+    const marked = await store.markRead(session, conversation.id, 'm1')
+    expect(marked?.unreadCount).toBe(1)
+
+    // Re-upserting the conversation without role fields promotes legacy metadata into typed columns.
+    await store.upsertConversation(session, { ...conversation, title: 'Legacy Group Renamed' })
+    const [convRow] = await ctx.database.get('mtproto_im_conversation', { platformConversationId: conversation.id })
+    expect(convRow).toMatchObject({
+      title: 'Legacy Group Renamed',
+      selfRole: 'administrator',
+      selfPermissions,
+      metadata: {},
+    })
+  })
 })

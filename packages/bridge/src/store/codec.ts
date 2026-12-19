@@ -2,10 +2,21 @@ import type {
   IMConversationRow, IMMediaRow, IMMessageAliasRow, IMMessageReactionRow, IMMessageRow, IMUserRow,
 } from '../models.js'
 import type {
-  IMConversation, IMMedia, IMMessage, IMMessageContent, IMReactionActor, IMReactionDefinition, IMUser, JsonValue,
+  IMConversation, IMConversationPermissions, IMConversationRole, IMMedia, IMMessage, IMMessageContent,
+  IMReactionActor, IMReactionDefinition, IMUser, JsonObject, JsonValue,
 } from '../platform.js'
 import { exactArrayBuffer } from '../util/bytes.js'
 import { sanitizePostgresJson } from '../util/json.js'
+
+const LEGACY_REPLY_TO_KEY = '__mtprotoRelayReplyToId'
+const LEGACY_SENDER_TITLE_KEY = '__mtprotoRelaySenderTitle'
+const LEGACY_RECALLED_KEY = '__mtprotoRelayRecalled'
+const LEGACY_MESSAGE_METADATA_KEYS = [LEGACY_REPLY_TO_KEY, LEGACY_SENDER_TITLE_KEY, LEGACY_RECALLED_KEY] as const
+const LEGACY_CONVERSATION_SELF_ROLE_KEY = '__mtprotoRelaySelfRole'
+const LEGACY_CONVERSATION_SELF_PERMISSIONS_KEY = '__mtprotoRelaySelfPermissions'
+const LEGACY_CONVERSATION_METADATA_KEYS = [
+  LEGACY_CONVERSATION_SELF_ROLE_KEY, LEGACY_CONVERSATION_SELF_PERMISSIONS_KEY,
+] as const
 
 const encodeBytes = (bytes: Uint8Array): string =>
   Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
@@ -15,6 +26,65 @@ const decodeBytes = (value: unknown): Uint8Array | undefined =>
 
 export const rowHasServiceAction = (row: IMMessageRow): boolean =>
   (row.content as { serviceAction?: unknown } | null)?.serviceAction != null
+
+export const rowIsRecalled = (row: Pick<IMMessageRow, 'recalled' | 'metadata'>): boolean =>
+  row.recalled === true || row.metadata?.[LEGACY_RECALLED_KEY] === true
+
+function legacyString(metadata: JsonObject | undefined, key: string): string | undefined {
+  const value = metadata?.[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+function legacyNumber(metadata: JsonObject | undefined, key: string): number | undefined {
+  const value = metadata?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function stripMetadataKeys(metadata: JsonObject, keys: readonly string[]): JsonObject {
+  if (!keys.some((key) => key in metadata)) return metadata
+  const copy: JsonObject = { ...metadata }
+  for (const key of keys) delete copy[key]
+  return copy
+}
+
+function isConversationRole(value: unknown): value is IMConversationRole {
+  return value === 'owner' || value === 'administrator' || value === 'member' || value === 'guest'
+}
+
+function storedConversationRole(metadata: JsonObject | undefined): IMConversationRole | undefined {
+  const role = metadata?.[LEGACY_CONVERSATION_SELF_ROLE_KEY]
+  return isConversationRole(role) ? role : undefined
+}
+
+function legacyConversationRole(metadata: JsonObject | undefined): IMConversationRole | undefined {
+  const role = metadata?.qqSelfRole
+  return isConversationRole(role) ? role : undefined
+}
+
+function storedConversationPermissions(metadata: JsonObject | undefined): IMConversationPermissions | undefined {
+  const permissions = metadata?.[LEGACY_CONVERSATION_SELF_PERMISSIONS_KEY]
+  if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return
+  const candidate = permissions as Record<string, unknown>
+  const required = [
+    'manageConversation', 'manageMembers', 'deleteAnyMessage', 'editAnyMessage', 'pinMessages', 'inviteMembers',
+  ] as const
+  if (required.some((key) => typeof candidate[key] !== 'boolean')) return
+  if (candidate.manageAdministrators !== undefined && typeof candidate.manageAdministrators !== 'boolean') return
+  return permissions as unknown as IMConversationPermissions
+}
+
+function legacyQqConversationPermissions(role: IMConversationRole): IMConversationPermissions {
+  const administrator = role === 'owner' || role === 'administrator'
+  return {
+    manageConversation: administrator,
+    manageMembers: administrator,
+    deleteAnyMessage: administrator,
+    editAnyMessage: administrator,
+    pinMessages: administrator,
+    inviteMembers: administrator,
+    manageAdministrators: role === 'owner',
+  }
+}
 
 export function groupByMessageId<T extends { messageId: number }>(
   rows: readonly T[],
@@ -63,14 +133,14 @@ export function hydrateMessage(
     conversationId,
     senderId: sender.id,
     sender,
-    senderTitle: row.senderTitle ?? undefined,
+    senderTitle: row.senderTitle ?? legacyString(row.metadata, LEGACY_SENDER_TITLE_KEY),
     content: mapContentBytes(row.content as unknown as IMMessageContent, decodeBytes),
     timestamp: row.timestamp,
     outgoing: row.outgoing,
-    recalled: row.recalled ? true : undefined,
+    recalled: rowIsRecalled(row) ? true : undefined,
     groupId: row.platformGroupId ?? undefined,
-    replyToId: row.replyToId ?? undefined,
-    metadata: row.metadata,
+    replyToId: row.replyToId ?? legacyString(row.metadata, LEGACY_REPLY_TO_KEY),
+    metadata: stripMetadataKeys(row.metadata, LEGACY_MESSAGE_METADATA_KEYS),
     reactionContext: reactions.length ? {
       available: reactions.map((r) => r.definition as unknown as IMReactionDefinition),
       reactions: reactions.filter((r) => r.count > 0 || r.selected).map((r) => ({
@@ -78,12 +148,13 @@ export function hydrateMessage(
         selectedOrder: r.selectedOrder || undefined,
         recentActors: r.recentActors as unknown as IMReactionActor[],
       })),
-      maxSelected: row.reactionMaxSelected ?? 1,
+      maxSelected: row.reactionMaxSelected ?? legacyNumber(row.metadata, 'reactionMaxSelected') ?? 1,
     } : undefined,
   }
 }
 
 export function toConversation(row: IMConversationRow): IMConversation {
+  const legacyRole = legacyConversationRole(row.metadata)
   return {
     id: row.platformConversationId,
     kind: row.kind,
@@ -91,9 +162,11 @@ export function toConversation(row: IMConversationRow): IMConversation {
     parentId: row.parentPlatformConversationId ?? undefined,
     spaceId: row.spacePlatformId ?? undefined,
     avatar: (row.avatar ?? undefined) as unknown as IMConversation['avatar'],
-    selfRole: row.selfRole ?? undefined,
-    selfPermissions: row.selfPermissions ?? undefined,
-    metadata: row.metadata,
+    selfRole: row.selfRole ?? storedConversationRole(row.metadata) ?? legacyRole,
+    selfPermissions: row.selfPermissions
+      ?? storedConversationPermissions(row.metadata)
+      ?? (legacyRole ? legacyQqConversationPermissions(legacyRole) : undefined),
+    metadata: stripMetadataKeys(row.metadata, LEGACY_CONVERSATION_METADATA_KEYS),
   }
 }
 
@@ -104,6 +177,8 @@ export function conversationRowValues(
   unreadCount: number | undefined,
   now: Date,
 ) {
+  const existingRole = existing?.selfRole ?? storedConversationRole(existing?.metadata) ?? legacyConversationRole(existing?.metadata)
+  const existingPermissions = existing?.selfPermissions ?? storedConversationPermissions(existing?.metadata)
   return {
     platformSessionId,
     platformConversationId: conversation.id,
@@ -114,11 +189,11 @@ export function conversationRowValues(
     avatar: conversation.avatar !== undefined
       ? sanitizePostgresJson(conversation.avatar as unknown as JsonValue)
       : existing?.avatar ?? null,
-    selfRole: conversation.selfRole ?? existing?.selfRole ?? null,
+    selfRole: conversation.selfRole ?? existingRole ?? null,
     selfPermissions: conversation.selfPermissions !== undefined
       ? sanitizePostgresJson(conversation.selfPermissions)
-      : conversation.selfRole === undefined ? existing?.selfPermissions ?? null : null,
-    metadata: sanitizePostgresJson(conversation.metadata ?? {}),
+      : conversation.selfRole === undefined ? existingPermissions ?? null : null,
+    metadata: sanitizePostgresJson(stripMetadataKeys(conversation.metadata ?? {}, LEGACY_CONVERSATION_METADATA_KEYS)),
     unreadCount: unreadCount ?? existing?.unreadCount ?? 0,
     unreadMark: existing?.unreadMark === true,
     updatedAt: now,
