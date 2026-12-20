@@ -637,6 +637,7 @@ export class UpdateManager {
   private async _directPeerRow(session: PlatformSession, conversation: IMConversation): Promise<IMUserRow | undefined> {
     if (conversation.kind !== 'direct') return
     const { store, platforms } = this._opts
+    if (conversation.id === session.userId) return this._resolveSelfRow(session, platforms.require(session.platformId))
     return await store.getUser(session.platformId, conversation.id) ?? await store.upsertUser(
       session,
       conversation.metadata?.bridgeOwned === true

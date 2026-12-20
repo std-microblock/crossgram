@@ -34,7 +34,7 @@ describe('QQ Saved Messages E2E', () => {
     const conversations = Array.from({ length: 143 }, (_, index) => {
       const id = index === savedIndex ? physicalId : 'group-' + index
       return {
-        id, kind: index === savedIndex ? 'direct' : 'group', title: id,
+        id, kind: index === savedIndex ? 'direct' : 'group', title: index === savedIndex ? '我的设备' : id,
         peerUid: id, peerUin: '', chatType: index === savedIndex ? 134 : 2,
         lastMessage: {
           id: 'message-' + index, conversationId: id, senderId: 'self',
@@ -109,6 +109,9 @@ describe('QQ Saved Messages E2E', () => {
     expect(new Set(seen).size).toBe(conversations.length)
     expect(offsets).not.toContain(session.userId)
     expect(offsets).toContain(physicalId)
+    const selfUsers = await rpc.getUsers({ _: 'users.getUsers', id: [{ _: 'inputUserSelf' }] })
+    expect(selfUsers).toMatchObject([{ _: 'user', self: true, firstName: 'Self' }])
+    expect((await testStore.store.getUser(session.platformId, session.userId))?.firstName).toBe('Self')
   })
 
   it('maps the real QQNT HTTP device conversation onto the account self peer', async () => {

@@ -1516,7 +1516,10 @@ export class SyncEngine {
       return { _: 'peerChannel', channelId: stableId(peerTlSeed(session.platformSessionId, targetId)) }
     }
     const row = await this._opts.store.getUser(session.platformId, conv.id)
-      ?? await this._opts.store.upsertUser(session, { id: conv.id, firstName: conv.title })
+      ?? await this._opts.store.upsertUser(session, {
+        id: conv.id,
+        firstName: conv.id === session.userId ? String(session.metadata.firstName ?? 'Bridge') : conv.title,
+      })
     return { _: 'peerUser', userId: row.id }
   }
 

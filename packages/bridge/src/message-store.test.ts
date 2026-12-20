@@ -1803,4 +1803,28 @@ describe('MessageStore', () => {
       metadata: {},
     })
   })
+
+  it('does not overwrite the self user profile when upserting a Saved Messages direct conversation', async () => {
+    const { store } = await createStore()
+    await store.upsertUser(session, { id: session.userId, firstName: 'Real Self Name' })
+    const savedConversation = {
+      id: session.userId,
+      kind: 'direct' as const,
+      title: '我的设备',
+      metadata: { qqConversationId: 'device:8:self-device' },
+    }
+    await store.upsertConversation(session, savedConversation)
+    await store.ingest(session, savedConversation, {
+      id: 'saved-msg-1',
+      conversationId: session.userId,
+      senderId: session.userId,
+      sender: { id: session.userId, firstName: 'Real Self Name' },
+      timestamp: 100,
+      outgoing: true,
+      content: { parts: [{ type: 'text', text: 'note to self' }] },
+    })
+
+    const selfRow = await store.getUser(session.platformId, session.userId)
+    expect(selfRow?.firstName).toBe('Real Self Name')
+  })
 })

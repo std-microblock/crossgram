@@ -7,6 +7,7 @@ import type {
   IMConversation, IMConversationMember, IMConversationMemberModeration, IMConversationMemberPage, IMDialogPage, IMUser,
 } from '../platform.js'
 import { makeAdminRights } from '../projection/tl-message.js'
+import { isPlaceholderUser } from '../store/codec.js'
 import { unixNow } from '../util/async.js'
 import { clampLimit, formatError } from '../util/json.js'
 import { ensureTopics, materializeTopic } from './history.js'
@@ -55,7 +56,7 @@ export async function getContacts(state: RpcState): Promise<tl.contacts.RawConta
     })
   } else {
     const direct = (await state.loadDialogPage({ limit: 500 })).dialogs
-      .filter((d) => d.conversation.kind === 'direct')
+      .filter((d) => d.conversation.kind === 'direct' && d.conversation.id !== session.userId)
       .sort((a, b) => a.conversation.title.localeCompare(b.conversation.title))
     index.contactUserIds.clear()
     for (const dialog of direct) index.contactUserIds.add(dialog.conversation.id)
@@ -173,10 +174,14 @@ export const getUsers = (state: RpcState, req: tl.users.RawGetUsersRequest): Pro
   Promise.all(req.id.map((input) => state.getInputUser(input)))
 
 export async function getFullUser(state: RpcState, req: tl.users.RawGetFullUserRequest): Promise<tl.users.RawUserFull> {
-  const user = await state.getInputUser(req.id)
+  let user = await state.getInputUser(req.id)
   const peerId = state.tryResolveInputUser(req.id)
   let profile = peerId ? state.index.platformUsers.get(peerId) : undefined
   if (!profile && peerId && state.platform.getUser) profile = await state.getPlatformUser(peerId).catch(() => null) ?? undefined
+  if (peerId === state.session.userId && profile && !isPlaceholderUser(profile)) {
+    await state.persistUsers([profile])
+    user = state.makeSelfUser(profile.avatar)
+  }
   const about = profile?.about
   const commonChatsCount = peerId && peerId !== state.session.userId ? (await commonGroupConversations(state, peerId)).length : 0
   return {

@@ -335,6 +335,11 @@ describe('DialogRpc', () => {
 
     const dialogs = await rpc.getDialogs(getDialogsRequest()) as tl.messages.RawDialogs
     expect(dialogs.dialogs).toMatchObject([{ peer: { _: 'peerUser', userId: rpc.peerTlId(session.userId) } }])
+    expect(dialogs.users).toContainEqual(expect.objectContaining({
+      _: 'user', self: true, firstName: 'Current',
+    }))
+    const selfUsers = await rpc.getUsers({ _: 'users.getUsers', id: [{ _: 'inputUserSelf' }] })
+    expect(selfUsers).toMatchObject([{ _: 'user', self: true, firstName: 'Current' }])
     const history = await rpc.getHistory({
       ...getHistoryRequest(rpc.peerTlId(session.userId)), peer: { _: 'inputPeerSelf' },
     }) as tl.messages.RawMessages
@@ -345,6 +350,31 @@ describe('DialogRpc', () => {
     })).resolves.toMatchObject({ _: expect.stringMatching(/^updates/) })
     expect(calls.filter((call) => call === 'history:me')).toHaveLength(1)
     expect(calls.at(-1)).toBe('send:me')
+    const storedSelf = await defaultStore.getUser(session.platformId, session.userId)
+    expect(storedSelf?.firstName).toBe('Current')
+  })
+
+  it('refreshes a stale self user name when users.getFullUser is requested for inputUserSelf', async () => {
+    await defaultStore.upsertUser(session, { id: session.userId, firstName: '我的设备' })
+    const platform: IMPlatform = {
+      capabilities: {
+        history: false,
+        send: { text: false, images: false, files: false, mixed: false, maxTextLength: 0, maxMedia: 0 },
+        conversations: { groups: false, channels: false, subchannels: false },
+      },
+      async subscribe() { return () => {} },
+      async getDialogs() { return { dialogs: [] } },
+      async getHistory() { return { messages: [] } },
+      async sendMessage() { throw new Error('unused') },
+      async getUser(_session, id) {
+        return { id, firstName: id === session.userId ? 'Current' : id, about: 'Real bio' }
+      },
+      async getContacts() { return { users: [] } },
+    }
+    const rpc = new DialogRpc(platform, session, defaultStore)
+    const full = await rpc.getFullUser({ _: 'users.getFullUser', id: { _: 'inputUserSelf' } })
+    expect(full.users).toMatchObject([{ _: 'user', self: true, firstName: 'Current' }])
+    expect((await defaultStore.getUser(session.platformId, session.userId))?.firstName).toBe('Current')
   })
 
   it('marks unread group mentions and replies to the current user for Telegram notification badges', async () => {

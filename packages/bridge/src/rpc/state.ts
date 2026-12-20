@@ -359,7 +359,7 @@ export class RpcState {
   }
 
   persistDirectUsers(convs: readonly IMConversation[]): Promise<void> {
-    return this.persistUsers(convs.filter((c) => c.kind === 'direct').map(directConversationUser))
+    return this.persistUsers(convs.filter((c) => c.kind === 'direct' && c.id !== this.session.userId).map(directConversationUser))
   }
 
   async resolveUserByTlId(tlUserId: number): Promise<string | undefined> {
@@ -376,7 +376,7 @@ export class RpcState {
     const conv = await this.store.getConversation(this.sid, peerId)
     if (!conv) return this.syncStoredUsers([peerId])
     this.trackConversation(conv)
-    if (conv.kind === 'direct') await this.persistUsers([directConversationUser(conv)])
+    if (conv.kind === 'direct' && conv.id !== this.session.userId) await this.persistUsers([directConversationUser(conv)])
   }
 
   backfillConversation(conversationId: string): Promise<IMConversation | undefined> {
