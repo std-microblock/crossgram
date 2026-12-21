@@ -24,13 +24,12 @@ import Long from 'long'
 import { Context } from 'cordis'
 import Timer from '@cordisjs/plugin-timer'
 import { AUTH_KEY_DATA_IDLE_TTL_MS, Mtproto } from '../service.js'
-import { CURRENT_API_LAYER } from '../rpc/api-layer.js'
+import { CURRENT_API_LAYER, getApiLayerReaderMap, getApiLayerWriterMap } from '../rpc/api-layer.js'
 import type { MtprotoDebugEvent } from '../rpc/context.js'
 import { AbridgedPacketCodec } from '../transport/server-obfuscation.js'
 import type { ServerConnection } from '../transport/server-connection.js'
 import { generateRsaKeyPair, type ServerRsaKey } from '../crypto/rsa-keygen.js'
 import { bareVector } from '../rpc/protocol.js'
-import { getApiLayerReaderMap } from '../rpc/api-layer.js'
 import { FileAuthKeyStore, type AuthKeyStore } from './auth-key-store.js'
 
 /**
@@ -1798,6 +1797,67 @@ describe('e2e: obfuscated transport + PFS + RPC', () => {
       }
       expect(mediaUpdate.updates).toMatchObject([{ message: { _: 'message', id: 100, message: 'shared layer update' } }])
       media.close()
+      client.close()
+    } finally {
+      await stop()
+    }
+  })
+
+  it('negotiates layer 234 with the refreshed schema and decodes new-layer requests', async () => {
+    await crypto.initialize?.()
+    const { port, pubKey, stop, register } = await startServer()
+    try {
+      const client = await TestClient.connect(port)
+      const perm = await doClientHandshake(client, pubKey, false)
+      const sessionId = new Long(0x2a2a2a2a, 0x2a2a2a2a)
+      const layer234Reader = getApiLayerReaderMap(234)
+      expect(layer234Reader).not.toBeNull()
+      const layer234Writer = getApiLayerWriterMap(__tlWriterMap, 234)
+
+      const requests: any[] = []
+      register('messages.setShareTheme', async (_rpc, request) => {
+        requests.push(request)
+        return { _: 'boolTrue' } as unknown as tl.TlObject
+      })
+
+      const getDialogs = {
+        _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+        offsetPeer: { _: 'inputPeerEmpty' }, limit: 20, hash: Long.ZERO,
+      }
+      await client.send(clientEncrypt(
+        perm,
+        TlBinaryWriter.serializeObject(layer234Writer, {
+          _: 'invokeWithLayer', layer: 234, query: getDialogs,
+        } as { _: string }),
+        perm.salt,
+        sessionId,
+        8,
+      ))
+
+      const dialogs = await readRpcResult(client, perm, layer234Reader!)
+      // Layer 234 prepends a flags field to messages.dialogs and changes its
+      // constructor id; the response must still be readable by a layer 234 client.
+      expect(dialogs).toMatchObject({
+        _: 'messages.dialogs',
+        messages: [{ _: 'message', message: 'layer:234' }],
+        users: [{ _: 'user', firstName: 'Alice' }],
+      })
+
+      // messages.setShareTheme and shareThemeDefault only exist from layer 232 on.
+      // Decoding this request relies on the regenerated historical reader map.
+      await client.send(clientEncrypt(
+        perm,
+        TlBinaryWriter.serializeObject(layer234Writer, {
+          _: 'messages.setShareTheme',
+          peer: { _: 'inputPeerSelf' },
+          theme: { _: 'shareThemeDefault' },
+        } as { _: string }),
+        perm.salt,
+        sessionId,
+        12,
+      ))
+      expect(await readRpcResult(client, perm, layer234Reader!)).toEqual({ _: 'boolTrue' })
+      expect(requests).toMatchObject([{ _: 'messages.setShareTheme', theme: { _: 'shareThemeDefault' } }])
       client.close()
     } finally {
       await stop()

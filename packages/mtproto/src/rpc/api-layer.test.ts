@@ -44,9 +44,60 @@ const message = {
 describe('API layer response writers', () => {
   it('exposes the pre-generated historical reader union', () => {
     const legacyGetHistory = constructorFromLocalSchema(105, 'messages.getHistory')
+    const layer234GetTranscriptionModels = constructorFromLocalSchema(234, 'messages.getTranscriptionModels')
 
-    expect(Object.keys(generatedHistoricalReaderMap)).toHaveLength(3_660)
+    expect(schemaManifest.latestLayer).toBe(234)
+    expect(Object.keys(generatedHistoricalReaderMap)).toHaveLength(3_858)
     expect(generatedHistoricalReaderMap[legacyGetHistory]).toBeTypeOf('function')
+    expect(generatedHistoricalReaderMap[layer234GetTranscriptionModels]).toBeTypeOf('function')
+  })
+
+  it('resolves layers 230-234 from the refreshed mirror and clamps newer layers to 234', () => {
+    expect(resolveApiSchemaLayer(230)).toBe(230)
+    expect(resolveApiSchemaLayer(231)).toBe(230)
+    expect(resolveApiSchemaLayer(232)).toBe(232)
+    expect(resolveApiSchemaLayer(233)).toBe(233)
+    expect(resolveApiSchemaLayer(234)).toBe(234)
+    expect(resolveApiSchemaLayer(235)).toBe(234)
+  })
+
+  it('writes a layer 234 dialog list from layer 229-shaped response objects', () => {
+    const result = {
+      _: 'messages.dialogs',
+      dialogs: [{
+        _: 'dialog', peer: { _: 'peerUser', userId: 42 }, topMessage: 7,
+        readInboxMaxId: 7, readOutboxMaxId: 7, unreadCount: 0,
+        unreadMentionsCount: 0, unreadReactionsCount: 0, unreadPollVotesCount: 0,
+        notifySettings: { _: 'peerNotifySettings' },
+      }],
+      messages: [message],
+      chats: [],
+      users: [{ _: 'user', id: 42, firstName: 'Alice' }],
+    }
+    const bytes = TlBinaryWriter.serializeObject(getApiLayerWriterMap(__tlWriterMap, 234), result)
+    expect(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true))
+      .toBe(constructorFromLocalSchema(234, 'messages.dialogs'))
+    expect(getApiLayerReaderMap(234)).not.toBeNull()
+    const decoded = new TlBinaryReader(getApiLayerReaderMap(234)!, bytes).object() as any
+    expect(decoded).toMatchObject({
+      _: 'messages.dialogs',
+      dialogs: [{ _: 'dialog', peer: { _: 'peerUser', userId: 42 } }],
+      messages: [{ _: 'message', id: 7, message: 'legacy wire message' }],
+      users: [{ _: 'user', id: 42, firstName: 'Alice' }],
+    })
+    expect(decoded.topics).toBeUndefined()
+  })
+
+  it('round-trips a layer 234-only constructor introduced by the schema refresh', () => {
+    const action = { _: 'messageActionBotInvite', inviterId: Long.fromInt(42) }
+    const bytes = TlBinaryWriter.serializeObject(
+      getApiLayerWriterMap(__tlWriterMap, 234),
+      action as unknown as tl.TlObject,
+    )
+    expect(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true))
+      .toBe(constructorFromLocalSchema(234, 'messageActionBotInvite'))
+    const decoded = new TlBinaryReader(getApiLayerReaderMap(234)!, bytes).object() as any
+    expect(decoded).toMatchObject({ _: 'messageActionBotInvite', inviterId: Long.fromInt(42) })
   })
 
   it.each([
