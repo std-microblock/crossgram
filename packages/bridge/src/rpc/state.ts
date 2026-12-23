@@ -29,8 +29,8 @@ import type { SpeechTranscriptionInput, SpeechTranscriptionResult } from '../spe
 import type { StickerRpc } from '../sticker-rpc.js'
 import type { SyncEngine } from '../sync-engine.js'
 import { makeUser } from '../synthetic.js'
-import type { SystemPeerService } from '../system-peer.js'
-import type { UploadManager } from '../upload-manager.js'
+import type { SystemPeerResolution, SystemPeerService } from '../system-peer.js'
+import type { UploadedFile, UploadManager } from '../upload-manager.js'
 import { BoundedMap, KeyedQueue, RecentPromiseCache, SingleFlight, boolTl, clampInt, profileMs, unixNow } from '../util/async.js'
 import { peerTlSeed, stableId } from '../util/ids.js'
 import { formatError, jsonEquals } from '../util/json.js'
@@ -93,6 +93,22 @@ export interface DialogRpcOptions {
   ) => Promise<tl.RawUpdates>
 }
 
+export interface DispatchedSendResult {
+  peerId: string
+  source: IMMessage
+  input: IMMessageInput
+  topId?: number
+  systemPeer?: SystemPeerResolution
+  uploads: UploadedFile[]
+  stickerRef?: { providerId: string, stickerId: string }
+  systemPeerReceived?: boolean
+}
+
+export interface DispatchedForwardResult {
+  toId: string
+  forwarded: IMMessage<any>[]
+}
+
 /** 同一 `platformSessionId` 下多设备（`authKeyId`）可共享的有界 peer/user/message 索引与会话缓存。 */
 export class SessionIndex {
   readonly peerToTl = new BoundedMap<string, number>(MAX_CACHED_PEER_INDEX_ENTRIES)
@@ -124,6 +140,11 @@ export class SessionIndex {
   readonly folderEditQueue = new KeyedQueue()
   readonly peerHydration = new SingleFlight<string, void>()
   readonly userHydration = new SingleFlight<string, void>()
+  readonly sentByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
+  readonly sentMediaByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
+  readonly forwardedByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
+  readonly dispatchedSends = new BoundedMap<string, DispatchedSendResult>(1_024)
+  readonly dispatchedForwards = new BoundedMap<string, DispatchedForwardResult>(1_024)
   contactsHydrated = false
   contactsCache?: { value: tl.contacts.RawContacts, at: number }
   selfId = 0
@@ -257,9 +278,6 @@ export class RpcState {
   readonly data: PlatformDataService
   readonly dcId: number
   readonly cardThumbnails: CardThumbnailCache
-  readonly sentByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
-  readonly sentMediaByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
-  readonly forwardedByRandomId = new RecentPromiseCache<string, tl.TypeUpdates>(1_024)
 
   constructor(
     readonly platform: IMPlatform<any>,
@@ -273,6 +291,11 @@ export class RpcState {
     const { onTrace, onLocalEvent, sync } = options
     this.data = new PlatformDataService(platform, session, store, onTrace, onLocalEvent ? (e, o) => onLocalEvent(session, e, o) : undefined, sync)
   }
+
+  get sentByRandomId() { return this.index.sentByRandomId }
+  get sentMediaByRandomId() { return this.index.sentMediaByRandomId }
+  get forwardedByRandomId() { return this.index.forwardedByRandomId }
+  randomIdKey(key: string): string { return `${this.options.authKeyId ?? ''}\0${key}` }
 
   get sid() { return this.session.platformSessionId }
   get pid() { return this.session.platformId }

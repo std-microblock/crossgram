@@ -20,14 +20,16 @@ import {
   buildSearchPredicate, filterPartIndexRows, loadSearchPartIndexRows, resolveSearchConversationIds,
   SearchCacheState, searchCacheKey, sumPartCountGroups, type PartIndexQuery,
 } from './store/search.js'
-import { clampInt, profileMs, unixNow } from './util/async.js'
-import { isPlainObject, jsonEquals, sanitizePostgresJson } from './util/json.js'
+import { clampInt, KeyedQueue, mapConcurrent, profileMs, unixNow } from './util/async.js'
+import { formatError, isPlainObject, jsonEquals, sanitizePostgresJson } from './util/json.js'
 
 export { isPlaceholderUser, toUser } from './store/codec.js'
 
 export const UPDATE_DELIVERY_RETENTION = 1_000
 export const ACCOUNT_UPDATE_SCOPE = 'account'
 const PRECEDING_ANCHOR_CANDIDATES = 16
+const MAX_TX_RETRY_ATTEMPTS = 4
+const DIALOG_INGEST_CONCURRENCY = 4
 
 export interface MessageSearchQuery {
   platformConversationIds?: readonly string[]
@@ -84,9 +86,23 @@ interface HistoryIngestPrefetch {
   projectionsByMessageId: Map<number, TlMessagePartRow[]>
 }
 
+interface PreparedConversation {
+  row: IMConversationRow
+  pendingValues?: ReturnType<typeof conversationRowValues>
+  peerChanged: boolean
+}
+
+interface TxOptions {
+  operation?: string
+  invalidatesHistory?: boolean
+  conversationKey?: string
+}
+
 export class MessageStore {
-  /** 仅 SQLite 使用的跨门面写序列化链（按底层驱动实例隔离）；PostgreSQL 并发执行事务。 */
+  /** 仅 SQLite 使用的跨门面写序列化链（按底层驱动实例隔离）；PostgreSQL 按会话粒度并发执行事务。 */
   private static readonly _sqliteWriteTails = new WeakMap<object, Promise<void>>()
+  private static readonly _conversationWriteQueues = new WeakMap<object, KeyedQueue>()
+  private readonly _fallbackConversationQueue = new KeyedQueue()
   private _revision = 0
   private _peerRevision = 0
   private readonly _search = new SearchCacheState()
@@ -138,16 +154,23 @@ export class MessageStore {
   }
 
   async ingestRequest(session: PlatformSession, request: IMRequest): Promise<RequestIngestResult> {
-    const result = await this._tx(async (db) => {
+    const { result, peerChanged } = await this._tx(async (db) => {
       const now = new Date()
       const stored = await this._upsertRequest(db, session, request, now)
-      const conv = await this._upsertConversation(db, session, requestInboxConversation(), undefined, now)
-      const message = await this._ingestMessage(db, session, conv, requestInboxMessage(stored.request), {}, now, { epochs: this._epochs })
-      if (message.created && stored.request.state === 'pending') {
-        await db.set('mtproto_im_conversation', { id: conv.id }, { unreadCount: conv.unreadCount + 1, updatedAt: now })
-      }
-      return { ...stored, message }
-    }, 'request-ingest', true)
+      const inboxMessage = requestInboxMessage(stored.request)
+      const usersByPlatformId = await this._upsertUsers(db, session.platformId, messageUserInputs(inboxMessage), now)
+      const prepared = await this._prepareConversation(db, session, requestInboxConversation(), undefined, now, false)
+      const message = await this._ingestMessage(db, session, prepared.row, inboxMessage, {}, now, { epochs: this._epochs }, undefined, usersByPlatformId)
+      await this._flushConversation(db, prepared, message.created && stored.request.state === 'pending'
+        ? { unreadCount: prepared.row.unreadCount + 1, updatedAt: now }
+        : undefined)
+      return { result: { ...stored, message }, peerChanged: prepared.peerChanged }
+    }, {
+      operation: 'request-ingest',
+      invalidatesHistory: true,
+      conversationKey: conversationQueueKey(session.platformSessionId, REQUEST_INBOX_CONVERSATION_ID),
+    })
+    if (peerChanged) this._peerRevision++
     this._search.invalidate(REQUEST_INBOX_CONVERSATION_ID)
     return result
   }
@@ -163,12 +186,20 @@ export class MessageStore {
   async ingestMany(session: PlatformSession, conversation: IMConversation, sources: readonly IMMessage[], options: IngestOptions = {}): Promise<IngestResult[]> {
     assertSameConversation(conversation.id, sources)
     if (!sources.length) return []
-    const results = await this._tx(async (db) => {
+    const { results, peerChanged } = await this._tx(async (db) => {
       const now = new Date()
       const cache: ProjectionAllocationCache = { epochs: this._epochs }
-      const conv = await this._upsertConversation(db, session, conversation, undefined, now)
+      const userInputs = [
+        ...(conversation.kind === 'direct' && conversation.id !== session.userId
+          ? [{ id: conversation.id, firstName: conversation.title, avatar: conversation.avatar, metadata: conversation.metadata }]
+          : []),
+        ...sources.flatMap(messageUserInputs),
+      ]
+      const usersByPlatformId = await this._upsertUsers(db, session.platformId, userInputs, now)
+      const prepared = await this._prepareConversation(db, session, conversation, undefined, now, false)
+      const conv = prepared.row
       const prefetch = options.allocation === 'history' && sources.length > 1
-        ? await this._prefetchHistoryIngest(db, session, conv, sources, now)
+        ? await this._prefetchHistoryIngest(db, session, conv, sources, usersByPlatformId)
         : undefined
       const [syncState] = options.incrementUnread || sources.some((s) => messageNativeSequence(s) !== undefined)
         ? await db.get('mtproto_conversation_sync_state', {
@@ -181,7 +212,7 @@ export class MessageStore {
       let anyCreated = false
       let latestPendingReadRow: IMMessageRow | undefined
       for (const source of sources) {
-        const ingested = await this._ingestMessage(db, session, conv, source, options, now, cache, prefetch)
+        const ingested = await this._ingestMessage(db, session, conv, source, options, now, cache, prefetch, usersByPlatformId)
         out.push(ingested)
         if (ingested.created) anyCreated = true
         const seq = parseBigIntSeq(source.nativeSequence ?? messageNativeSequence(source))
@@ -191,16 +222,23 @@ export class MessageStore {
         }
         if (options.incrementUnread && ingested.created && !source.outgoing && !source.recalled && !isServiceMessage(source) && !alreadyReadByPending) unreadDelta++
       }
-      if (latestPendingReadRow && conv.readInboxMaxMessageId === null) {
-        await db.set('mtproto_im_conversation', { id: conv.id }, { readInboxMaxMessageId: latestPendingReadRow.id })
-      }
+      const extraPatch: Partial<IMConversationRow> = {}
+      if (latestPendingReadRow && conv.readInboxMaxMessageId === null) extraPatch.readInboxMaxMessageId = latestPendingReadRow.id
       if (unreadDelta > 0 || (anyCreated && options.allocation !== 'history')) {
-        await db.set('mtproto_im_conversation', { id: conv.id }, {
-          ...(unreadDelta > 0 ? { unreadCount: conv.unreadCount + unreadDelta, unreadMark: false } : {}), updatedAt: now,
-        })
+        if (unreadDelta > 0) {
+          extraPatch.unreadCount = conv.unreadCount + unreadDelta
+          extraPatch.unreadMark = false
+        }
+        extraPatch.updatedAt = now
       }
-      return out
-    }, options.allocation === 'history' ? 'history-ingest' : 'ingest', true)
+      await this._flushConversation(db, prepared, Object.keys(extraPatch).length ? extraPatch : undefined)
+      return { results: out, peerChanged: prepared.peerChanged }
+    }, {
+      operation: options.allocation === 'history' ? 'history-ingest' : 'ingest',
+      invalidatesHistory: true,
+      conversationKey: conversationQueueKey(session.platformSessionId, conversation.id),
+    })
+    if (peerChanged) this._peerRevision++
     this._search.invalidate(conversation.id)
     return results
   }
@@ -208,34 +246,39 @@ export class MessageStore {
   async ingestDialogs(session: PlatformSession, dialogs: readonly IMDialog[]): Promise<void> {
     for (const d of dialogs) assertSameConversation(d.conversation.id, [d.lastMessage, d.readInboxMaxMessage])
     if (!dialogs.length) return
-    await this._tx(async (db) => {
-      const now = new Date()
-      const cache: ProjectionAllocationCache = { epochs: this._epochs }
-      const sid = session.platformSessionId
-      const existing = new Map((await db.get('mtproto_im_conversation', { platformSessionId: sid })).map((r) => [r.platformConversationId, r]))
-      await db.upsert('mtproto_im_conversation', dialogs.map((d) => conversationRowValues(sid, d.conversation, existing.get(d.conversation.id), d.unreadCount, now)), ['platformSessionId', 'platformConversationId'])
-      const rows = new Map((await db.get('mtproto_im_conversation', { platformSessionId: sid })).map((r) => [r.platformConversationId, r]))
-      for (const d of dialogs) {
-        const conv = rows.get(d.conversation.id)!
-        const latest = d.lastMessage ? (await this._ingestMessage(db, session, conv, d.lastMessage, {}, now, cache)).message : undefined
-        let boundaryId = conv.readInboxMaxMessageId ?? null
-        if (d.readInboxMaxMessage) {
-          boundaryId = d.readInboxMaxMessage.id === d.lastMessage?.id
-            ? latest?.id ?? boundaryId
-            : (await this._ingestMessage(db, session, conv, d.readInboxMaxMessage, { allocation: 'history' }, now, cache)).message.id
+    let anyPeerChanged = false
+    if (this._isSqlite()) {
+      anyPeerChanged = await this._tx(async (db) => {
+        const now = new Date()
+        const cache: ProjectionAllocationCache = { epochs: this._epochs }
+        let peerChanged = false
+        for (const dialog of dialogs) {
+          if (await this._ingestDialogInTx(db, session, dialog, now, cache)) peerChanged = true
         }
-        if ((conv.readInboxMaxMessageId ?? null) !== boundaryId) {
-          await db.set('mtproto_im_conversation', { id: conv.id }, { readInboxMaxMessageId: boundaryId })
-          conv.readInboxMaxMessageId = boundaryId
-        }
-      }
-    }, 'dialog-ingest', true)
+        return peerChanged
+      }, { operation: 'dialog-ingest', invalidatesHistory: true })
+    } else {
+      const results = await mapConcurrent(dialogs, DIALOG_INGEST_CONCURRENCY, (dialog) =>
+        this._tx(async (db) => {
+          const now = new Date()
+          const cache: ProjectionAllocationCache = { epochs: this._epochs }
+          return this._ingestDialogInTx(db, session, dialog, now, cache)
+        }, {
+          operation: 'dialog-ingest',
+          invalidatesHistory: true,
+          conversationKey: conversationQueueKey(session.platformSessionId, dialog.conversation.id),
+        }))
+      anyPeerChanged = results.some(Boolean)
+    }
+    if (anyPeerChanged) this._peerRevision++
     for (const d of dialogs) this._search.invalidate(d.conversation.id)
   }
 
   async deleteMessages(session: PlatformSession, conversation: IMConversation, platformMessageIds: readonly string[]): Promise<DeleteResult> {
-    const result = await this._tx(async (db) => {
-      const conv = await this._upsertConversation(db, session, conversation, undefined, new Date())
+    const { result, peerChanged } = await this._tx(async (db) => {
+      const now = new Date()
+      const prepared = await this._prepareConversation(db, session, conversation, undefined, now)
+      const conv = prepared.row
       const uniqueIds = [...new Set(platformMessageIds)]
       const aliases = uniqueIds.length
         ? await db.get('mtproto_im_message_alias', { platformSessionId: session.platformSessionId, conversationId: conv.id, platformMessageId: { $in: uniqueIds } }, ['messageId'])
@@ -246,25 +289,36 @@ export class MessageStore {
         const [message] = await db.get('mtproto_im_message', { id: messageId }, ['id', 'deleted'])
         if (!message) continue
         if (!message.deleted) {
-          await db.set('mtproto_im_message', { id: messageId }, { deleted: true, updatedAt: new Date() })
+          await db.set('mtproto_im_message', { id: messageId }, { deleted: true, updatedAt: now })
           await db.remove('mtproto_message_mention', { messageId })
           deletedIds.push(messageId)
         }
         tlMessageIds.push(...(await db.select('mtproto_tl_message_part', { messageId }).orderBy('ordinal').execute()).map((p) => p.tlMessageId))
       }
-      return { changed: deletedIds.length > 0, messageIds: deletedIds, tlMessageIds }
-    }, 'message-delete', true)
+      await this._flushConversation(db, prepared)
+      return { result: { changed: deletedIds.length > 0, messageIds: deletedIds, tlMessageIds }, peerChanged: prepared.peerChanged }
+    }, {
+      operation: 'message-delete',
+      invalidatesHistory: true,
+      conversationKey: conversationQueueKey(session.platformSessionId, conversation.id),
+    })
+    if (peerChanged) this._peerRevision++
     this._search.invalidate(conversation.id)
     return result
   }
 
-  setReactions(session: PlatformSession, conversation: IMConversation, target: IMMessageTarget, context: IMReactionContext): Promise<ReactionResult | undefined> {
-    return this._tx(async (db) => {
-      const conv = await this._upsertConversation(db, session, conversation, undefined, new Date())
+  async setReactions(session: PlatformSession, conversation: IMConversation, target: IMMessageTarget, context: IMReactionContext): Promise<ReactionResult | undefined> {
+    const { result, peerChanged } = await this._tx(async (db) => {
+      const now = new Date()
+      const prepared = await this._prepareConversation(db, session, conversation, undefined, now)
+      const conv = prepared.row
       const row = await this._findLiveByAlias(session.platformSessionId, conv.id, target.targetId, db)
-      if (!row) return
+      if (!row) {
+        await this._flushConversation(db, prepared)
+        return { result: undefined, peerChanged: prepared.peerChanged }
+      }
       const before = await db.select('mtproto_im_message_reaction', { messageId: row.id }).orderBy('nativeReactionKey').execute()
-      await this._replaceReactions(db, row.id, context, new Date())
+      await this._replaceReactions(db, row.id, context, now)
       const [after, parts] = await Promise.all([
         db.select('mtproto_im_message_reaction', { messageId: row.id }).orderBy('nativeReactionKey').execute(),
         db.select('mtproto_tl_message_part', { messageId: row.id }).orderBy('ordinal').execute(),
@@ -272,12 +326,22 @@ export class MessageStore {
       const [message] = await this._hydrateProjected([{ ...row, reactionMaxSelected: context.maxSelected }], {
         knownConversationIds: new Map([[conv.id, conv.platformConversationId]]), includeProjection: false, database: db,
       })
+      await this._flushConversation(db, prepared)
       return {
-        changed: !jsonEquals(before.map(reactionComparable), after.map(reactionComparable)),
-        message: message!,
-        tlMessageIds: parts.map((p) => p.tlMessageId),
+        result: {
+          changed: !jsonEquals(before.map(reactionComparable), after.map(reactionComparable)),
+          message: message!,
+          tlMessageIds: parts.map((p) => p.tlMessageId),
+        },
+        peerChanged: prepared.peerChanged,
       }
-    }, 'message-reactions', true)
+    }, {
+      operation: 'message-reactions',
+      invalidatesHistory: true,
+      conversationKey: conversationQueueKey(session.platformSessionId, conversation.id),
+    })
+    if (peerChanged) this._peerRevision++
+    return result
   }
 
   markRead(
@@ -370,6 +434,9 @@ export class MessageStore {
         const partByMsg = new Map(candidateParts.map((p) => [p.messageId, p]))
         unreadCount = candidates.filter((c) => compareMessageOrder(c, partByMsg.get(c.id), boundary, boundaryPrimary) > 0).length
       }
+      const cleared = options.clearMentions
+        ? await this._markMentionsRead(sid, conv.id, options.markAll ? {} : { tlMessageId: { $lte: tlMessageId } }, db, now)
+        : []
       const nextUnreadMark = options.clearUnreadMark ? false : conv.unreadMark
       await db.set('mtproto_im_conversation', { id: conv.id }, {
         unreadCount,
@@ -377,9 +444,6 @@ export class MessageStore {
         readInboxMaxMessageId: nextBoundaryId,
         updatedAt: now,
       })
-      const cleared = options.clearMentions
-        ? await this._markMentionsRead(sid, conv.id, options.markAll ? {} : { tlMessageId: { $lte: tlMessageId } }, db, now)
-        : []
       const [hydrated] = await this._hydrateProjected([boundary], {
         knownConversationIds: new Map([[conv.id, conv.platformConversationId]]), includeProjection: false, database: db,
       })
@@ -391,7 +455,7 @@ export class MessageStore {
         ...(options.readRevision !== undefined ? { readRevision: options.readRevision } : {}),
         ...(cleared.length ? { clearedMentionTlIds: cleared } : {}),
       }
-    })
+    }, { operation: 'mark-read', conversationKey: conversationQueueKey(session.platformSessionId, conversationId) })
   }
 
   async setUnreadMark(platformSessionId: string, conversationId: string, unreadMark: boolean): Promise<boolean> {
@@ -401,7 +465,7 @@ export class MessageStore {
       if ((conv.unreadMark === true) === unreadMark) return false
       await db.set('mtproto_im_conversation', { id: conv.id }, { unreadMark, updatedAt: new Date() })
       return true
-    }, 'unread-mark')
+    }, { operation: 'unread-mark', conversationKey: conversationQueueKey(platformSessionId, conversationId) })
   }
 
   async getUnreadMark(platformSessionId: string, conversationId: string): Promise<boolean> {
@@ -432,7 +496,7 @@ export class MessageStore {
       await db.set('mtproto_im_conversation', { id: conv.id }, {
         unreadCount: Math.max(0, Math.trunc(unreadCount)), updatedAt: new Date(),
       })
-    }, 'conversation-unread-set')
+    }, { operation: 'conversation-unread-set', conversationKey: conversationQueueKey(platformSessionId, conversationId) })
   }
 
   async findLatestProjected(sessionId: string, conversationId: string): Promise<ProjectedMessage | undefined> {
@@ -457,16 +521,28 @@ export class MessageStore {
     return picked ? this._hydrateOneProjected(alive.get(picked.messageId), cid, conversationId) : undefined
   }
 
-  upsertConversation(session: PlatformSession, conversation: IMConversation, unreadCount?: number): Promise<IMConversationRow> {
-    return this._tx((db) => this._upsertConversation(db, session, conversation, unreadCount, new Date()))
+  async upsertConversation(session: PlatformSession, conversation: IMConversation, unreadCount?: number): Promise<IMConversationRow> {
+    const { row, peerChanged } = await this._tx(async (db) => {
+      const prepared = await this._prepareConversation(db, session, conversation, unreadCount, new Date())
+      return { row: await this._flushConversation(db, prepared), peerChanged: prepared.peerChanged }
+    }, { operation: 'conversation-upsert', conversationKey: conversationQueueKey(session.platformSessionId, conversation.id) })
+    if (peerChanged) this._peerRevision++
+    return row
   }
 
   async incrementConversationUnread(session: PlatformSession, conversation: IMConversation, amount = 1): Promise<void> {
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new RangeError('amount must be a positive integer')
-    await this._tx(async (db) => {
-      const row = await this._upsertConversation(db, session, conversation, undefined, new Date())
-      await db.set('mtproto_im_conversation', { id: row.id }, { unreadCount: row.unreadCount + amount, updatedAt: new Date() })
-    }, 'conversation-unread', true)
+    const peerChanged = await this._tx(async (db) => {
+      const now = new Date()
+      const prepared = await this._prepareConversation(db, session, conversation, undefined, now)
+      await this._flushConversation(db, prepared, { unreadCount: prepared.row.unreadCount + amount, updatedAt: now })
+      return prepared.peerChanged
+    }, {
+      operation: 'conversation-unread',
+      invalidatesHistory: true,
+      conversationKey: conversationQueueKey(session.platformSessionId, conversation.id),
+    })
+    if (peerChanged) this._peerRevision++
   }
 
   async listDialogs(platformSessionId: string, query: { limit?: number, afterConversationId?: string } = {}): Promise<IMDialog[]> {
@@ -738,7 +814,7 @@ export class MessageStore {
         messageId: part.messageId, platformSessionId: sessionId, conversationId: cid, tlMessageId, unread: unreadIfNew, updatedAt: new Date(),
       })
       return unreadIfNew
-    }, 'mention-state')
+    }, { operation: 'mention-state', conversationKey: conversationQueueKey(sessionId, conversationId) })
   }
 
   async countUnreadMentions(sessionId: string, conversationId: string): Promise<number> {
@@ -783,14 +859,14 @@ export class MessageStore {
     return this._tx(async (db) => {
       const cid = await this._conversationId(sessionId, conversationId, db)
       return cid === undefined ? [] : this._markMentionsRead(sessionId, cid, { tlMessageId: { $in: unique } }, db)
-    }, 'mention-content-read')
+    }, { operation: 'mention-content-read', conversationKey: conversationQueueKey(sessionId, conversationId) })
   }
 
   markMentionsRead(sessionId: string, conversationId: string): Promise<number[]> {
     return this._tx(async (db) => {
       const cid = await this._conversationId(sessionId, conversationId, db)
       return cid === undefined ? [] : this._markMentionsRead(sessionId, cid, {}, db)
-    }, 'mention-read')
+    }, { operation: 'mention-read', conversationKey: conversationQueueKey(sessionId, conversationId) })
   }
 
   async getOldestTlMessageId(sessionId: string, conversationId: string): Promise<number | undefined> {
@@ -848,13 +924,13 @@ export class MessageStore {
         await this._updateStore.claim(eventKey, claimedAt)
         return { ...existing, claimedAt }
       }
-      const allocated = await this._database.withTransaction((db) =>
-        this._bumpUpdateState(db, platformSessionId, ptsCount, date, { advanceSeq: true, clampDate: true, channelId }))
+      const allocated = await this._runTransactionWithRetry((db) =>
+        this._bumpUpdateState(db, platformSessionId, ptsCount, date, { advanceSeq: true, clampDate: true, channelId }), 'prepare-update-delivery')
       return this._updateStore.create({
         eventKey, platformSessionId, scope: updateScope(channelId), pts: allocated.state.pts, ptsCount,
         seq: allocated.seq, date: allocated.date, published: false, claimedAt, payload: null,
       })
-    })
+    }, { operation: 'prepare-update-delivery' })
   }
 
   listConversationUnreads(platformSessionId: string): Promise<Array<{ platformConversationId: string, unreadCount: number }>> {
@@ -875,11 +951,24 @@ export class MessageStore {
     return this._tx((db) => allocateIds(db, scope, count))
   }
 
-  private _tx<T>(fn: (db: Database) => Promise<T>, operation = 'write', invalidatesHistory = false): Promise<T> {
-    return this._write(() => this._database.withTransaction(fn).catch((error) => {
-      this._epochs.clear()
-      throw error
-    }), operation, invalidatesHistory)
+  private _tx<T>(fn: (db: Database) => Promise<T>, options?: string | TxOptions, invalidatesHistory = false): Promise<T> {
+    const resolved: TxOptions = typeof options === 'string'
+      ? { operation: options, invalidatesHistory }
+      : { operation: options?.operation ?? 'write', invalidatesHistory: options?.invalidatesHistory ?? invalidatesHistory, conversationKey: options?.conversationKey }
+    return this._write(() => this._runTransactionWithRetry(fn, resolved.operation ?? 'write'), resolved)
+  }
+
+  private async _runTransactionWithRetry<T>(fn: (db: Database) => Promise<T>, operation: string): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this._database.withTransaction(fn)
+      } catch (error) {
+        this._epochs.clear()
+        if (attempt >= MAX_TX_RETRY_ATTEMPTS || !isRetryableTransactionError(error)) throw error
+        this._onTrace?.('message store transaction retry operation=%s attempt=%d error=%s', operation, attempt, formatError(error))
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)))
+      }
+    }
   }
 
   private _conversationRow(sessionId: string, conversationId: string, db: Database = this._database): Promise<IMConversationRow | undefined> {
@@ -919,12 +1008,39 @@ export class MessageStore {
     return { rows, known: new Map([[cid, conversationId]]) }
   }
 
+  private async _ingestDialogInTx(
+    db: Database, session: PlatformSession, dialog: IMDialog, now: Date, cache: ProjectionAllocationCache,
+  ): Promise<boolean> {
+    const messageUsers = [dialog.lastMessage, dialog.readInboxMaxMessage].flatMap((m) => m ? messageUserInputs(m) : [])
+    const usersByPlatformId = messageUsers.length
+      ? await this._upsertUsers(db, session.platformId, messageUsers, now)
+      : undefined
+    const prepared = await this._prepareConversation(db, session, dialog.conversation, dialog.unreadCount, now, false)
+    const conv = prepared.row
+    const latestResult = dialog.lastMessage
+      ? await this._ingestMessage(db, session, conv, dialog.lastMessage, {}, now, cache, undefined, usersByPlatformId)
+      : undefined
+    let boundaryId = conv.readInboxMaxMessageId ?? null
+    if (dialog.readInboxMaxMessage) {
+      boundaryId = dialog.readInboxMaxMessage.id === dialog.lastMessage?.id
+        ? latestResult?.message.id ?? boundaryId
+        : (await this._ingestMessage(db, session, conv, dialog.readInboxMaxMessage, { allocation: 'history' }, now, cache, undefined, usersByPlatformId)).message.id
+    }
+    const extraPatch: Partial<IMConversationRow> = {}
+    if ((conv.readInboxMaxMessageId ?? null) !== boundaryId) extraPatch.readInboxMaxMessageId = boundaryId
+    if (latestResult?.created) extraPatch.updatedAt = now
+    await this._flushConversation(db, prepared, Object.keys(extraPatch).length ? extraPatch : undefined)
+    return prepared.peerChanged
+  }
+
   private async _ingestMessage(
     db: Database, session: PlatformSession, conv: IMConversationRow, source: IMMessage,
     options: IngestOptions, now: Date, cache: ProjectionAllocationCache, prefetch?: HistoryIngestPrefetch,
+    prefetchedUsers?: ReadonlyMap<string, IMUserRow>,
   ): Promise<IngestResult> {
     const sid = session.platformSessionId
     const senderRow = prefetch?.usersByPlatformId.get(source.senderId)
+      ?? prefetchedUsers?.get(source.senderId)
       ?? (await this._upsertUsers(db, session.platformId, messageUserInputs(source), now)).get(source.senderId)!
     const sourceIds = [...new Set([source.id, ...(source.sourceIds ?? [])])]
     const existingAlias = prefetch
@@ -1047,8 +1163,10 @@ export class MessageStore {
     return { request: canonical, created: !existing, changed, previous }
   }
 
-  private async _prefetchHistoryIngest(db: Database, session: PlatformSession, conv: IMConversationRow, sources: readonly IMMessage[], now: Date): Promise<HistoryIngestPrefetch> {
-    const usersByPlatformId = await this._upsertUsers(db, session.platformId, sources.flatMap(messageUserInputs), now)
+  private async _prefetchHistoryIngest(
+    db: Database, session: PlatformSession, conv: IMConversationRow, sources: readonly IMMessage[],
+    usersByPlatformId: Map<string, IMUserRow>,
+  ): Promise<HistoryIngestPrefetch> {
     const sourceIds = [...new Set(sources.flatMap((s) => [s.id, ...(s.sourceIds ?? [])]))]
     const aliases = await db.get('mtproto_im_message_alias', { platformSessionId: session.platformSessionId, conversationId: conv.id, platformMessageId: { $in: sourceIds } })
     const aliasesByPlatformId = new Map(aliases.map((a) => [a.platformMessageId, a]))
@@ -1069,46 +1187,49 @@ export class MessageStore {
   }
 
   private async _upsertUsers(db: Database, platformId: string, users: readonly IMUser[], now: Date): Promise<Map<string, IMUserRow>> {
-    const ids = [...new Set(users.map((u) => u.id))]
+    const ids = [...new Set(users.map((u) => u.id))].sort()
     if (!ids.length) return new Map()
     const existingRows = await db.get('mtproto_im_user', { platformId, platformUserId: { $in: ids } })
     const existingById = new Map(existingRows.map((r) => [r.platformUserId, r]))
     const merged = new Map(existingRows.map((r) => [r.platformUserId, toUser(r)]))
     for (const input of users) merged.set(input.id, mergePlatformUser(merged.get(input.id), input))
-    const payload = ids.map((id) => {
+    const result = new Map<string, IMUserRow>()
+    const changedPayload: Array<Omit<IMUserRow, 'id'>> = []
+    const missing: string[] = []
+    for (const id of ids) {
       const u = merged.get(id)!
-      return {
+      const values: Omit<IMUserRow, 'id'> = {
         platformId, platformUserId: u.id, firstName: u.firstName, lastName: u.lastName ?? null,
         username: u.username ?? null, avatar: (u.avatar ?? null) as unknown as JsonValue | null, metadata: u.metadata ?? {}, updatedAt: now,
       }
-    })
-    if (ids.length === 1) {
-      const values = payload[0]!
-      const existing = existingById.get(ids[0]!)
-      if (!existing) return new Map([[ids[0]!, await db.create('mtproto_im_user', values)]])
-      const unchanged = existing.firstName === values.firstName && existing.lastName === values.lastName
-        && existing.username === values.username && jsonEquals(existing.avatar, values.avatar)
-        && jsonEquals(existing.metadata, values.metadata)
-      if (unchanged) return new Map([[ids[0]!, existing]])
+      const existing = existingById.get(id)
+      if (existing && userRowUnchanged(existing, values)) {
+        result.set(id, existing)
+        continue
+      }
+      changedPayload.push(values)
+      if (existing) result.set(id, { ...existing, ...values })
+      else missing.push(id)
+    }
+    if (!changedPayload.length) return result
+    if (changedPayload.length === 1 && !missing.length) {
+      const values = changedPayload[0]!
+      const existing = existingById.get(values.platformUserId)!
       await db.set('mtproto_im_user', { id: existing.id }, values)
-      return new Map([[ids[0]!, { ...existing, ...values }]])
+      return result
     }
-    await db.upsert('mtproto_im_user', payload, ['platformId', 'platformUserId'])
-    const result = new Map<string, IMUserRow>()
-    const missing: string[] = []
-    for (const values of payload) {
-      const existing = existingById.get(values.platformUserId)
-      if (existing) result.set(values.platformUserId, { ...existing, ...values })
-      else missing.push(values.platformUserId)
-    }
+    await db.upsert('mtproto_im_user', changedPayload, ['platformId', 'platformUserId'])
     if (missing.length) {
       for (const row of await db.get('mtproto_im_user', { platformId, platformUserId: { $in: missing } })) result.set(row.platformUserId, row)
     }
     return result
   }
 
-  private async _upsertConversation(db: Database, session: PlatformSession, conversation: IMConversation, unreadCount: number | undefined, now: Date): Promise<IMConversationRow> {
-    if (conversation.kind === 'direct' && conversation.id !== session.userId) {
+  private async _prepareConversation(
+    db: Database, session: PlatformSession, conversation: IMConversation,
+    unreadCount: number | undefined, now: Date, upsertDirectUser = true,
+  ): Promise<PreparedConversation> {
+    if (upsertDirectUser && conversation.kind === 'direct' && conversation.id !== session.userId) {
       await this._upsertUsers(db, session.platformId, [{ id: conversation.id, firstName: conversation.title, avatar: conversation.avatar, metadata: conversation.metadata }], now)
     }
     const existing = await this._conversationRow(session.platformSessionId, conversation.id, db)
@@ -1119,12 +1240,20 @@ export class MessageStore {
       || !jsonEquals(existing.selfPermissions, values.selfPermissions) || !jsonEquals(existing.avatar, values.avatar)
       || !jsonEquals(existing.metadata, values.metadata)
     const changed = peerChanged || values.unreadCount !== existing.unreadCount
-    const row = existing
-      ? changed ? { ...existing, ...values } : existing
-      : await db.create('mtproto_im_conversation', { ...values, readInboxMaxMessageId: null })
-    if (existing && changed) await db.set('mtproto_im_conversation', { id: existing.id }, values)
-    if (peerChanged) this._peerRevision++
-    return row
+    if (!existing) {
+      const row = await db.create('mtproto_im_conversation', { ...values, readInboxMaxMessageId: null })
+      return { row, peerChanged: true }
+    }
+    return { row: existing, pendingValues: changed ? values : undefined, peerChanged }
+  }
+
+  private async _flushConversation(
+    db: Database, prepared: PreparedConversation, extraPatch?: Partial<IMConversationRow>,
+  ): Promise<IMConversationRow> {
+    if (!prepared.pendingValues && !extraPatch) return prepared.row
+    const patch = { ...prepared.pendingValues, ...extraPatch }
+    await db.set('mtproto_im_conversation', { id: prepared.row.id }, patch)
+    return { ...prepared.row, ...patch }
   }
 
   private async _markMentionsRead(sessionId: string, conversationId: number, filter: { tlMessageId?: { $lte: number } | { $in: number[] } }, db: Database, now = new Date()): Promise<number[]> {
@@ -1243,36 +1372,84 @@ export class MessageStore {
     return { state: channel, seq: account.seq, date: deliveryDate }
   }
 
-  private async _write<T>(callback: () => Promise<T>, operation = 'write', invalidatesHistory = false): Promise<T> {
+  private _isSqlite(): boolean {
+    return getDatabaseDriver(this._database)?.constructor?.name === 'sqlite'
+  }
+
+  private _conversationQueue(): KeyedQueue {
+    const driver = getDatabaseDriver(this._database)
+    if (!driver) return this._fallbackConversationQueue
+    let queue = MessageStore._conversationWriteQueues.get(driver)
+    if (!queue) MessageStore._conversationWriteQueues.set(driver, queue = new KeyedQueue())
+    return queue
+  }
+
+  private async _write<T>(callback: () => Promise<T>, options: TxOptions = {}): Promise<T> {
+    const operation = options.operation ?? 'write'
+    const invalidatesHistory = options.invalidatesHistory ?? false
     const driver = getDatabaseDriver(this._database)
     const lockKey = driver?.constructor?.name === 'sqlite' ? driver : undefined
-    let queueWaitMs = 0
-    let release: (() => void) | undefined
-    let tail: Promise<void> | undefined
+    const runBody = async (queueWaitMs: number): Promise<T> => {
+      const executeAt = performance.now()
+      try {
+        const result = await callback()
+        if (invalidatesHistory) this._revision++
+        return result
+      } finally {
+        const executeMs = performance.now() - executeAt
+        if (operation === 'history-ingest' || queueWaitMs >= 25 || executeMs >= 50) {
+          this._onTrace?.('message store write profile operation=%s queueWaitMs=%d executeMs=%d', operation, profileMs(queueWaitMs), profileMs(executeMs))
+        }
+      }
+    }
     if (lockKey) {
       const queuedAt = performance.now()
       const previous = MessageStore._sqliteWriteTails.get(lockKey) ?? Promise.resolve()
-      tail = new Promise<void>((resolve) => { release = resolve })
+      let release!: () => void
+      const tail = new Promise<void>((resolve) => { release = resolve })
       MessageStore._sqliteWriteTails.set(lockKey, tail)
       if (operation === 'history-ingest') this._onTrace?.('message store write profile operation=%s stage=queued', operation)
       await previous.catch(() => {})
-      queueWaitMs = performance.now() - queuedAt
+      const queueWaitMs = performance.now() - queuedAt
       if (operation === 'history-ingest') this._onTrace?.('message store write profile operation=%s stage=acquired queueWaitMs=%d', operation, profileMs(queueWaitMs))
-    }
-    const executeAt = performance.now()
-    try {
-      const result = await callback()
-      if (invalidatesHistory) this._revision++
-      return result
-    } finally {
-      release?.()
-      if (lockKey && MessageStore._sqliteWriteTails.get(lockKey) === tail) MessageStore._sqliteWriteTails.delete(lockKey)
-      const executeMs = performance.now() - executeAt
-      if (operation === 'history-ingest' || queueWaitMs >= 25 || executeMs >= 50) {
-        this._onTrace?.('message store write profile operation=%s queueWaitMs=%d executeMs=%d', operation, profileMs(queueWaitMs), profileMs(executeMs))
+      try {
+        return await runBody(queueWaitMs)
+      } finally {
+        release()
+        if (MessageStore._sqliteWriteTails.get(lockKey) === tail) MessageStore._sqliteWriteTails.delete(lockKey)
       }
     }
+    if (options.conversationKey) {
+      const queuedAt = performance.now()
+      return this._conversationQueue().run(options.conversationKey, () => runBody(performance.now() - queuedAt))
+    }
+    return runBody(0)
   }
+}
+
+function userRowUnchanged(existing: IMUserRow, values: Omit<IMUserRow, 'id'>): boolean {
+  return existing.firstName === values.firstName && existing.lastName === values.lastName
+    && existing.username === values.username && jsonEquals(existing.avatar, values.avatar)
+    && jsonEquals(existing.metadata, values.metadata)
+}
+
+function conversationQueueKey(platformSessionId: string, conversationId: string): string {
+  return `${platformSessionId}\0${conversationId}`
+}
+
+export function isRetryableTransactionError(error: unknown): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const candidate = current as { code?: unknown, message?: unknown, cause?: unknown }
+    if (candidate.code === '40P01' || candidate.code === '40001' || candidate.code === '23505') return true
+    if (typeof candidate.message === 'string' && /\bdeadlock detected\b/i.test(candidate.message)) return true
+    current = candidate.cause
+  }
+  return false
+}
+
+function retryDelayMs(attempt: number): number {
+  return Math.min(100, 10 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 15)
 }
 
 function assertSameConversation(conversationId: string, messages: readonly (IMMessage | undefined)[]): void {

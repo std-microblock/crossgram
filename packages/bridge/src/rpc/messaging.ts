@@ -26,7 +26,7 @@ import { getContacts, hasSelfMemberPermission } from './peers.js'
 import { scheduleTextMessage } from './scheduled.js'
 import {
   isNewMessageUpdate, newMessageUpdate, normalizeUsername, plainUsernameMentions, pushTo, recentPromise,
-  replyTopMessageId, uniqueById, type MessageRef, type RpcState, type SpeechTranscriber,
+  replyTopMessageId, uniqueById, type DispatchedSendResult, type MessageRef, type RpcState, type SpeechTranscriber,
 } from './state.js'
 
 export class MessageActionUnavailableError extends Error {
@@ -115,21 +115,43 @@ function sendCachedWithDraft(
   })
 }
 
-async function publishAndReceive(
-  state: RpcState, peerId: string, source: IMMessage, input: IMMessageInput,
-  opts: { excludeConnection?: ServerConnection, randomIds?: readonly Long[], replyToTopId?: number, systemPeer?: SystemPeerResolution, uploads?: UploadedFile[] } = {},
-) {
+async function finalizeDispatchedSend(
+  state: RpcState,
+  dispatched: DispatchedSendResult,
+  randomIds: readonly Long[],
+  excludeConnection?: ServerConnection,
+  options: { resolveDisplayParent?: boolean, requireNewMessageUpdate?: boolean } = {},
+): Promise<{ updates: tl.TypeUpdates, publishMs: number, cleanupMs: number, fallbackMs?: number }> {
+  const { peerId, source, input, topId, systemPeer, uploads } = dispatched
   const publishAt = performance.now()
   const published = await state.withSendEchoes([source], () =>
-    state.publishLocalMessage(peerId, source, opts.excludeConnection, opts.randomIds, opts.replyToTopId))
+    state.publishLocalMessage(peerId, source, excludeConnection, randomIds, topId))
   const publishMs = performance.now() - publishAt
   const cleanupAt = performance.now()
   try {
-    if (opts.systemPeer) await opts.systemPeer.provider.receive?.(state.session, opts.systemPeer.peer, source, state.systemPeers!, input)
+    if (systemPeer && !dispatched.systemPeerReceived) {
+      await systemPeer.provider.receive?.(state.session, systemPeer.peer, source, state.systemPeers!, input)
+      dispatched.systemPeerReceived = true
+    }
   } finally {
-    if (opts.uploads?.length) await Promise.all(opts.uploads.map((u) => state.uploads!.complete(u)))
+    if (uploads.length) {
+      const toComplete = uploads.splice(0, uploads.length)
+      await Promise.all(toComplete.map((u) => state.uploads!.complete(u)))
+    }
   }
-  return { published, publishMs, cleanupMs: performance.now() - cleanupAt }
+  const cleanupMs = performance.now() - cleanupAt
+  if (published) {
+    if (options.requireNewMessageUpdate && !published.updates.some(isNewMessageUpdate)) {
+      throw new RpcError(500, 'MESSAGE_UPDATE_NOT_FOUND')
+    }
+    return { updates: state.withMessageIds(published, randomIds, topId), publishMs, cleanupMs }
+  }
+  const fallbackAt = performance.now()
+  const updates = await state.ingestPartsToUpdates(peerId, [source], {
+    randomIds, replyToTopId: topId, includePeerUser: true,
+    resolveDisplayParent: options.resolveDisplayParent, date: source.timestamp,
+  })
+  return { updates, publishMs, cleanupMs, fallbackMs: performance.now() - fallbackAt }
 }
 
 async function requireVisibleMessage(state: RpcState, peerId: string, tlId: number): Promise<ProjectedMessage> {
@@ -151,16 +173,27 @@ async function tryRefreshReaction<T>(
   }
 }
 
-export const sendMessage = (state: RpcState, req: tl.messages.RawSendMessageRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> =>
-  sendCachedWithDraft(state, state.sentByRandomId, req.randomId.toString(), req.peer, req.replyTo, req.clearDraft, () => sendMessageNow(state, req, excludeConnection))
+export const sendMessage = (state: RpcState, req: tl.messages.RawSendMessageRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> => {
+  const key = state.randomIdKey(req.randomId.toString())
+  return sendCachedWithDraft(state, state.sentByRandomId, key, req.peer, req.replyTo, req.clearDraft, () => sendMessageNow(state, req, excludeConnection))
+}
 
 export async function sendMessageNow(state: RpcState, req: tl.messages.RawSendMessageRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> {
+  const dispatchKey = state.randomIdKey(`msg:${req.randomId.toString()}`)
+  const existing = state.index.dispatchedSends.get(dispatchKey)
+  if (existing) {
+    await state.hydratePeers()
+    return (await finalizeDispatchedSend(state, existing, [req.randomId], excludeConnection, {
+      resolveDisplayParent: !req.richMessage,
+      requireNewMessageUpdate: !req.richMessage,
+    })).updates
+  }
   if (req.richMessage) {
     if (req.scheduleDate !== undefined) throw new RpcError(400, 'SCHEDULED_MESSAGES_UNAVAILABLE')
     const uploads: UploadedFile[] = []
     const content = await richMessageContent(state, req.richMessage, uploads, req.message, req.entities)
     if (!content) throw new RpcError(400, 'MESSAGE_EMPTY')
-    return sendRichContent(state, req.peer, content, uploads, [req.randomId], req.replyTo, excludeConnection)
+    return sendRichContent(state, req.peer, content, uploads, [req.randomId], req.replyTo, excludeConnection, dispatchKey)
   }
   if (!req.message.length) throw new RpcError(400, 'MESSAGE_EMPTY')
   if (Array.from(req.message).length > state.platform.capabilities.send.maxTextLength) throw new RpcError(400, 'MESSAGE_TOO_LONG')
@@ -179,25 +212,37 @@ export async function sendMessageNow(state: RpcState, req: tl.messages.RawSendMe
     : await sendToPlatform(() => state.platform.sendMessage(state.session, { id: peerId }, { ...input, ...(replyTarget?.nativeSequence ? { replyToNativeSequence: replyTarget.nativeSequence } : {}) }))
   const source: IMMessage = { ...sent, conversationId: peerId, outgoing: true, replyToId: sent.replyToId ?? replyToId }
   const topId = replyTopMessageId(req.replyTo)
-  const { published } = await publishAndReceive(state, peerId, source, input, { excludeConnection, randomIds: [req.randomId], replyToTopId: topId, systemPeer })
-  if (published) {
-    if (!published.updates.some(isNewMessageUpdate)) throw new RpcError(500, 'MESSAGE_UPDATE_NOT_FOUND')
-    return state.withMessageIds(published, [req.randomId], topId)
-  }
-  return state.ingestPartsToUpdates(peerId, [source], { randomIds: [req.randomId], replyToTopId: topId, includePeerUser: true, resolveDisplayParent: true, date: source.timestamp })
+  const dispatched: DispatchedSendResult = { peerId, source, input, topId, systemPeer, uploads: [] }
+  state.index.dispatchedSends.set(dispatchKey, dispatched)
+  return (await finalizeDispatchedSend(state, dispatched, [req.randomId], excludeConnection, {
+    resolveDisplayParent: true,
+    requireNewMessageUpdate: true,
+  })).updates
 }
 
 export async function sendMedia(state: RpcState, req: tl.messages.RawSendMediaRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> {
   if (req.scheduleDate !== undefined) throw new RpcError(400, 'SCHEDULED_MESSAGES_UNAVAILABLE')
-  return sendCachedWithDraft(state, state.sentMediaByRandomId, req.randomId.toString(), req.peer, req.replyTo, req.clearDraft, async () => {
+  const cacheKey = state.randomIdKey(req.randomId.toString())
+  const dispatchKey = state.randomIdKey(`media:${req.randomId.toString()}`)
+  return sendCachedWithDraft(state, state.sentMediaByRandomId, cacheKey, req.peer, req.replyTo, req.clearDraft, async () => {
+    const existing = state.index.dispatchedSends.get(dispatchKey)
+    if (existing) {
+      await state.hydratePeers()
+      const { updates } = await finalizeDispatchedSend(state, existing, [req.randomId], excludeConnection)
+      if (existing.stickerRef) await state.stickers?.markUsedByRef(existing.stickerRef.providerId, existing.stickerRef.stickerId)
+      return updates
+    }
     const startedAt = performance.now()
     const resolved = await resolveSendMedia(state, req.media)
     const resolveMs = performance.now() - startedAt
     const parts: IMMessageInput['parts'] = req.message ? [state.inputTextPart(req.message, req.entities)] : []
     const sendAt = performance.now()
     parts.push('sticker' in resolved ? { type: 'sticker', sticker: resolved.sticker } : { type: 'media', media: resolved.media })
-    const updates = await sendRichContent(state, req.peer, { parts }, 'sticker' in resolved ? [] : [resolved.upload], [req.randomId], req.replyTo, excludeConnection)
-    if ('sticker' in resolved) await state.stickers?.markUsedByRef(resolved.providerId, resolved.stickerId)
+    const stickerRef = 'sticker' in resolved ? { providerId: resolved.providerId, stickerId: resolved.stickerId } : undefined
+    const updates = await sendRichContent(
+      state, req.peer, { parts }, 'sticker' in resolved ? [] : [resolved.upload], [req.randomId], req.replyTo, excludeConnection, dispatchKey, stickerRef,
+    )
+    if (stickerRef) await state.stickers?.markUsedByRef(stickerRef.providerId, stickerRef.stickerId)
     state.traceSlowMediaRpc('sendMedia', { resolveMs, sendMs: performance.now() - sendAt, totalMs: performance.now() - startedAt })
     return updates
   })
@@ -205,8 +250,15 @@ export async function sendMedia(state: RpcState, req: tl.messages.RawSendMediaRe
 
 export async function sendMultiMedia(state: RpcState, req: tl.messages.RawSendMultiMediaRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> {
   if (req.scheduleDate !== undefined) throw new RpcError(400, 'SCHEDULED_MESSAGES_UNAVAILABLE')
-  const key = req.multiMedia.map((i) => i.randomId.toString()).join(':')
-  return sendCachedWithDraft(state, state.sentMediaByRandomId, key, req.peer, req.replyTo, req.clearDraft, async () => {
+  const rawKey = req.multiMedia.map((i) => i.randomId.toString()).join(':')
+  const cacheKey = state.randomIdKey(rawKey)
+  const dispatchKey = state.randomIdKey(`multi:${rawKey}`)
+  return sendCachedWithDraft(state, state.sentMediaByRandomId, cacheKey, req.peer, req.replyTo, req.clearDraft, async () => {
+    const existing = state.index.dispatchedSends.get(dispatchKey)
+    if (existing) {
+      await state.hydratePeers()
+      return (await finalizeDispatchedSend(state, existing, req.multiMedia.map((i) => i.randomId), excludeConnection)).updates
+    }
     if (!req.multiMedia.length) throw new RpcError(400, 'MEDIA_EMPTY')
     const resolved = await Promise.all(req.multiMedia.map((i) => resolveSendMedia(state, i.media)))
     if (resolved.some((i) => 'sticker' in i)) throw new RpcError(400, 'MEDIA_INVALID')
@@ -224,7 +276,7 @@ export async function sendMultiMedia(state: RpcState, req: tl.messages.RawSendMu
       parts.push({ type: 'text', text: textParts.map((p) => p.text).join('\n'), entities: entities.length ? entities : undefined })
     }
     for (const item of mediaResolved) parts.push({ type: 'media', media: item.media })
-    return sendRichContent(state, req.peer, { parts }, mediaResolved.map((i) => i.upload), req.multiMedia.map((i) => i.randomId), req.replyTo, excludeConnection)
+    return sendRichContent(state, req.peer, { parts }, mediaResolved.map((i) => i.upload), req.multiMedia.map((i) => i.randomId), req.replyTo, excludeConnection, dispatchKey)
   })
 }
 
@@ -406,11 +458,49 @@ export async function forwardMessages(state: RpcState, req: tl.messages.RawForwa
   if (req.scheduleDate !== undefined) throw new RpcError(400, 'SCHEDULED_MESSAGES_UNAVAILABLE')
   if (req.id.length !== req.randomId.length) throw new RpcError(400, 'RANDOM_ID_INVALID')
   if (!req.randomId.length) return forwardMessagesNow(state, req, excludeConnection)
-  return recentPromise(state.forwardedByRandomId, req.randomId.map((id) => id.toString()).join(':'), () => forwardMessagesNow(state, req, excludeConnection))
+  const key = state.randomIdKey(req.randomId.map((id) => id.toString()).join(':'))
+  return recentPromise(state.forwardedByRandomId, key, () => forwardMessagesNow(state, req, excludeConnection, key))
 }
 
-async function forwardMessagesNow(state: RpcState, req: tl.messages.RawForwardMessagesRequest, excludeConnection?: ServerConnection): Promise<tl.TypeUpdates> {
+async function publishForwardedMessages(
+  state: RpcState, toId: string, forwarded: readonly IMMessage<any>[], randomIds: readonly Long[], excludeConnection?: ServerConnection,
+): Promise<tl.TypeUpdates> {
+  const payloads: tl.RawUpdates[] = []
+  const unIngested: IMMessage[] = []
+  await state.withSendEchoes(forwarded, async () => {
+    for (const output of forwarded) {
+      const source: IMMessage<any> = { ...output, conversationId: toId, outgoing: true }
+      const published = await state.publishLocalMessage(toId, source, excludeConnection)
+      if (published) payloads.push(published)
+      else unIngested.push(source)
+    }
+  })
+  if (unIngested.length) payloads.push(await state.ingestPartsToUpdates(toId, unIngested, { date: unixNow() }))
+  return state.confirmForwardRandomIds(payloads.length ? mergeForwardUpdates(payloads) : state.updates(state.conversation(toId), [], unixNow()), randomIds)
+}
+
+async function finalizeSystemForward(
+  state: RpcState, dispatched: DispatchedSendResult, randomIds: readonly Long[], excludeConnection?: ServerConnection,
+): Promise<tl.TypeUpdates> {
+  const { peerId, source, input, systemPeer } = dispatched
+  const published = await state.withSendEchoes([source], () => state.publishLocalMessage(peerId, source, excludeConnection))
+  if (systemPeer && !dispatched.systemPeerReceived) {
+    await systemPeer.provider.receive?.(state.session, systemPeer.peer, source, state.systemPeers!, input)
+    dispatched.systemPeerReceived = true
+  }
+  if (published) return state.confirmForwardRandomIds(published, randomIds)
+  if (systemPeer && !state.index.conversations.has(peerId)) state.index.conversations.set(peerId, systemPeer.peer.conversation)
+  return state.confirmForwardRandomIds(await state.ingestPartsToUpdates(peerId, [source], { date: source.timestamp }), randomIds)
+}
+
+async function forwardMessagesNow(state: RpcState, req: tl.messages.RawForwardMessagesRequest, excludeConnection?: ServerConnection, dispatchKey?: string): Promise<tl.TypeUpdates> {
   await state.hydratePeers()
+  if (dispatchKey) {
+    const existing = state.index.dispatchedForwards.get(dispatchKey)
+    if (existing) return publishForwardedMessages(state, existing.toId, existing.forwarded, req.randomId, excludeConnection)
+    const existingSystem = state.index.dispatchedSends.get(`fwd-sys:${dispatchKey}`)
+    if (existingSystem) return finalizeSystemForward(state, existingSystem, req.randomId, excludeConnection)
+  }
   const toId = state.resolveMessageTarget(req.toPeer, req.replyTo)
   state.assertWritableConversation(toId)
   let fromId = req.fromPeer._ === 'inputPeerEmpty' ? undefined : state.resolvePeer(req.fromPeer)
@@ -426,29 +516,19 @@ async function forwardMessagesNow(state: RpcState, req: tl.messages.RawForwardMe
   }
   if (!fromId) throw new RpcError(400, 'MSG_ID_INVALID')
   const systemPeer = await state.systemPeers?.resolve(state.session, toId)
-  if (systemPeer) return forwardToSystemPeer(state, systemPeer, selected, req.randomId, excludeConnection, Boolean(req.dropMediaCaptions))
+  if (systemPeer) return forwardToSystemPeer(state, systemPeer, selected, req.randomId, excludeConnection, Boolean(req.dropMediaCaptions), dispatchKey)
   const { sourceIds, sourceMessages, requiresCopy } = buildForwardTargets(selected, Boolean(req.dropMediaCaptions))
   let forwarded: IMMessage<any>[]
   try {
     forwarded = await actionsFor(state).forward({ id: fromId }, sourceIds, { id: toId }, { dropAuthor: requiresCopy ? true : req.dropAuthor, sourceMessages })
   } catch (error) { throwMessageAction(error, 'MESSAGE_FORWARD_FORBIDDEN') }
-  const payloads: tl.RawUpdates[] = []
-  const unIngested: IMMessage[] = []
-  await state.withSendEchoes(forwarded!, async () => {
-    for (const output of forwarded!) {
-      const source: IMMessage<any> = { ...output, conversationId: toId, outgoing: true }
-      const published = await state.publishLocalMessage(toId, source, excludeConnection)
-      if (published) payloads.push(published)
-      else unIngested.push(source)
-    }
-  })
-  if (unIngested.length) payloads.push(await state.ingestPartsToUpdates(toId, unIngested, { date: unixNow() }))
-  return state.confirmForwardRandomIds(payloads.length ? mergeForwardUpdates(payloads) : state.updates(state.conversation(toId), [], unixNow()), req.randomId)
+  if (dispatchKey) state.index.dispatchedForwards.set(dispatchKey, { toId, forwarded: forwarded! })
+  return publishForwardedMessages(state, toId, forwarded!, req.randomId, excludeConnection)
 }
 
 async function forwardToSystemPeer(
   state: RpcState, resolution: SystemPeerResolution, selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
-  randomIds: Long[], excludeConnection?: ServerConnection, dropMediaCaptions = false,
+  randomIds: Long[], excludeConnection?: ServerConnection, dropMediaCaptions = false, dispatchKey?: string,
 ): Promise<tl.TypeUpdates> {
   const parts: IMMessageInput['parts'] = []
   const textSources = new Set<string>()
@@ -468,10 +548,9 @@ async function forwardToSystemPeer(
   const input: IMMessageInput = { parts }
   const peerId = resolution.peer.id
   const source: IMMessage = { ...state.systemPeers!.makeOutgoing(state.session, resolution, input), conversationId: peerId, outgoing: true }
-  const { published } = await publishAndReceive(state, peerId, source, input, { excludeConnection, systemPeer: resolution })
-  if (published) return state.confirmForwardRandomIds(published, randomIds)
-  if (!state.index.conversations.has(peerId)) state.index.conversations.set(peerId, resolution.peer.conversation)
-  return state.confirmForwardRandomIds(await state.ingestPartsToUpdates(peerId, [source], { date: source.timestamp }), randomIds)
+  const dispatched: DispatchedSendResult = { peerId, source, input, systemPeer: resolution, uploads: [] }
+  if (dispatchKey) state.index.dispatchedSends.set(`fwd-sys:${dispatchKey}`, dispatched)
+  return finalizeSystemForward(state, dispatched, randomIds, excludeConnection)
 }
 
 export async function transcribeAudio(state: RpcState, req: tl.messages.RawTranscribeAudioRequest, transcribe?: SpeechTranscriber): Promise<tl.messages.RawTranscribedAudio> {
@@ -685,6 +764,7 @@ function assertSendableMedia(state: RpcState, media: readonly IMMediaInput[], st
 async function sendRichContent(
   state: RpcState, inputPeer: tl.TypeInputPeer, content: IMMessageInput, uploads: UploadedFile[],
   randomIds: Long[], replyTo?: tl.TypeInputReplyTo, excludeConnection?: ServerConnection,
+  dispatchKey?: string, stickerRef?: { providerId: string, stickerId: string },
 ): Promise<tl.TypeUpdates> {
   const startedAt = performance.now()
   const media = content.parts.flatMap((p) => p.type === 'media' ? [p.media] : [])
@@ -711,16 +791,14 @@ async function sendRichContent(
   const platformMs = performance.now() - platformAt
   const source: IMMessage = { ...sent, conversationId: peerId, outgoing: true }
   const topId = replyTopMessageId(replyTo)
-  const { published, publishMs, cleanupMs } = await publishAndReceive(state, peerId, source, resolvedContent, { excludeConnection, randomIds, replyToTopId: topId, systemPeer, uploads })
-  const fallbackAt = performance.now()
-  const result = published
-    ? state.withMessageIds(published, randomIds, topId)
-    : await state.ingestPartsToUpdates(peerId, [source], { randomIds, replyToTopId: topId, includePeerUser: true, date: source.timestamp })
+  const dispatched: DispatchedSendResult = { peerId, source, input: resolvedContent, topId, systemPeer, uploads, stickerRef }
+  if (dispatchKey) state.index.dispatchedSends.set(dispatchKey, dispatched)
+  const { updates, publishMs, cleanupMs, fallbackMs } = await finalizeDispatchedSend(state, dispatched, randomIds, excludeConnection)
   state.traceSlowMediaRpc('sendRichContent', {
     hydrateMs, replyMs, platformMs, publishMs, cleanupMs,
-    ...(published ? {} : { fallbackMs: performance.now() - fallbackAt }), totalMs: performance.now() - startedAt,
+    ...(fallbackMs === undefined ? {} : { fallbackMs }), totalMs: performance.now() - startedAt,
   })
-  return result
+  return updates
 }
 
 function mergeForwardUpdates(payloads: readonly tl.RawUpdates[]): tl.RawUpdates {

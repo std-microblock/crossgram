@@ -9,7 +9,7 @@ import Long from 'long'
 import { getApiLayerWriterMap } from '@mtproto-relay/mtproto'
 import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { defineModels } from './models.js'
-import { ACCOUNT_UPDATE_SCOPE, MessageStore } from './message-store.js'
+import { ACCOUNT_UPDATE_SCOPE, isRetryableTransactionError, MessageStore } from './message-store.js'
 import type { IMConversation, IMMessage, PlatformSession } from './platform.js'
 
 const session: PlatformSession = {
@@ -1363,15 +1363,14 @@ describe('MessageStore', () => {
     expect(repeated).toHaveLength(50)
     expect(repeated.every((result) => !result.created && !result.changed)).toBe(true)
     expect(get.mock.calls.map(([table]) => table)).toEqual([
+      'mtproto_im_user',
       'mtproto_im_conversation',
-      'mtproto_im_user',
-      'mtproto_im_user',
       'mtproto_im_message_alias',
       'mtproto_im_message',
       'mtproto_tl_message_part',
     ])
-    expect(get).toHaveBeenCalledTimes(6)
-    expect(upsert).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledTimes(5)
+    expect(upsert).toHaveBeenCalledTimes(0)
     expect(set).toHaveBeenCalledTimes(0)
   })
 
@@ -1826,5 +1825,188 @@ describe('MessageStore', () => {
 
     const selfRow = await store.getUser(session.platformId, session.userId)
     expect(selfRow?.firstName).toBe('Real Self Name')
+  })
+
+  it('writes users in sorted order before messages and defers conversation updates in ingestDialogs and ingestMany', async () => {
+    const { ctx, store } = await createStore()
+    const conversation: IMConversation = { id: 'lock-order-group', kind: 'group', title: 'Lock Order' }
+    await store.upsertConversation(session, conversation)
+    await store.upsertUsers(session, [
+      { id: 'u-b', firstName: 'Bob' },
+      { id: 'u-a', firstName: 'Alice' },
+    ])
+
+    const writes: string[] = []
+    const origSet = ctx.database.set.bind(ctx.database)
+    const origCreate = ctx.database.create.bind(ctx.database)
+    const origUpsert = ctx.database.upsert.bind(ctx.database)
+    vi.spyOn(ctx.database, 'set').mockImplementation((...args: Parameters<Database['set']>) => {
+      writes.push(`set:${args[0]}`)
+      return origSet(...args)
+    })
+    vi.spyOn(ctx.database, 'create').mockImplementation((...args: Parameters<Database['create']>) => {
+      writes.push(`create:${args[0]}`)
+      return origCreate(...args)
+    })
+    vi.spyOn(ctx.database, 'upsert').mockImplementation((...args: Parameters<Database['upsert']>) => {
+      if (args[0] === 'mtproto_im_user') {
+        const ids = (args[1] as Array<{ platformUserId: string }>).map((row) => row.platformUserId)
+        writes.push(`upsert:${args[0]}:${ids.join(',')}`)
+      } else {
+        writes.push(`upsert:${args[0]}`)
+      }
+      return origUpsert(...args)
+    })
+
+    const msg: IMMessage = {
+      id: 'm-order-1',
+      conversationId: conversation.id,
+      senderId: 'u-b',
+      sender: { id: 'u-b', firstName: 'Bob Renamed' },
+      timestamp: 500,
+      content: {
+        parts: [{
+          type: 'text',
+          text: '@alice hi',
+          entities: [{ type: 'mention', offset: 0, length: 6, userId: 'u-a' }],
+        }],
+      },
+    }
+    // Dialog ingest updates title + unreadCount + sender + lastMessage; conversation UPDATE must come LAST.
+    await store.ingestDialogs(session, [{
+      conversation: { ...conversation, title: 'Lock Order Updated' },
+      unreadCount: 3,
+      lastMessage: { ...msg, sender: { id: 'u-b', firstName: 'Bob Renamed 2' } },
+    }])
+    const convSetIdx = writes.lastIndexOf('set:mtproto_im_conversation')
+    const userWriteIdx = writes.findIndex((entry) => entry.startsWith('set:mtproto_im_user') || entry.startsWith('upsert:mtproto_im_user'))
+    const msgCreateIdx = writes.indexOf('create:mtproto_im_message')
+    expect(userWriteIdx).toBeGreaterThanOrEqual(0)
+    expect(msgCreateIdx).toBeGreaterThan(userWriteIdx)
+    expect(convSetIdx).toBeGreaterThan(msgCreateIdx)
+
+    // Re-ingesting the exact same unchanged dialog performs zero writes to conversation or users.
+    writes.length = 0
+    await store.ingestDialogs(session, [{
+      conversation: { ...conversation, title: 'Lock Order Updated' },
+      unreadCount: 3,
+      lastMessage: { ...msg, sender: { id: 'u-b', firstName: 'Bob Renamed 2' } },
+    }])
+    expect(writes).toEqual([])
+
+    // Multi-user upserts lock rows in ascending platformUserId order regardless of caller order.
+    writes.length = 0
+    await store.upsertUsers(session, [
+      { id: 'u-z', firstName: 'Zed' },
+      { id: 'u-c', firstName: 'Cara' },
+      { id: 'u-m', firstName: 'Mia' },
+    ])
+    expect(writes).toContain('upsert:mtproto_im_user:u-c,u-m,u-z')
+  })
+
+  it('serializes same-conversation writes on PostgreSQL drivers while allowing distinct conversations to overlap', async () => {
+    const pgDriver = { constructor: { name: 'postgres' } }
+    let activeSame = 0
+    let maxSame = 0
+    let activeDifferent = 0
+    const bothDifferentEntered = Promise.withResolvers<void>()
+    const fakeDb = {
+      getDriver: () => pgDriver,
+      withTransaction: async (fn: (db: unknown) => Promise<unknown>) => fn({
+        get: async (table: string, query: Record<string, unknown>) => {
+          if (table === 'mtproto_im_conversation') {
+            return [{
+              id: query.platformConversationId === 'conv-a' ? 1 : 2,
+              platformSessionId: session.platformSessionId,
+              platformConversationId: String(query.platformConversationId),
+              kind: 'group',
+              title: 'Title',
+              parentPlatformConversationId: null,
+              spacePlatformId: null,
+              avatar: null,
+              selfRole: null,
+              selfPermissions: null,
+              metadata: {},
+              unreadCount: 0,
+              unreadMark: false,
+              readInboxMaxMessageId: null,
+              updatedAt: new Date(0),
+            }]
+          }
+          return []
+        },
+        set: async (_table: string, where: { id: number }) => {
+          if (where.id === 1) {
+            activeSame++
+            maxSame = Math.max(maxSame, activeSame)
+            await new Promise((resolve) => setTimeout(resolve, 15))
+            activeSame--
+          } else {
+            activeDifferent++
+            if (activeDifferent === 2) bothDifferentEntered.resolve()
+            await bothDifferentEntered.promise
+            activeDifferent--
+          }
+        },
+      }),
+    } as unknown as Database
+    const store = new MessageStore(fakeDb)
+
+    // Same conversation writes must serialize (max concurrency 1).
+    await Promise.all([
+      store.setConversationUnreadCount(session.platformSessionId, 'conv-a', 1),
+      store.setConversationUnreadCount(session.platformSessionId, 'conv-a', 2),
+      store.setUnreadMark(session.platformSessionId, 'conv-a', true),
+    ])
+    expect(maxSame).toBe(1)
+
+    // Distinct conversations still execute concurrently on PostgreSQL.
+    await Promise.all([
+      store.setConversationUnreadCount(session.platformSessionId, 'conv-b', 1),
+      store.setConversationUnreadCount(session.platformSessionId, 'conv-c', 2),
+    ])
+  })
+
+  it('retries retryable PostgreSQL transaction errors (40P01, 40001, 23505) and preserves non-retryable errors', async () => {
+    expect(isRetryableTransactionError(Object.assign(new Error('deadlock detected'), { code: '40P01' }))).toBe(true)
+    expect(isRetryableTransactionError(Object.assign(new Error('could not serialize'), { code: '40001' }))).toBe(true)
+    expect(isRetryableTransactionError(Object.assign(new Error('duplicate key'), { code: '23505' }))).toBe(true)
+    expect(isRetryableTransactionError(new Error('wrapped', { cause: Object.assign(new Error('deadlock'), { code: '40P01' }) }))).toBe(true)
+    expect(isRetryableTransactionError(Object.assign(new Error('invalid syntax'), { code: '22P02' }))).toBe(false)
+
+    const { ctx, store } = await createStore()
+    const conversation: IMConversation = { id: 'retry-group', kind: 'group', title: 'Retry Group' }
+    const origTx = ctx.database.withTransaction.bind(ctx.database)
+    let remainingDeadlocks = 2
+    const spy = vi.spyOn(ctx.database, 'withTransaction').mockImplementation(async (callback) => {
+      if (remainingDeadlocks > 0) {
+        remainingDeadlocks--
+        throw Object.assign(new Error('deadlock detected'), { code: '40P01' })
+      }
+      return origTx(callback)
+    })
+
+    const peerRevBefore = store.peerRevision
+    const revBefore = store.revision
+    const ingested = await store.ingest(session, conversation, {
+      id: 'deadlock-recovered-1',
+      conversationId: conversation.id,
+      senderId: 'alice',
+      timestamp: 123,
+      content: { parts: [{ type: 'text', text: 'survived deadlock' }] },
+    })
+
+    expect(ingested.created).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect(store.peerRevision).toBe(peerRevBefore + 1)
+    expect(store.revision).toBe(revBefore + 1)
+
+    // Non-retryable errors must fail immediately on the first attempt.
+    spy.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('invalid input syntax'), { code: '22P02' })
+    })
+    const callsBefore = spy.mock.calls.length
+    await expect(store.setUnreadMark(session.platformSessionId, conversation.id, true)).rejects.toThrow('invalid input syntax')
+    expect(spy).toHaveBeenCalledTimes(callsBefore + 1)
   })
 })
