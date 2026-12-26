@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import type { StickerSetInstallRow } from './models.js'
 import type { IMDirectDownload, IMPlatform, PlatformSession } from './platform.js'
 import { STICKER_DOCUMENT_DATE } from './projection/tl-media.js'
+import { demotedStickerMediaId } from './projection/tl-message.js'
 import { decodeTelegramStickerPath, telegramStickerPlaceholder } from './sticker-outline.js'
 import {
   isAutomaticallyAssociated, providerBelongsToAccount,
@@ -253,12 +254,19 @@ export class StickerRpc {
   }
 
   async getFile(documentId: number, offset: number, limit: number, fileReference?: Uint8Array, thumbSize?: string): Promise<Uint8Array | undefined> {
+    return (await this.getFileAsset(documentId, offset, limit, fileReference, thumbSize))?.bytes
+  }
+
+  async getFileAsset(
+    documentId: number, offset: number, limit: number, fileReference?: Uint8Array, thumbSize?: string,
+  ): Promise<{ bytes: Uint8Array, mimeType: string } | undefined> {
     const resolved = await this._resolveDocument(documentId, fileReference)
     if (!resolved) return
     const asset = thumbSize
       ? await resolved.provider.openThumbnail?.(this._context(), resolved.sticker)
       : await resolved.provider.openAsset(this._context(), resolved.sticker)
-    return asset ? readAssetRange(asset, offset, limit) : undefined
+    if (!asset) return
+    return { bytes: await readAssetRange(asset, offset, limit), mimeType: asset.mimeType || resolved.sticker.mimeType }
   }
 
   async getFileUrl(documentId: number, fileReference?: Uint8Array): Promise<IMDirectDownload | undefined> {
@@ -416,7 +424,10 @@ export class StickerRpc {
     if (cached) return cached
     await this._listPacks()
     return this._documents.get(id)
-      ?? (await this._providerSavedStickers()).find((item) => stickerDocumentId(item.providerId, item.sticker.stickerId) === id)
+      ?? (await this._providerSavedStickers()).find((item) => {
+        const baseId = stickerDocumentId(item.providerId, item.sticker.stickerId)
+        return baseId === id || demotedStickerMediaId(baseId).toNumber() === id
+      })
   }
 
   private async _resolveDocumentReference(id: number, fileReference?: Uint8Array): Promise<ResolvedSticker | undefined> {
@@ -428,6 +439,14 @@ export class StickerRpc {
       const sep = body.lastIndexOf(':')
       if (sep < prefix.length || !/^\d+$/.test(body.slice(sep + 1))) return
       const stickerId = body.slice(prefix.length, sep)
+      // 降级伴随贴纸使用派生 ID，但消息中携带的原始 locator 缓存在原贴纸 ID 下，先命中缓存避免丢失非收藏贴纸的 locator。
+      if (!provider.capabilities?.canonicalLookup) {
+        const cached = this._documents.get(stickerDocumentId(providerId, stickerId))
+        if (cached) {
+          this._documents.set(id, cached)
+          return cached
+        }
+      }
       // 不要求 id 与当前投影一致：投影版本轮换或别名归一后，旧 document id 仍需通过 file reference 解析。
       const sticker = stickerId ? await provider.getSticker(this._context(), stickerId) : null
       if (!sticker) return

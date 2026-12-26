@@ -1,5 +1,6 @@
 import type { tl } from '@mtcute/core'
 import Long from 'long'
+import { createHash } from 'node:crypto'
 import type { LinkPreviewService } from '../link-preview.js'
 import { withAutoLinkEntities } from '../message-entities.js'
 import type { ProjectedMessage } from '../message-store.js'
@@ -17,7 +18,10 @@ import type {
   MessageProjectionDraft, MessageProjectionInput, MessageProjectionPipeline,
   MessageProjectionPlan, MessageProjectionResult,
 } from './pipeline.js'
-import { makeTlMessageMedia, resolveCardThumbnail, type CardThumbnailFactory } from './tl-media.js'
+import {
+  makeTlMessageMedia, originalPhotoSizes, resolveCardThumbnail, TELEGRAM_PHOTO_MAX_BYTES,
+  type CardThumbnailFactory,
+} from './tl-media.js'
 import { makeTlArticleMedia, makeTlMarkdownArticle } from './tl-rich.js'
 
 export interface MapImEntitiesOptions {
@@ -216,7 +220,7 @@ export async function projectMessagePart(options: ProjectMessagePartOptions): Pr
         if (sticker?.type === 'sticker') {
           const stickerMedia = options.makeStickerMedia?.(sticker.sticker)
           media = stickerSharesMessage(source)
-            ? demoteStickerMedia(stickerMedia, sticker.sticker.title || `${sticker.sticker.stickerId}.png`)
+            ? demoteStickerMedia(stickerMedia, companionStickerFileName(sticker.sticker))
             : stickerMedia
         } else if (card?.type === 'card') {
           media = makeTlCardPreview(card.card, dcId, options.makeThumbnail)
@@ -318,22 +322,99 @@ export function makeTlCardPreview(
   }
 }
 
+const STATIC_COMPANION_PHOTO_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
+const ANIMATED_COMPANION_MIMES = new Set(['image/gif', 'image/apng'])
+const CLIENT_FORCED_STICKER_MIMES = new Set(['video/webm', 'application/x-tgsticker'])
+
+const STICKER_MIME_EXTENSIONS: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/apng': 'apng',
+  'video/webm': 'webm',
+  'application/x-tgsticker': 'tgs',
+}
+
+function companionStickerFileName(sticker: IMSticker): string {
+  if (sticker.title) return sticker.title
+  const ext = STICKER_MIME_EXTENSIONS[sticker.mimeType.toLowerCase()] ?? 'png'
+  return `${sticker.stickerId}.${ext}`
+}
+
+/**
+ * 为降级后的伴随贴纸派生独立 ID。
+ * Telegram Desktop 按全局 `document.id` 缓存 `DocumentData`，且 `setattributes` 不会把已缓存的
+ * `StickerDocument` 重置回 `FileDocument`；若复用原贴纸 ID，只要该贴纸曾单独出现或载入贴纸包，
+ * 降级消息仍会被渲染成贴纸并吞掉正文 caption。
+ */
+export function demotedStickerMediaId(id: Long | number): Long {
+  const hash = createHash('sha256').update(`demoted-sticker-media:${Long.fromValue(id).toString()}`).digest()
+  return Long.fromNumber(1 + hash.readUInt32BE(0) * 0x10_0000 + (hash.readUInt32BE(4) & 0x0f_ffff))
+}
+
 /**
  * Telegram 客户端不会在贴纸消息上绘制正文 caption；当贴纸与文本或其它分段共存时，
- * 去掉 `documentAttributeSticker` 降级为普通文档以保留正文，独立贴纸保持不变。
+ * 使用独立媒体 ID 降级为普通照片、动图或文档以保留正文，独立贴纸保持不变。
  */
 export function demoteStickerMedia(
   media: tl.TypeMessageMedia | undefined,
   fileName?: string,
 ): tl.TypeMessageMedia | undefined {
   if (media?._ !== 'messageMediaDocument' || media.document?._ !== 'document') return media
-  const attributes = media.document.attributes ?? []
+  const { document } = media
+  const attributes = document.attributes ?? []
   if (!attributes.some((attribute) => attribute._ === 'documentAttributeSticker')) return media
+
+  const id = demotedStickerMediaId(document.id)
+  const mimeType = document.mimeType.toLowerCase()
+  const imageSize = attributes.find((attribute): attribute is tl.RawDocumentAttributeImageSize =>
+    attribute._ === 'documentAttributeImageSize')
+  const isVideoOrAnimated = attributes.some((attribute) =>
+    attribute._ === 'documentAttributeVideo' || attribute._ === 'documentAttributeAnimated')
+
+  if (STATIC_COMPANION_PHOTO_MIMES.has(mimeType)
+    && !isVideoOrAnimated
+    && document.size <= TELEGRAM_PHOTO_MAX_BYTES) {
+    const dimensions = imageSize && imageSize.w > 0 && imageSize.h > 0
+      ? { width: imageSize.w, height: imageSize.h }
+      : { width: 512, height: 512 }
+    return {
+      _: 'messageMediaPhoto',
+      photo: {
+        _: 'photo',
+        id,
+        accessHash: id,
+        fileReference: document.fileReference,
+        date: document.date,
+        sizes: originalPhotoSizes(dimensions, document.size, false),
+        dcId: document.dcId,
+      },
+    }
+  }
+
   const demoted = attributes.filter((attribute) => attribute._ !== 'documentAttributeSticker')
+  if (ANIMATED_COMPANION_MIMES.has(mimeType)
+    && !demoted.some((attribute) => attribute._ === 'documentAttributeAnimated')) {
+    demoted.push({ _: 'documentAttributeAnimated' })
+  }
   if (fileName && !demoted.some((attribute) => attribute._ === 'documentAttributeFilename')) {
     demoted.push({ _: 'documentAttributeFilename', fileName })
   }
-  return { ...media, document: { ...media.document, attributes: demoted } }
+  const thumbs = document.thumbs?.filter((thumb) => thumb._ !== 'photoPathSize')
+  return {
+    ...media,
+    document: {
+      ...document,
+      id,
+      accessHash: id,
+      // Desktop 对 video/webm 与 application/x-tgsticker、Android 对带缩略图的 tgs 都会无视属性强制识别为贴纸。
+      mimeType: CLIENT_FORCED_STICKER_MIMES.has(mimeType) ? 'application/octet-stream' : document.mimeType,
+      thumbs: thumbs?.length ? thumbs : undefined,
+      attributes: demoted,
+    },
+  }
 }
 
 /** 贴纸分段与文本或其它分段共享同一条消息时返回 `true`。 */

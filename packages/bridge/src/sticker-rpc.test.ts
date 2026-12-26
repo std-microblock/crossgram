@@ -1064,6 +1064,50 @@ describe('StickerRpc', () => {
     expect(provider.setSavedSticker).toHaveBeenCalledTimes(1)
     expect(events.at(-1)).toEqual({ providerId: 'qq:stickers', asPack: true })
   })
+
+  it('resolves demoted companion sticker IDs from the cached base sticker and saved stickers fallback', async () => {
+    const { rpc, provider } = stickerHarness()
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7])
+    const companionSticker: IMSticker = {
+      providerId: 'qq:stickers',
+      stickerId: 'favorite:companion-only',
+      format: 'static',
+      mimeType: 'image/jpeg',
+      width: 960,
+      height: 960,
+      size: bytes.length,
+      version: 1,
+      locator: { kind: 'favorite', resId: 'companion-only' },
+    }
+    vi.mocked(provider.getSticker).mockResolvedValue(null)
+    vi.mocked(provider.openAsset).mockResolvedValue({
+      mimeType: 'image/jpeg',
+      size: bytes.length,
+      source: { size: bytes.length, async *stream() { yield bytes } },
+    })
+
+    const baseMedia = rpc.makeMessageMedia(companionSticker)
+    const baseDoc = baseMedia.document as tl.RawDocument
+    const { demotedStickerMediaId } = await import('./projection/tl-message.js')
+    const demotedId = demotedStickerMediaId(baseDoc.id).toNumber()
+    expect(demotedId).not.toBe(baseDoc.id.toNumber())
+
+    await expect(rpc.getFileAsset(demotedId, 0, bytes.length, baseDoc.fileReference))
+      .resolves.toEqual({ bytes, mimeType: 'image/jpeg' })
+    expect(provider.getSticker).not.toHaveBeenCalled()
+
+    // Also resolves after a cold start via provider saved stickers fallback without fileReference.
+    const cold = stickerHarness()
+    vi.mocked(cold.provider.listPacks).mockResolvedValue({ packs: [] })
+    vi.mocked(cold.provider.listSavedStickers!).mockResolvedValue({ stickers: [companionSticker] })
+    vi.mocked(cold.provider.openAsset).mockResolvedValue({
+      mimeType: 'image/jpeg',
+      size: bytes.length,
+      source: { size: bytes.length, async *stream() { yield bytes } },
+    })
+    await expect(cold.rpc.getFileAsset(demotedId, 0, bytes.length))
+      .resolves.toEqual({ bytes, mimeType: 'image/jpeg' })
+  })
 })
 
 function stickerHarness(cacheTtlMs = 5 * 60_000, options: import('./sticker-rpc.js').StickerRpcOptions = {}) {

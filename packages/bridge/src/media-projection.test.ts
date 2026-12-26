@@ -11,7 +11,7 @@ import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import { DialogRpc } from './rpc/index.js'
 import { makeTlMessageMedia } from './projection/tl-media.js'
-import { demoteStickerMedia, projectTlMessage, stickerSharesMessage } from './projection/tl-message.js'
+import { demoteStickerMedia, demotedStickerMediaId, projectTlMessage, stickerSharesMessage } from './projection/tl-message.js'
 import { makeTlArticleMedia } from './projection/tl-rich.js'
 import { stableId } from './util/ids.js'
 import { MessageStore } from './message-store.js'
@@ -118,27 +118,93 @@ it('keeps ordinary messages at the existing notification default', () => {
 })
 
 it('demotes a sticker that shares its message so the caption stays visible', () => {
-  const media: tl.TypeMessageMedia = {
+  const animatedMedia: tl.TypeMessageMedia = {
     _: 'messageMediaDocument',
     document: {
-      _: 'document', id: 7 as never, accessHash: 7 as never, fileReference: new Uint8Array(),
+      _: 'document', id: Long.fromNumber(7), accessHash: Long.fromNumber(7),
+      fileReference: new TextEncoder().encode('bridge-sticker:qq:sysface:476:1'),
       date: 1, mimeType: 'image/apng', size: 64, dcId: 1,
+      thumbs: [{ _: 'photoPathSize', type: 'j', bytes: Uint8Array.of(1, 2, 3) }],
       attributes: [
         { _: 'documentAttributeSticker', alt: '', stickerset: { _: 'inputStickerSetEmpty' } },
         { _: 'documentAttributeImageSize', w: 240, h: 240 },
       ],
     },
   }
-  // A sticker alone stays a sticker.
-  expect(demoteStickerMedia(media, '微笑.png')).toMatchObject({
+  const demotedAnimated = demoteStickerMedia(animatedMedia, '微笑.apng') as tl.RawMessageMediaDocument
+  expect(demotedAnimated).toMatchObject({
     _: 'messageMediaDocument',
     document: {
+      id: demotedStickerMediaId(7),
+      accessHash: demotedStickerMediaId(7),
+      mimeType: 'image/apng',
+      thumbs: undefined,
       attributes: [
-        { _: 'documentAttributeImageSize' },
-        { _: 'documentAttributeFilename', fileName: '微笑.png' },
+        { _: 'documentAttributeImageSize', w: 240, h: 240 },
+        { _: 'documentAttributeAnimated' },
+        { _: 'documentAttributeFilename', fileName: '微笑.apng' },
       ],
     },
   })
+  expect((demotedAnimated.document as tl.RawDocument).id.equals(Long.fromNumber(7))).toBe(false)
+
+  // Static image stickers demote to a photo with a distinct ID so Telegram Desktop never
+  // reuses a cached StickerDocument (which would hide the caption) and renders the image inline.
+  const staticMedia: tl.TypeMessageMedia = {
+    _: 'messageMediaDocument',
+    document: {
+      _: 'document', id: Long.fromNumber(433363870116056), accessHash: Long.fromNumber(433363870116056),
+      fileReference: new TextEncoder().encode('bridge-sticker:qqnt:stickers:favorite:9b3c:1'),
+      date: 1_700_000_000, mimeType: 'image/jpeg', size: 150_822, dcId: 1,
+      thumbs: [{ _: 'photoPathSize', type: 'j', bytes: Uint8Array.of(1, 2, 3) }],
+      attributes: [
+        { _: 'documentAttributeSticker', alt: '', stickerset: { _: 'inputStickerSetEmpty' } },
+        { _: 'documentAttributeImageSize', w: 960, h: 960 },
+      ],
+    },
+  }
+  const demotedStatic = demoteStickerMedia(staticMedia, 'favorite.jpg') as tl.RawMessageMediaPhoto
+  expect(demotedStatic).toMatchObject({
+    _: 'messageMediaPhoto',
+    photo: {
+      _: 'photo',
+      id: demotedStickerMediaId(Long.fromNumber(433363870116056)),
+      accessHash: demotedStickerMediaId(Long.fromNumber(433363870116056)),
+      fileReference: new TextEncoder().encode('bridge-sticker:qqnt:stickers:favorite:9b3c:1'),
+      date: 1_700_000_000,
+      dcId: 1,
+      sizes: [{ _: 'photoSize', type: 'x', w: 960, h: 960, size: 150_822 }],
+    },
+  })
+  expect((demotedStatic.photo as tl.RawPhoto).id.equals(Long.fromNumber(433363870116056))).toBe(false)
+
+  // MIME types that Telegram clients force into StickerDocument regardless of attributes
+  // (video/webm, application/x-tgsticker) are neutralized when demoted.
+  const webmMedia: tl.TypeMessageMedia = {
+    _: 'messageMediaDocument',
+    document: {
+      _: 'document', id: Long.fromNumber(9), accessHash: Long.fromNumber(9),
+      fileReference: new Uint8Array(), date: 1, mimeType: 'video/webm', size: 1024, dcId: 1,
+      thumbs: [{ _: 'photoPathSize', type: 'j', bytes: Uint8Array.of(1) }],
+      attributes: [
+        { _: 'documentAttributeSticker', alt: '', stickerset: { _: 'inputStickerSetEmpty' } },
+        { _: 'documentAttributeVideo', nosound: true, duration: 0, w: 512, h: 512 },
+      ],
+    },
+  }
+  expect(demoteStickerMedia(webmMedia, 'clip.webm')).toMatchObject({
+    _: 'messageMediaDocument',
+    document: {
+      id: demotedStickerMediaId(9),
+      mimeType: 'application/octet-stream',
+      thumbs: undefined,
+      attributes: [
+        { _: 'documentAttributeVideo', nosound: true, duration: 0, w: 512, h: 512 },
+        { _: 'documentAttributeFilename', fileName: 'clip.webm' },
+      ],
+    },
+  })
+
   const shared: IMMessage = {
     id: 'face-with-text', conversationId: conversation.id, senderId: 'alice', timestamp: 1_800_000_009,
     content: {
@@ -598,6 +664,150 @@ describe('rich-media projection', () => {
     })
     expect(fallback).toMatchObject({ _: 'upload.file', bytes: Uint8Array.from([4, 5, 6]) })
     expect(reaction.getFile).toHaveBeenCalled()
+  })
+
+  it('serves companion sticker photos and documents through distinct IDs, upload.getFile, and crossgram.getFileUrl', async () => {
+    const { store, database } = await createStore()
+    const jpegBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])
+    const directUrl = 'https://cdn.example.test/fav/9b3c.jpg'
+    const provider: import('./sticker-provider.js').IMStickerProvider = {
+      listPacks: vi.fn(async () => ({ packs: [] })),
+      getPack: vi.fn(async () => null),
+      // Other users' favorite stickers are absent from canonical lookup and only carry their locator in the message.
+      getSticker: vi.fn(async () => null),
+      openAsset: vi.fn(async (_ctx, item) => ({
+        mimeType: item.mimeType,
+        size: jpegBytes.length,
+        source: { size: jpegBytes.length, async *stream() { yield jpegBytes } },
+      })),
+      resolveAssetUrl: vi.fn(async () => ({
+        url: directUrl, expiresAt: Date.now() + 60_000, supportsRange: true,
+      })),
+    }
+    const registry = new (await import('./sticker-provider.js')).IMStickerService(new Context())
+    registry.register(provider, 'qqnt:stickers')
+    const stickerRpc = new (await import('./sticker-rpc.js')).StickerRpc(database, registry, platform, session, 1)
+
+    const groupConversation: IMConversation = { id: 'sticker-group', kind: 'group', title: 'Koishi On Topic' }
+    const favoriteSticker = {
+      providerId: 'qqnt:stickers',
+      stickerId: 'favorite:9b3c9947353b8392dc15c729024833d8',
+      format: 'static' as const,
+      mimeType: 'image/jpeg',
+      width: 960,
+      height: 960,
+      size: jpegBytes.length,
+      version: 1,
+      locator: { kind: 'favorite', resId: '9b3c9947353b8392dc15c729024833d8' },
+    }
+    const animatedSticker = {
+      providerId: 'qqnt:stickers',
+      stickerId: 'sysface:476',
+      format: 'animated' as const,
+      mimeType: 'image/apng',
+      width: 240,
+      height: 240,
+      size: jpegBytes.length,
+      version: 1,
+      locator: { kind: 'sysface', faceId: '476' },
+    }
+    const soloMessage: IMMessage = {
+      id: 'solo-fav', conversationId: groupConversation.id, senderId: 'alice', timestamp: 1_800_000_001,
+      content: { parts: [{ type: 'sticker', sticker: favoriteSticker }] },
+    }
+    const companionMessage: IMMessage = {
+      id: 'companion-fav', conversationId: groupConversation.id, senderId: 'alice', timestamp: 1_800_000_002,
+      content: {
+        parts: [
+          { type: 'sticker', sticker: favoriteSticker },
+          { type: 'text', text: '哪里有 qwen3.8-27b 用呢...' },
+        ],
+      },
+    }
+    const companionAnimatedMessage: IMMessage = {
+      id: 'companion-apng', conversationId: groupConversation.id, senderId: 'alice', timestamp: 1_800_000_003,
+      content: {
+        parts: [
+          { type: 'sticker', sticker: animatedSticker },
+          { type: 'text', text: '挂的啥科室' },
+        ],
+      },
+    }
+    await store.ingest(session, groupConversation, soloMessage)
+    await store.ingest(session, groupConversation, companionMessage)
+    await store.ingest(session, groupConversation, companionAnimatedMessage)
+
+    const rpc = new DialogRpc({
+      ...platform,
+      async getDialogs() { return { dialogs: [{ conversation: groupConversation, unreadCount: 0 }] } },
+      async getHistory() { return { messages: [companionAnimatedMessage, companionMessage, soloMessage] } },
+    }, session, store, { dcId: 1, stickers: stickerRpc })
+
+    const dialogs = await rpc.getDialogs({
+      _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+      offsetPeer: { _: 'inputPeerEmpty' }, limit: 10, hash: Long.ZERO,
+    }) as tl.messages.RawDialogs
+    const channel = dialogs.chats[0] as tl.RawChannel
+    const history = await rpc.getHistory({
+      _: 'messages.getHistory',
+      peer: { _: 'inputPeerChannel', channelId: channel.id, accessHash: channel.accessHash! },
+      offsetId: 0, offsetDate: 0, addOffset: 0, limit: 10, maxId: 0, minId: 0, hash: Long.ZERO,
+    }) as tl.messages.RawChannelMessages
+
+    const [projectedAnimated, projectedCompanion, projectedSolo] = (
+      new TlBinaryReader(__tlReaderMap, TlBinaryWriter.serializeObject(__tlWriterMap, history)).object() as tl.messages.RawChannelMessages
+    ).messages as tl.RawMessage[]
+    const soloDoc = (projectedSolo.media as tl.RawMessageMediaDocument).document as tl.RawDocument
+    expect(soloDoc.attributes.some((a) => a._ === 'documentAttributeSticker')).toBe(true)
+
+    expect(projectedCompanion.message).toBe('哪里有 qwen3.8-27b 用呢...')
+    const companionPhoto = (projectedCompanion.media as tl.RawMessageMediaPhoto).photo as tl.RawPhoto
+    expect(companionPhoto._).toBe('photo')
+    expect(companionPhoto.id.equals(soloDoc.id)).toBe(false)
+    expect(companionPhoto.accessHash.equals(companionPhoto.id)).toBe(true)
+
+    expect(projectedAnimated.message).toBe('挂的啥科室')
+    const animatedDoc = (projectedAnimated.media as tl.RawMessageMediaDocument).document as tl.RawDocument
+    expect(animatedDoc.attributes).toEqual(expect.arrayContaining([
+      { _: 'documentAttributeImageSize', w: 240, h: 240 },
+      { _: 'documentAttributeAnimated' },
+      { _: 'documentAttributeFilename', fileName: 'sysface:476.apng' },
+    ]))
+    expect(animatedDoc.attributes.some((a) => a._ === 'documentAttributeSticker')).toBe(false)
+    expect(animatedDoc.thumbs).toBeUndefined()
+
+    const photoLocation = {
+      _: 'inputPhotoFileLocation' as const,
+      id: companionPhoto.id,
+      accessHash: companionPhoto.accessHash,
+      fileReference: companionPhoto.fileReference,
+      thumbSize: 'x',
+    }
+    const downloaded = await rpc.getFile({
+      _: 'upload.getFile', precise: true, cdnSupported: false,
+      location: photoLocation, offset: 0, limit: 1024,
+    }) as tl.upload.RawFile
+    expect(downloaded.bytes).toEqual(jpegBytes)
+    expect(downloaded.type).toEqual({ _: 'storage.fileJpeg' })
+
+    const direct = await rpc.getFileUrl(photoLocation)
+    expect(JSON.parse(direct.data)).toMatchObject({ url: directUrl, supportsRange: true })
+
+    const animatedLocation = {
+      _: 'inputDocumentFileLocation' as const,
+      id: animatedDoc.id,
+      accessHash: animatedDoc.accessHash,
+      fileReference: animatedDoc.fileReference,
+      thumbSize: '',
+    }
+    const downloadedAnimated = await rpc.getFile({
+      _: 'upload.getFile', precise: true, cdnSupported: false,
+      location: animatedLocation, offset: 0, limit: 1024,
+    }) as tl.upload.RawFile
+    expect(downloadedAnimated.bytes).toEqual(jpegBytes)
+    const directAnimated = await rpc.getFileUrl(animatedLocation)
+    expect(JSON.parse(directAnimated.data)).toMatchObject({ url: directUrl, supportsRange: true })
+    expect(provider.getSticker).not.toHaveBeenCalled()
   })
 
   it('uses preview dimensions when the upstream image omitted its original size', () => {

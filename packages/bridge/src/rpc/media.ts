@@ -123,6 +123,10 @@ export async function getFile(state: RpcState, req: tl.upload.RawGetFileRequest)
   if (loc._ === 'inputPhotoFileLocation') {
     const thumb = await state.cardThumbnails.getFile(loc, offset, req.limit) ?? await state.options.linkPreviews?.getPhotoFile(loc, offset, req.limit)
     if (thumb) return uploadFile(thumb.bytes, storageFileType(thumb.mimeType))
+    if (isBridgeStickerReference(loc.fileReference)) {
+      const sticker = await state.stickers?.getFileAsset(loc.id.toNumber(), offset, req.limit, loc.fileReference)
+      if (sticker) return uploadFile(sticker.bytes, storageFileType(sticker.mimeType))
+    }
   } else {
     const official = await state.options.resources?.getFile(loc.id)
     if (official) return uploadFile(official.bytes.subarray(offset, offset + req.limit), { _: official.mimeType === 'application/x-tgsticker' ? 'storage.fileUnknown' : 'storage.fileWebp' })
@@ -160,6 +164,11 @@ export async function getFileUrl(state: RpcState, loc: tl.TypeInputFileLocation)
       if (!asset) throw new RpcError(400, 'MEDIA_DIRECT_URL_UNAVAILABLE')
       return directDownloadJSON(asset)
     }
+  }
+  if (loc._ === 'inputPhotoFileLocation' && isBridgeStickerReference(loc.fileReference)) {
+    const asset = await state.stickers?.getFileUrl(mediaId, loc.fileReference)?.catch(() => undefined)
+    if (!asset) throw new RpcError(400, 'MEDIA_DIRECT_URL_UNAVAILABLE')
+    return directDownloadJSON(asset)
   }
   if (decodeBridgeMediaReference(loc.fileReference) !== mediaId) throw new RpcError(400, 'FILE_REFERENCE_INVALID')
   if (!state.platform.resolveMediaUrl) throw new RpcError(400, 'MEDIA_DIRECT_URL_UNAVAILABLE')
@@ -203,6 +212,12 @@ export async function resolveSendMedia(state: RpcState, media: tl.TypeInputMedia
   }
   if (media._ === 'inputMediaDocument' && media.id._ === 'inputDocument') {
     const sticker = await state.stickers?.resolveSend(media.id)
+    if (sticker) return { sticker: sticker.plan, providerId: sticker.providerId, stickerId: sticker.stickerId }
+  }
+  if (media._ === 'inputMediaPhoto' && media.id._ === 'inputPhoto' && isBridgeStickerReference(media.id.fileReference)) {
+    const sticker = await state.stickers?.resolveSend({
+      _: 'inputDocument', id: media.id.id, accessHash: media.id.accessHash, fileReference: media.id.fileReference,
+    })
     if (sticker) return { sticker: sticker.plan, providerId: sticker.providerId, stickerId: sticker.stickerId }
   }
   const nativeId = validRefId(media.id)

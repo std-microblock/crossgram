@@ -1710,9 +1710,43 @@ describe('UpdateManager', () => {
     const projected = update.message as tl.RawMessage
     expect(projected.message).toBe('挂的啥科室')
     const document = (projected.media as tl.RawMessageMediaDocument).document as tl.RawDocument
+    expect(document.id.equals(Long.fromNumber(43))).toBe(false)
     expect(document.attributes.map((attribute) => attribute._)).toEqual([
-      'documentAttributeImageSize', 'documentAttributeFilename',
+      'documentAttributeImageSize', 'documentAttributeAnimated', 'documentAttributeFilename',
     ])
+
+    // Static companion sticker demotes to a photo with a distinct ID so cached solo stickers
+    // cannot keep the message as a captionless sticker bubble on Telegram Desktop.
+    const staticStickerMedia = {
+      _: 'messageMediaDocument',
+      document: {
+        _: 'document', id: Long.fromNumber(44), accessHash: Long.fromNumber(44), fileReference: new Uint8Array(),
+        date: 1, mimeType: 'image/jpeg', size: 150_822, dcId: 1,
+        attributes: [
+          { _: 'documentAttributeSticker', alt: '', stickerset: { _: 'inputStickerSetEmpty' } },
+          { _: 'documentAttributeImageSize', w: 960, h: 960 },
+        ],
+      },
+    } as tl.TypeMessageMedia
+    const staticHarness = await createHarness(undefined, platform, () => staticStickerMedia)
+    const staticMessage: IMMessage = {
+      id: 'fav-with-text', conversationId: conversation.id, senderId: 'alice', timestamp: 22,
+      content: {
+        parts: [
+          { type: 'sticker', sticker: {
+            providerId: 'qq', stickerId: 'favorite:9b3c', format: 'static', mimeType: 'image/jpeg',
+          } },
+          { type: 'text', text: '哪里有 qwen3.8-27b 用呢...' },
+        ],
+      },
+    }
+    const staticResult = await staticHarness.store.ingest(session, conversation, staticMessage)
+    await staticHarness.manager.publish(session, { event: { type: 'message', conversation, message: staticMessage }, result: staticResult })
+    const staticProjected = ((staticHarness.sent[0].update as tl.RawUpdates).updates[0] as tl.RawUpdateNewChannelMessage).message as tl.RawMessage
+    expect(staticProjected.message).toBe('哪里有 qwen3.8-27b 用呢...')
+    const photo = (staticProjected.media as tl.RawMessageMediaPhoto).photo as tl.RawPhoto
+    expect(photo._).toBe('photo')
+    expect(photo.id.equals(Long.fromNumber(44))).toBe(false)
   })
 
   it('backfills an uncached reply target before publishing the live reply', async () => {

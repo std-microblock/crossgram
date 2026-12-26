@@ -54,8 +54,11 @@ describe('detached message projection & unified projection helpers', () => {
       },
       target: { peer }, messageId: (o) => 1 + o, mediaId: (i) => 10 + i, userId: () => 7,
     })
-    const doc = ((shared.messages[0] as tl.RawMessage).media as tl.RawMessageMediaDocument).document as tl.RawDocument
-    expect(doc.attributes).toEqual([{ _: 'documentAttributeFilename', fileName: 'wave.webp' }])
+    const sharedPhoto = ((shared.messages[0] as tl.RawMessage).media as tl.RawMessageMediaPhoto).photo as tl.RawPhoto
+    expect(sharedPhoto._).toBe('photo')
+    expect(sharedPhoto.id.equals(Long.fromNumber(5))).toBe(false)
+    expect(sharedPhoto.accessHash.equals(sharedPhoto.id)).toBe(true)
+    expect(sharedPhoto.fileReference).toEqual(encodeFileRef('bridge-sticker', 'p:s:1'))
 
     const solo = await projectDetachedMessage({
       pipeline, platform, session, stickers: { makeMessageMedia },
@@ -64,6 +67,7 @@ describe('detached message projection & unified projection helpers', () => {
     })
     const soloDoc = ((solo.messages[0] as tl.RawMessage).media as tl.RawMessageMediaDocument).document as tl.RawDocument
     expect(soloDoc.attributes.some((a) => a._ === 'documentAttributeSticker')).toBe(true)
+    expect(soloDoc.id.equals(Long.fromNumber(5))).toBe(true)
   })
 
   it('projects detached article messages, custom-emoji entities, richMarkdown, and dcId', async () => {

@@ -11,7 +11,7 @@ import { decodeFileRef, encodeFileRef } from '../util/ids.js'
 
 const TELEGRAM_DISPLAY_PHOTO_SIDE = 1280
 const TELEGRAM_HIGH_QUALITY_PHOTO_SIDE = 2560
-const TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+export const TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
 
 // Telegram Desktop 遇到 date=0 的 document 会忽略所有属性并当成 0 字节普通文件处理，需固定为非零时间戳。
 export const STICKER_DOCUMENT_DATE = 1_700_000_000
