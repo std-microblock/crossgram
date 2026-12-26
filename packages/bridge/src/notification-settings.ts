@@ -1,6 +1,7 @@
 import type { Context } from 'cordis'
 import type { Database } from '@cordisjs/plugin-database'
 import type { tl } from '@mtcute/core'
+import Long from 'long'
 import type { JsonObject, JsonValue } from './platform.js'
 import { updateFromJson, updateToJson } from './util/json.js'
 
@@ -45,7 +46,7 @@ export class NotificationSettingsStore {
     const hasValues = Object.keys(incoming).length > 0
     if (hasValues) {
       const base = cache.get(scope) ?? (target.type === 'peer' || target.type === 'topic' ? {} : this._defaults(target))
-      const merged: StoredSettings = { ...base, ...incoming }
+      const merged = normalizeStoredSounds({ ...base, ...incoming })
       const row = { id, platformSessionId, scope, settings: merged, updatedAt: new Date() }
       await this._db.upsert('mtproto_notification_settings', [row])
       cache.set(scope, merged)
@@ -70,7 +71,7 @@ export class NotificationSettingsStore {
     if (prevMute === muteUntil) {
       return { changed: false, settings: makePeerNotifySettings(existing ?? this._defaults(target)) }
     }
-    const next: StoredSettings = { ...(existing ?? {}) }
+    const next = normalizeStoredSounds({ ...(existing ?? {}) })
     if (muteUntil === undefined) delete next.muteUntil
     else next.muteUntil = muteUntil
     if (Object.keys(next).length > 0) {
@@ -128,10 +129,50 @@ function parseOverrideScope(scope: string): OverrideTarget | undefined {
   return sep > 6 && Number.isSafeInteger(topMsgId) ? { type: 'topic', peerId: scope.slice(6, sep), topMsgId } : undefined
 }
 
+const SOUND_CONSTRUCTORS = new Set([
+  'notificationSoundDefault',
+  'notificationSoundNone',
+  'notificationSoundLocal',
+  'notificationSoundRingtone',
+])
+
 const encodeSound = (sound: tl.TypeNotificationSound): JsonValue =>
   updateToJson(sound as unknown as tl.RawUpdates) as unknown as JsonValue
-const decodeSound = (sound: JsonValue): tl.TypeNotificationSound =>
-  updateFromJson(sound as unknown as Parameters<typeof updateFromJson>[0]) as unknown as tl.TypeNotificationSound
+
+function decodeSound(sound: JsonValue): tl.TypeNotificationSound {
+  if (sound && typeof sound === 'object' && !Array.isArray(sound)) {
+    const obj = sound as Record<string, unknown>
+    if (typeof obj._ === 'string' && SOUND_CONSTRUCTORS.has(obj._)) {
+      return updateFromJson(sound as unknown as Parameters<typeof updateFromJson>[0]) as unknown as tl.TypeNotificationSound
+    }
+    if (obj.type === 'none') return { _: 'notificationSoundNone' }
+    if (obj.type === 'local') {
+      return {
+        _: 'notificationSoundLocal',
+        title: typeof obj.title === 'string' ? obj.title : '',
+        data: typeof obj.data === 'string' ? obj.data : '',
+      }
+    }
+    if (obj.type === 'ringtone') {
+      return {
+        _: 'notificationSoundRingtone',
+        id: Long.fromString(typeof obj.id === 'string' ? obj.id : '0'),
+      }
+    }
+  }
+  return { _: 'notificationSoundDefault' }
+}
+
+function normalizeStoredSounds(settings: StoredSettings): StoredSettings {
+  let out = settings
+  if (settings.sound !== undefined) {
+    out = { ...out, sound: encodeSound(decodeSound(settings.sound)) }
+  }
+  if (settings.storiesSound !== undefined) {
+    out = { ...out, storiesSound: encodeSound(decodeSound(settings.storiesSound)) }
+  }
+  return out
+}
 
 function storeInputSettings(settings: tl.TypeInputPeerNotifySettings): StoredSettings {
   const out: StoredSettings = {}

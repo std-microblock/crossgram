@@ -606,4 +606,82 @@ describe('notification settings RPC e2e', () => {
       _: 'mt_rpc_error', errorCode: 400, errorMessage: 'PEER_ID_INVALID',
     })
   })
+
+  it('serializes getDialogs and getPeerDialogs when rows contain legacy persisted sound objects', async () => {
+    const ctx = new Context()
+    const fibers = [ctx.plugin(Database), ctx.plugin(SQLiteDriver, { path: ':memory:' })]
+    await Promise.all(fibers)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    defineModels(ctx)
+    await ctx.database.prepared()
+    disposals.push(async () => {
+      for (const fiber of fibers.reverse()) await Promise.resolve((fiber as any).dispose?.())
+    })
+
+    const legacyLocalGroup: IMConversation = { id: 'group-local', kind: 'group', title: 'Legacy local sound' }
+    const targetPlatform: IMPlatform = {
+      ...platform,
+      async getDialogs() {
+        return {
+          dialogs: [
+            { conversation: group, unreadCount: 1 },
+            { conversation: legacyLocalGroup, unreadCount: 0 },
+          ],
+        }
+      },
+    }
+
+    await ctx.database.upsert('mtproto_notification_settings', [
+      {
+        id: JSON.stringify([session.platformSessionId, `peer:${group.id}`]),
+        platformSessionId: session.platformSessionId,
+        scope: `peer:${group.id}`,
+        settings: { sound: { type: 'default' }, silent: false, muteUntil: MUTE_FOREVER, showPreviews: true, storiesMuted: false },
+        updatedAt: new Date(),
+      },
+      {
+        id: JSON.stringify([session.platformSessionId, `peer:${legacyLocalGroup.id}`]),
+        platformSessionId: session.platformSessionId,
+        scope: `peer:${legacyLocalGroup.id}`,
+        settings: { sound: { type: 'local', title: 'Default', data: 'Default' }, silent: false, muteUntil: MUTE_FOREVER, showPreviews: true, storiesMuted: false },
+        updatedAt: new Date(),
+      },
+    ])
+
+    const settings = new NotificationSettingsStore(ctx.database, true)
+    const dialogs = createDialog(settings, new MessageStore(ctx.database), targetPlatform)
+
+    const page = roundTripObject(await dialogs.getDialogs({
+      _: 'messages.getDialogs', offsetDate: 0, offsetId: 0,
+      offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
+    })) as tl.messages.RawDialogs
+    expect(page.dialogs).toHaveLength(2)
+    expect(page.dialogs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        _: 'dialog',
+        notifySettings: expect.objectContaining({
+          _: 'peerNotifySettings',
+          iosSound: { _: 'notificationSoundDefault' },
+          otherSound: { _: 'notificationSoundDefault' },
+        }),
+      }),
+      expect.objectContaining({
+        _: 'dialog',
+        notifySettings: expect.objectContaining({
+          _: 'peerNotifySettings',
+          iosSound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+          otherSound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+        }),
+      }),
+    ]))
+
+    const peerDialogs = roundTripObject(await dialogs.getPeerDialogs({
+      _: 'messages.getPeerDialogs',
+      peers: [
+        { _: 'inputDialogPeer', peer: { _: 'inputPeerChannel', channelId: stableId(peerTlSeed(session.platformSessionId, group.id)), accessHash: Long.ONE } },
+        { _: 'inputDialogPeer', peer: { _: 'inputPeerChannel', channelId: stableId(peerTlSeed(session.platformSessionId, legacyLocalGroup.id)), accessHash: Long.ONE } },
+      ],
+    }))
+    expect(peerDialogs.dialogs).toHaveLength(2)
+  })
 })

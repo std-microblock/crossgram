@@ -95,4 +95,83 @@ describe('NotificationSettingsStore', () => {
     const { store } = await createStore(false)
     await expect(store.get('session', { type: 'chats' })).resolves.toMatchObject({ muteUntil: 0 })
   })
+
+  it('decodes legacy persisted sound formats and normalizes them on subsequent writes', async () => {
+    const { ctx, store } = await createStore()
+    await ctx.database.upsert('mtproto_notification_settings', [
+      {
+        id: JSON.stringify(['session', 'peer:default-peer']),
+        platformSessionId: 'session',
+        scope: 'peer:default-peer',
+        settings: { sound: { type: 'default' }, storiesSound: { type: 'none' }, muteUntil: MUTE_FOREVER },
+        updatedAt: new Date(),
+      },
+      {
+        id: JSON.stringify(['session', 'peer:local-peer']),
+        platformSessionId: 'session',
+        scope: 'peer:local-peer',
+        settings: { sound: { type: 'local', title: 'Default', data: 'Default' }, muteUntil: MUTE_FOREVER },
+        updatedAt: new Date(),
+      },
+      {
+        id: JSON.stringify(['session', 'peer:ringtone-peer']),
+        platformSessionId: 'session',
+        scope: 'peer:ringtone-peer',
+        settings: { sound: { type: 'ringtone', id: '987654321' }, muteUntil: 0 },
+        updatedAt: new Date(),
+      },
+      {
+        id: JSON.stringify(['session', 'peer:malformed-peer']),
+        platformSessionId: 'session',
+        scope: 'peer:malformed-peer',
+        settings: { sound: { unknown: true }, muteUntil: 0 },
+        updatedAt: new Date(),
+      },
+    ])
+
+    await expect(store.get('session', { type: 'peer', peerId: 'default-peer' })).resolves.toEqual({
+      _: 'peerNotifySettings',
+      muteUntil: MUTE_FOREVER,
+      iosSound: { _: 'notificationSoundDefault' },
+      androidSound: { _: 'notificationSoundDefault' },
+      otherSound: { _: 'notificationSoundDefault' },
+      storiesIosSound: { _: 'notificationSoundNone' },
+      storiesAndroidSound: { _: 'notificationSoundNone' },
+      storiesOtherSound: { _: 'notificationSoundNone' },
+    })
+
+    await expect(store.get('session', { type: 'peer', peerId: 'local-peer' })).resolves.toEqual({
+      _: 'peerNotifySettings',
+      muteUntil: MUTE_FOREVER,
+      iosSound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+      androidSound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+      otherSound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+    })
+
+    await expect(store.get('session', { type: 'peer', peerId: 'ringtone-peer' })).resolves.toEqual({
+      _: 'peerNotifySettings',
+      muteUntil: 0,
+      iosSound: { _: 'notificationSoundRingtone', id: Long.fromString('987654321') },
+      androidSound: { _: 'notificationSoundRingtone', id: Long.fromString('987654321') },
+      otherSound: { _: 'notificationSoundRingtone', id: Long.fromString('987654321') },
+    })
+
+    await expect(store.get('session', { type: 'peer', peerId: 'malformed-peer' })).resolves.toEqual({
+      _: 'peerNotifySettings',
+      muteUntil: 0,
+      iosSound: { _: 'notificationSoundDefault' },
+      androidSound: { _: 'notificationSoundDefault' },
+      otherSound: { _: 'notificationSoundDefault' },
+    })
+
+    await store.setMuteUntil('session', { type: 'peer', peerId: 'local-peer' }, 0)
+    const [persisted] = await ctx.database.get('mtproto_notification_settings', {
+      platformSessionId: 'session',
+      scope: 'peer:local-peer',
+    })
+    expect(persisted?.settings).toEqual({
+      muteUntil: 0,
+      sound: { _: 'notificationSoundLocal', title: 'Default', data: 'Default' },
+    })
+  })
 })
