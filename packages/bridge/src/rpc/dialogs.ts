@@ -12,7 +12,7 @@ import { preloadUnreadMentionCounts, syncMentionStates, visibleDialog } from './
 import { effectiveFolderId, peerNotifySettings } from './notifications.js'
 import { ensureContactsHydrated } from './peers.js'
 import {
-  clampPageLimit, dialogReferencedUserIds, materializeProjected, messageReferencedUserIds, pushTo, uniqueById,
+  clampPageLimit, dialogReferencedUserIds, isContactUser, materializeProjected, messageReferencedUserIds, pushTo, uniqueById,
   type MaterializedMessage, type RpcState,
 } from './state.js'
 
@@ -141,6 +141,7 @@ export async function getDialogs(state: RpcState, req: tl.messages.RawGetDialogs
 }
 
 export async function getPeerDialogs(state: RpcState, req: tl.messages.RawGetPeerDialogsRequest): Promise<tl.messages.RawPeerDialogs> {
+  await ensureContactsHydrated(state)
   const includesFolder = req.peers.some((p) => p._ === 'inputDialogPeerFolder')
   const requestedPeerIds = req.peers.flatMap((p) => {
     if (p._ === 'inputDialogPeerFolder' || p._ === 'inputDialogPeerCommunity') return []
@@ -182,6 +183,7 @@ export async function getPeerDialogs(state: RpcState, req: tl.messages.RawGetPee
 
 export async function getPinnedDialogs(state: RpcState, folderId = 0): Promise<tl.messages.RawPeerDialogs> {
   if (folderId < 0) throw new RpcError(400, 'FOLDER_ID_INVALID')
+  await ensureContactsHydrated(state)
   const archived = await archivedSet(state)
   const customMatcher = folderId > 1 ? await customFolderMatcher(state, folderId, archived) : undefined
   const archive = folderId === 0 ? await archiveFolderDialog(state) : undefined
@@ -192,6 +194,7 @@ export async function getPinnedDialogs(state: RpcState, folderId = 0): Promise<t
 }
 
 export async function channelDifferenceTooLong(state: RpcState, channelId: number, latestPts?: number): Promise<tl.updates.RawChannelDifferenceTooLong | undefined> {
+  await ensureContactsHydrated(state)
   const peerId = state.index.tlToPeer.get(channelId)
   if (!peerId) return
   const dialog = (await state.store.readDialogs(state.sid, [peerId]))[0]
@@ -485,8 +488,10 @@ async function customFolderMatcher(state: RpcState, folderId: number, archived: 
 
 function dialogFilterKindMatches(state: RpcState, conv: IMConversation, kinds: DialogFilterKinds): boolean {
   if (conv.kind === 'direct') {
-    const isBot = conv.metadata?.bot === true || state.index.platformUsers.get(conv.id)?.metadata?.bot === true
-    return isBot ? kinds.bots : state.index.contactUserIds.has(conv.id) ? kinds.contacts : kinds.nonContacts
+    const profile = state.index.platformUsers.get(conv.id)
+    const isBot = conv.metadata?.bot === true || profile?.metadata?.bot === true
+    const contact = isContactUser(state.index.contactUserIds, { id: conv.id, displayId: profile?.displayId, metadata: conv.metadata ?? profile?.metadata })
+    return isBot ? kinds.bots : contact ? kinds.contacts : kinds.nonContacts
   }
   return (conv.kind === 'channel' ? conv.parentId === undefined : conv.metadata?.broadcast === true) ? kinds.broadcasts : kinds.groups
 }

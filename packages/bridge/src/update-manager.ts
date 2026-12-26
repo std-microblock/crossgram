@@ -13,7 +13,7 @@ import {
   type DeleteResult, type IngestResult, type MessageStore, type ProjectedMessage, type ReactionResult, type ReadResult,
 } from './message-store.js'
 import type { IMUserRow } from './models.js'
-import type { PlatformLookup, RecalledMessageMode } from './platform-service.js'
+import { sessionFromRow, type PlatformLookup, type RecalledMessageMode } from './platform-service.js'
 import type { CommittedPlatformEvent, PlatformEventDeliveryOptions, PlatformEventPublishResult } from './platform-subscriptions.js'
 import {
   messageMentionsUser, serviceActionMembers, sessionNumericUserId, telegramReplyToMessageId,
@@ -24,6 +24,7 @@ import {
   buildMessageReactionsTl, makeAdminRights, makeDefaultBannedRights, projectMessagePart, referencedUserIds,
 } from './projection/tl-message.js'
 import { customReactionDocumentId } from './reaction-rpc.js'
+import { ensureSessionContacts, isContactUser, SessionIndex } from './rpc/state.js'
 import type { SendEchoes } from './send-echoes.js'
 import type { IMSticker } from './sticker-provider.js'
 import { makeUser } from './synthetic.js'
@@ -68,6 +69,7 @@ export interface UpdateManagerOptions {
   linkPreviews?: LinkPreviewService
   onLinkPreviewReady?: (session: PlatformSession, conversation: IMConversation, message: IMMessage) => void
   cardThumbnails?: CardThumbnailCache
+  sharedStates?: Map<string, SessionIndex>
 }
 
 type MessageCommit = Exclude<CommittedPlatformEvent, { event: { type: 'message-delete' | 'message-reactions' | 'read' | 'voice-call' } }>
@@ -82,10 +84,82 @@ export class UpdateManager {
   private readonly _recalledMessageMode: RecalledMessageMode
   private readonly _pendingWaiters = new Map<string, Set<() => void>>()
   private readonly _deliveryOps = new KeyedQueue()
+  private readonly _sharedStates: Map<string, SessionIndex>
 
   constructor(private readonly _opts: UpdateManagerOptions) {
     this._dcId = _opts.dcId ?? 1
     this._recalledMessageMode = _opts.recalledMessageMode ?? 'show'
+    this._sharedStates = _opts.sharedStates ?? new Map()
+  }
+
+  private _sessionIndex(sid: string): SessionIndex {
+    let index = this._sharedStates.get(sid)
+    if (!index) {
+      index = new SessionIndex()
+      this._sharedStates.set(sid, index)
+    }
+    return index
+  }
+
+  private async _ensureContacts(session: PlatformSession, checkPeerId?: string): Promise<ReadonlySet<string> | undefined> {
+    const index = this._sessionIndex(session.platformSessionId)
+    const platform = this._opts.platforms.get(session.platformId)
+    const hydrated = await ensureSessionContacts(platform, session, index, {
+      checkPeerId, onTrace: this._opts.onTrace,
+    })
+    return hydrated ? index.contactUserIds : undefined
+  }
+
+  private async _reconcileDifferenceUsers(
+    sid: string,
+    users: tl.TypeUser[],
+    session?: PlatformSession,
+  ): Promise<tl.TypeUser[]> {
+    if (!users.length) return users
+    const index = this._sessionIndex(sid)
+    if (session) {
+      await this._ensureContacts(session)
+    } else if (!index.contactsHydrated) {
+      const [row] = await this._opts.database.get('mtproto_platform_session', { id: sid })
+      if (row) {
+        const platform = this._opts.platforms.get(row.platformId)
+        if (platform?.getContacts) {
+          await ensureSessionContacts(platform, sessionFromRow(row, ''), index, { onTrace: this._opts.onTrace })
+        }
+      }
+    }
+    if (!index.contactsHydrated) return users
+
+    const candidates = users.filter((u): u is tl.RawUser => u._ === 'user' && !u.self && !u.min)
+    if (!candidates.length) return users
+
+    const byTlId = new Map<number, Pick<IMUserRow, 'platformUserId' | 'metadata'>>()
+    const missingIds: number[] = []
+    for (const user of candidates) {
+      const platformUserId = index.tlToUser.get(user.id)
+      const stored = platformUserId ? index.storedUsers.get(platformUserId) : undefined
+      if (platformUserId) {
+        byTlId.set(user.id, { platformUserId, metadata: stored?.metadata ?? {} })
+      } else {
+        missingIds.push(user.id)
+      }
+    }
+    if (missingIds.length) {
+      for (const row of await this._opts.database.get('mtproto_im_user', { id: { $in: missingIds } })) {
+        byTlId.set(row.id, row)
+      }
+    }
+
+    return users.map((user) => {
+      if (user._ !== 'user' || user.self || user.min) return user
+      const row = byTlId.get(user.id)
+      if (!row) return user
+      const contact = isContactUser(index.contactUserIds, { id: row.platformUserId, metadata: row.metadata })
+      if (Boolean(user.contact) === contact && Boolean(user.mutualContact) === contact) return user
+      if (contact) return { ...user, contact: true, mutualContact: true }
+      const { contact: _c, mutualContact: _m, ...rest } = user
+      return rest
+    })
   }
 
   async publishPeerBlocked(session: PlatformSession, userId: number, blocked: boolean, changedAt: Date): Promise<void> {
@@ -284,7 +358,7 @@ export class UpdateManager {
     return { _: 'updates.state', pts: state.pts, qts: state.qts, date: state.date, seq: state.seq, unreadCount: 0 }
   }
 
-  async getDifference(sid: string, request: tl.updates.RawGetDifferenceRequest): Promise<tl.updates.TypeDifference> {
+  async getDifference(sid: string, request: tl.updates.RawGetDifferenceRequest, session?: PlatformSession): Promise<tl.updates.TypeDifference> {
     const { store, updateStore } = this._opts
     const state = await this.getState(sid)
     const loadAccount = async () => this._withoutAbandoned(await updateStore.getAfter(sid, ACCOUNT_UPDATE_SCOPE, request.pts, 101))
@@ -359,7 +433,8 @@ export class UpdateManager {
     for (const [channelId, pts] of changed) acc.otherUpdates.push({ _: 'updateChannelTooLong', channelId, pts })
     for (const delivery of page) await updateStore.markPublished(delivery.eventKey)
 
-    const diff = { newMessages: acc.newMessages, newEncryptedMessages: [], otherUpdates: acc.otherUpdates, chats: [...acc.chats.values()], users: [...acc.users.values()] }
+    const users = await this._reconcileDifferenceUsers(sid, [...acc.users.values()], session)
+    const diff = { newMessages: acc.newMessages, newEncryptedMessages: [], otherUpdates: acc.otherUpdates, chats: [...acc.chats.values()], users }
     if (!page.length && deliveries.length) {
       return { _: 'updates.differenceSlice', ...diff, intermediateState: { _: 'updates.state', pts: request.pts, qts: request.qts, date: request.date, seq: Math.max(0, deliveries[0].seq - 1), unreadCount: 0 } }
     }
@@ -374,6 +449,7 @@ export class UpdateManager {
     sid: string,
     request: tl.updates.RawGetChannelDifferenceRequest,
     buildTooLong?: (channelId: number, latestPts: number) => Promise<tl.updates.RawChannelDifferenceTooLong | undefined>,
+    session?: PlatformSession,
   ): Promise<tl.updates.TypeChannelDifference> {
     if (request.channel._ !== 'inputChannel') throw new RpcError(400, 'CHANNEL_INVALID')
     const { store, updateStore, onTrace } = this._opts
@@ -395,10 +471,11 @@ export class UpdateManager {
       collectDelivery(acc, delivery, 'channel')
       await updateStore.markPublished(delivery.eventKey)
     }
+    const users = await this._reconcileDifferenceUsers(sid, [...acc.users.values()], session)
     return {
       _: 'updates.channelDifference', final: page.length === ready.length, pts: page.at(-1)?.pts ?? state.pts,
       timeout: firstIncomplete < 0 ? CHANNEL_POLL_TIMEOUT_SECONDS : PENDING_CHANNEL_POLL_TIMEOUT_SECONDS,
-      newMessages: acc.newMessages, otherUpdates: acc.otherUpdates, chats: [...acc.chats.values()], users: [...acc.users.values()],
+      newMessages: acc.newMessages, otherUpdates: acc.otherUpdates, chats: [...acc.chats.values()], users,
     }
   }
 
@@ -417,7 +494,8 @@ export class UpdateManager {
 
     const visible = blockedPeers?.filterMessageReactions(sid, result.message) ?? result.message
     registerReactions?.(session, visible)
-    const actors = await this._hydrateUsers(session, reactionActorEntries(visible), 'reaction actor', [], true)
+    const contactUserIds = await this._ensureContacts(session)
+    const actors = await this._hydrateUsers(session, reactionActorEntries(visible), 'reaction actor', [], true, contactUserIds)
     const reactions = makeMessageReactions(visible, sid, (id) => actors.ids.get(id), platforms.require(session.platformId).capabilities.reactions?.actorList === true, session.userId)
     const peer = conversationPeer(sid, conversation, (await this._directPeerRow(session, conversation))?.id)
     const updates = result.tlMessageIds.map((msgId): tl.RawUpdateMessageReactions => ({ _: 'updateMessageReactions', peer, msgId, reactions }))
@@ -493,12 +571,16 @@ export class UpdateManager {
       event.message.sender ?? await platform.getUser?.(session, event.message.senderId) ?? { id: event.message.senderId, firstName: event.message.senderId },
     )
     const directPeerRow = await this._directPeerRow(session, conversation)
+    const contactUserIds = await this._ensureContacts(
+      session,
+      conversation.kind === 'direct' && conversation.id !== session.userId ? conversation.id : undefined,
+    )
     const userIds = new Map([selfRow, senderRow, ...(directPeerRow ? [directPeerRow] : [])].map((row) => [row.platformUserId, row.id]))
     const referenced = await this._hydrateUsers(session, [
       ...reactionActorEntries(visible),
       ...serviceActionMembers(visible.content.serviceAction).map((m) => ({ id: m.id, fallbackName: m.name })),
       ...mentionEntries(visible),
-    ], 'referenced user', userIds.keys())
+    ], 'referenced user', userIds.keys(), false, contactUserIds)
     for (const [id, tlId] of referenced.ids) userIds.set(id, tlId)
 
     let pts = delivery.pts - delivery.ptsCount
@@ -561,9 +643,11 @@ export class UpdateManager {
       return
     }
 
-    const baseUsers = senderRow.id === selfRow.id
-      ? [this._makeUser(selfRow, session, true)]
-      : [this._makeUser(selfRow, session, true), this._makeUser(senderRow, session, false, true)]
+    const baseUsers: tl.RawUser[] = [this._makeUser(selfRow, session, true, contactUserIds)]
+    if (senderRow.id !== selfRow.id) baseUsers.push(this._makeUser(senderRow, session, false, contactUserIds))
+    if (directPeerRow && directPeerRow.id !== selfRow.id && directPeerRow.id !== senderRow.id) {
+      baseUsers.push(this._makeUser(directPeerRow, session, false, contactUserIds))
+    }
     const payload = this._makePayload(sid, delivery, conversation, updates, uniqueUpdateUsers([...baseUsers, ...referenced.users]), topicId !== undefined, projectionChats)
     const delivered = options.messageRandomIds?.length || options.messageReplyToTopId
       ? withSendReconciliation(payload, options.messageRandomIds, options.messageReplyToTopId)
@@ -648,7 +732,7 @@ export class UpdateManager {
 
   private async _hydrateUsers(
     session: PlatformSession, entries: Iterable<{ id: string, fallbackName?: string }>,
-    label: string, covered: Iterable<string> = [], includeSelf = false,
+    label: string, covered: Iterable<string> = [], includeSelf = false, contactUserIds?: ReadonlySet<string>,
   ): Promise<{ ids: Map<string, number>, users: tl.RawUser[] }> {
     const known = new Set(covered)
     const missing = new Map<string, string>()
@@ -671,7 +755,7 @@ export class UpdateManager {
     const rows = await store.upsertUsers(session, profiles)
     return {
       ids: new Map(rows.map((row) => [row.platformUserId, row.id])),
-      users: rows.map((row) => this._makeUser(row, session, includeSelf && row.platformUserId === session.userId)),
+      users: rows.map((row) => this._makeUser(row, session, includeSelf && row.platformUserId === session.userId, contactUserIds)),
     }
   }
 
@@ -705,13 +789,20 @@ export class UpdateManager {
     return { _: 'updates', updates, users, date: delivery.date, seq: delivery.seq, chats: [...(conversation.kind === 'direct' ? [] : [this._makeChat(sid, conversation, forum)]), ...extraChats] }
   }
 
-  private _makeUser(row: IMUserRow, session: PlatformSession, isSelf: boolean, includeBot = false): tl.RawUser {
+  private _makeUser(
+    row: IMUserRow,
+    session: PlatformSession,
+    isSelf: boolean,
+    contactUserIds?: ReadonlySet<string>,
+  ): tl.RawUser {
     const user = toUser(row)
+    const contact = !isSelf && Boolean(contactUserIds && isContactUser(contactUserIds, user))
     return makeUser({
       id: row.id, self: isSelf || undefined, premium: isSelf || undefined,
-      bot: includeBot && user.metadata?.bot === true || undefined,
+      bot: !isSelf && user.metadata?.bot === true || undefined,
       firstName: user.firstName, lastName: user.lastName, username: user.username,
       phone: isSelf ? session.virtualPhone : undefined,
+      contact: contact || undefined, mutualContact: contact || undefined,
       photo: user.avatar ? { _: 'userProfilePhoto', photoId: avatarPhotoId(user.avatar.id), dcId: this._dcId } : undefined,
     })
   }

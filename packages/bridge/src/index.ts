@@ -27,6 +27,7 @@ import { ReactionRpc } from './reaction-rpc.js'
 import { RequestInboxSystemPeerProvider } from './request-inbox.js'
 import { TelegramResourceService } from './resource-provider.js'
 import { registerRpcMessages } from './rpc-messages.js'
+import { SessionIndex } from './rpc/index.js'
 import { registerRpcStubs } from './rpc-stubs.js'
 import { ScheduledMessageDispatcher, ScheduledMessageStore, type ScheduledMessage } from './scheduled-messages.js'
 import { SendEchoes } from './send-echoes.js'
@@ -275,6 +276,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     },
   }))
   const reactionRpcs = cacheBySession((platform, session) => new ReactionRpc(platform, session, ctx.database, dcId))
+  const sharedStates = new Map<string, SessionIndex>()
 
   const updates = new UpdateManager({
     database: ctx.database,
@@ -283,6 +285,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     updateStore: ctx.updateStore,
     sendUpdate: (authKeyId, update, exclude) => ctx.mtproto.sendUpdateToAuthKey(authKeyId, update, exclude),
     dcId,
+    sharedStates,
     onTrace: trace(['channel difference reset'], ['abandoned update delivery']),
     projectSticker: (session, sticker) => stickerRpcs.get(platforms.require(session.platformId), session).makeMessageMedia(sticker),
     blockedPeers,
@@ -356,10 +359,12 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
 
   systemPeers.register(new RequestInboxSystemPeerProvider(
     store,
-    (session, id, action) => {
+    async (session, id, action) => {
       const platform = platforms.require(session.platformId)
       if (!platform.resolveRequest) throw new SystemPeerCallbackError('REQUEST_RESOLVE_UNAVAILABLE')
-      return platform.resolveRequest(session, id, action)
+      const resolved = await platform.resolveRequest(session, id, action)
+      if (action === 'accept') sharedStates.get(session.platformSessionId)?.invalidateContacts()
+      return resolved
     },
     async (session, request) => { await subscriptions.ingestLocalEvent(session, { type: 'request', request, delivery: 'recovery' }) },
     (message, error) => error === undefined ? log.error(message) : log.error('%s\n%s', message, formatError(error, true)),
@@ -368,7 +373,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
   resolveBridgeSession = createSessionResolver({
     ctx, platforms, resources, store, drafts, notificationSettings, blockedPeers, dialogFolders,
     subscriptions, uploads, systemPeers, messageProjection, sendEchoes, conversationMembers,
-    linkPreviews, dcId, historyTrace, sync: syncEngine,
+    linkPreviews, dcId, historyTrace, sync: syncEngine, sharedStates,
     publishFolderPeers: (session, folderPeers, ptsCount, opts) => updates.publishFolderPeers(session, folderPeers, ptsCount, opts),
     stickerRpcFor: (p, s) => stickerRpcs.get(p, s),
     reactionRpcFor: (p, s) => reactionRpcs.get(p, s),

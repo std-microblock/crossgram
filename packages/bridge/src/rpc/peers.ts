@@ -13,7 +13,7 @@ import { clampLimit, formatError } from '../util/json.js'
 import { ensureTopics, materializeTopic } from './history.js'
 import { peerNotifySettings } from './notifications.js'
 import {
-  clampPageLimit, dialogReferencedUserIds, directConversationUser, uniqueById,
+  clampPageLimit, dialogReferencedUserIds, directConversationUser, recordContactUsers, uniqueById,
   type MaterializedMessage, type MemberPageState, type RpcState,
 } from './state.js'
 
@@ -43,13 +43,7 @@ export async function getContacts(state: RpcState): Promise<tl.contacts.RawConta
     } while (cursor && platformUsers.length < 100_000)
     const resolved = platformUsers.filter((u) => u.id !== session.userId).sort((a, b) => a.firstName.localeCompare(b.firstName))
     await state.persistUsers(resolved)
-    index.contactUserIds.clear()
-    for (const user of resolved) {
-      index.contactUserIds.add(user.id)
-      const alias = user.displayId ?? (typeof user.metadata?.qq === 'string' ? user.metadata.qq : undefined)
-      if (alias) index.contactUserIds.add(alias)
-    }
-    index.peerUsers.clear()
+    recordContactUsers(index, resolved, session.userId)
     users = resolved.map((user) => {
       index.conversations.set(user.id, { id: user.id, kind: 'direct', title: user.firstName })
       return state.makePeerUser(user)
@@ -58,9 +52,7 @@ export async function getContacts(state: RpcState): Promise<tl.contacts.RawConta
     const direct = (await state.loadDialogPage({ limit: 500 })).dialogs
       .filter((d) => d.conversation.kind === 'direct' && d.conversation.id !== session.userId)
       .sort((a, b) => a.conversation.title.localeCompare(b.conversation.title))
-    index.contactUserIds.clear()
-    for (const dialog of direct) index.contactUserIds.add(dialog.conversation.id)
-    index.peerUsers.clear()
+    recordContactUsers(index, direct.map((d) => ({ id: d.conversation.id, metadata: d.conversation.metadata })), session.userId)
     users = await Promise.all(direct.map(async (d) => {
       const profile = await state.getPlatformUser(d.conversation.id)
       if (!profile) return state.getPeerUser(d.conversation.id, d.conversation.title)
@@ -68,7 +60,6 @@ export async function getContacts(state: RpcState): Promise<tl.contacts.RawConta
       return state.makePeerUser(profile)
     }))
   }
-  index.contactsHydrated = true
   const result: tl.contacts.RawContacts = {
     _: 'contacts.contacts', contacts: users.map((u) => ({ _: 'contact', userId: u.id, mutual: true })), savedCount: users.length, users: uniqueById(users),
   }
@@ -162,6 +153,7 @@ export async function getBlocked(state: RpcState, req: tl.contacts.RawGetBlocked
 export async function resolveUsername(state: RpcState, req: tl.contacts.RawResolveUsernameRequest): Promise<tl.contacts.RawResolvedPeer> {
   const conv = (await state.systemPeers?.resolveUsername(state.session, req.username))?.peer.conversation
   if (!conv || conv.kind !== 'direct') throw new RpcError(400, 'USERNAME_NOT_OCCUPIED')
+  await state.ensureContactsHydrated(conv.id)
   state.index.conversations.set(conv.id, conv)
   const sourceUser = directConversationUser(conv)
   await state.persistUsers([sourceUser])
@@ -296,6 +288,7 @@ export async function getLegacyForumTopics(state: RpcState, req: LegacyGetForumT
 }
 
 export async function getChannelParticipant(state: RpcState, req: tl.channels.RawGetParticipantRequest): Promise<tl.channels.RawChannelParticipant> {
+  await state.ensureContactsHydrated()
   const conv = state.resolveChannel(req.channel)
   const userId = req.participant._ === 'inputPeerSelf' || req.participant._ === 'inputPeerUser' ? state.tryResolveInputPeerUser(req.participant) : undefined
   const member = userId ? await findMember(state, conv.id, userId) : undefined
@@ -306,6 +299,7 @@ export async function getChannelParticipant(state: RpcState, req: tl.channels.Ra
 }
 
 export async function getChannelParticipants(state: RpcState, req: tl.channels.RawGetParticipantsRequest): Promise<tl.channels.RawChannelParticipants> {
+  await state.ensureContactsHydrated()
   const conv = state.resolveChannel(req.channel)
   const offset = Math.max(0, req.offset), limit = Math.max(0, req.limit)
   const mentionQuery = req.filter._ === 'channelParticipantsMentions' ? req.filter.q?.trim() : undefined
@@ -331,6 +325,7 @@ export async function getChannelParticipants(state: RpcState, req: tl.channels.R
 }
 
 export async function editChannelAdmin(state: RpcState, req: tl.channels.RawEditAdminRequest): Promise<tl.TypeUpdates> {
+  await state.ensureContactsHydrated()
   const { conv, targetId, target } = await requireModerationTarget(
     state, req.channel, Boolean(state.platform.setConversationMemberRole && state.platform.capabilities.members?.updateRoles === true),
     'manageAdministrators', state.tryResolveInputUser(req.userId),
@@ -342,6 +337,7 @@ export async function editChannelAdmin(state: RpcState, req: tl.channels.RawEdit
 }
 
 export async function editChannelBanned(state: RpcState, req: tl.channels.RawEditBannedRequest): Promise<tl.TypeUpdates> {
+  await state.ensureContactsHydrated()
   const { conv, targetId, target } = await requireModerationTarget(
     state, req.channel, Boolean(state.platform.moderateConversationMember), 'manageMembers', state.tryResolveInputPeerUser(req.participant, false),
   )

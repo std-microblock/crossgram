@@ -41,6 +41,7 @@ export const MAX_CACHED_MESSAGE_INDEX_ENTRIES = 200_000
 export const MAX_CACHED_PEER_INDEX_ENTRIES = 100_000
 const PEER_HYDRATION_TTL_MS = 5_000
 const REACTION_REFRESH_FAILURE_COOLDOWN_MS = 30_000
+const CONTACTS_RECHECK_TTL_MS = 60_000
 
 export type MentionReadPublisher = (
   session: PlatformSession, conversation: IMConversation, tlMessageIds: readonly number[],
@@ -146,17 +147,86 @@ export class SessionIndex {
   readonly dispatchedSends = new BoundedMap<string, DispatchedSendResult>(1_024)
   readonly dispatchedForwards = new BoundedMap<string, DispatchedForwardResult>(1_024)
   contactsHydrated = false
+  contactsHydratedAt = 0
   contactsCache?: { value: tl.contacts.RawContacts, at: number }
   selfId = 0
   selfUser?: IMUser
   peersHydratedAt = 0
   peersHydratedPeerRevision = -1
 
+  invalidateContacts(): void {
+    this.contactsHydrated = false
+    this.contactsHydratedAt = 0
+    this.contactsCache = undefined
+  }
+
   clearMessages(): void {
     this.messageToTl.clear()
     this.tlToMessage.clear()
     this.messageOutgoingByTl.clear()
   }
+}
+
+export const isContactUser = (
+  contactUserIds: ReadonlySet<string>,
+  user: Pick<IMUser, 'id' | 'displayId' | 'metadata'>,
+): boolean => {
+  if (contactUserIds.has(user.id)) return true
+  if (user.displayId && contactUserIds.has(user.displayId)) return true
+  const qq = typeof user.metadata?.qq === 'string' ? user.metadata.qq : undefined
+  if (qq && contactUserIds.has(qq)) return true
+  const qqPeerUid = typeof user.metadata?.qqPeerUid === 'string' ? user.metadata.qqPeerUid : undefined
+  return Boolean(qqPeerUid && contactUserIds.has(qqPeerUid))
+}
+
+export function recordContactUsers(
+  index: SessionIndex,
+  users: readonly Pick<IMUser, 'id' | 'displayId' | 'metadata'>[],
+  selfUserId: string,
+): void {
+  index.contactUserIds.clear()
+  for (const user of users) {
+    if (user.id === selfUserId) continue
+    index.contactUserIds.add(user.id)
+    const alias = user.displayId ?? (typeof user.metadata?.qq === 'string' ? user.metadata.qq : undefined)
+    if (alias) index.contactUserIds.add(alias)
+    const qqPeerUid = typeof user.metadata?.qqPeerUid === 'string' ? user.metadata.qqPeerUid : undefined
+    if (qqPeerUid) index.contactUserIds.add(qqPeerUid)
+  }
+  index.peerUsers.clear()
+  index.contactsHydrated = true
+  index.contactsHydratedAt = Date.now()
+}
+
+export async function ensureSessionContacts(
+  platform: IMPlatform<any> | undefined,
+  session: PlatformSession,
+  index: SessionIndex,
+  options?: { checkPeerId?: string, onTrace?: (format: string, ...args: unknown[]) => void },
+): Promise<boolean> {
+  if (!platform?.getContacts) return index.contactsHydrated
+  const needsRecheck = Boolean(
+    options?.checkPeerId
+    && options.checkPeerId !== session.userId
+    && !index.contactUserIds.has(options.checkPeerId)
+    && Date.now() - index.contactsHydratedAt >= CONTACTS_RECHECK_TTL_MS,
+  )
+  if (index.contactsHydrated && !needsRecheck) return true
+  try {
+    await index.contactsHydration.run('hydrate', async () => {
+      const platformUsers: IMUser<any>[] = []
+      let cursor: string | undefined
+      do {
+        const page = await platform.getContacts!(session, { cursor, limit: 500 })
+        platformUsers.push(...page.users)
+        cursor = page.nextCursor
+      } while (cursor && platformUsers.length < 100_000)
+      recordContactUsers(index, platformUsers, session.userId)
+    })
+  } catch (error) {
+    options?.onTrace?.('contacts hydration failed: %s', formatError(error))
+  }
+  return index.contactsHydrated
 }
 
 export const toBool = (value = true): tl.TlObject => boolTl(value) as unknown as tl.TlObject
@@ -540,8 +610,15 @@ export class RpcState {
     return this.getPeerUser(peerId)
   }
 
+  async ensureContactsHydrated(checkPeerId?: string): Promise<boolean> {
+    return ensureSessionContacts(this.platform, this.session, this.index, {
+      checkPeerId, onTrace: this.options.onTrace,
+    })
+  }
+
   async getPeerUser(peerId: string, fallbackName?: string): Promise<tl.RawUser> {
     if (peerId === this.session.userId) return this.makeSelfUser()
+    await this.ensureContactsHydrated(peerId)
     const cached = this.index.peerUsers.get(peerId)
     if (cached) return cached
     return this.index.pendingPeerUsers.run(peerId, async () => {
@@ -573,6 +650,7 @@ export class RpcState {
   async getMessageSender(message: IMMessage<any>): Promise<tl.RawUser> {
     if (message.senderId === this.session.userId) return this.makeSelfUser(message.sender?.avatar)
     if (!message.sender || isPlaceholderUser({ ...message.sender, about: undefined })) return this.getPeerUser(message.senderId)
+    await this.ensureContactsHydrated(message.senderId)
     await this.persistUsers([message.sender])
     const user = this.makePeerUser(message.sender)
     this.index.peerUsers.set(message.senderId, user)
@@ -616,7 +694,7 @@ export class RpcState {
 
   makePeerUser(user: IMUser): tl.RawUser {
     this.rememberUsername(user.id, user.username)
-    const contact = this.index.contactUserIds.has(user.id)
+    const contact = isContactUser(this.index.contactUserIds, user)
     return makeUser({
       id: this.userId(user.id), bot: user.metadata?.bot === true || undefined,
       firstName: user.firstName, lastName: user.lastName, username: user.username,

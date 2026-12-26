@@ -232,12 +232,13 @@ export function registerRpcMessages(options: RegisterRpcMessagesOptions): void {
   on('contacts.unblock', setBlocked(false))
 
   on('updates.getState', (state) => updates.getState(state.session.platformSessionId))
-  on('updates.getDifference', (state, req) => updates.getDifference(state.session.platformSessionId, req))
+  on('updates.getDifference', (state, req) => updates.getDifference(state.session.platformSessionId, req, state.session))
   on('updates.getChannelDifference', (state, req) => updates.getChannelDifference(
     state.session.platformSessionId,
     req,
     // 客户端落后到无法连续补齐时让它重建该频道，而不是逐页灌几千条陈旧更新。
     (channelId, latestPts) => state.dialogs.channelDifferenceTooLong(channelId, latestPts),
+    state.session,
   ))
 
   on('account.updateNotifySettings', async (state, req, rpc) => {

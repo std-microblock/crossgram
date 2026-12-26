@@ -7,7 +7,7 @@ import { __tlReaderMap, __tlWriterMap } from '@mtcute/core/utils.js'
 import { TlBinaryReader, TlBinaryWriter } from '@mtcute/tl-runtime'
 import Long from 'long'
 import type { ServerConnection } from '@mtproto-relay/mtproto'
-import { DialogRpc } from './rpc/index.js'
+import { DialogRpc, SessionIndex } from './rpc/index.js'
 import { MessageStore } from './message-store.js'
 import { defineModels } from './models.js'
 import type { IMConversation, IMMessage, IMPlatform, IMRequest, PlatformSession } from './platform.js'
@@ -18,6 +18,7 @@ import { MemoryUpdateStoreBackend } from '@mtproto-relay/update-store-memory'
 import { requestInboxConversation, requestInboxMessage } from './request-inbox.js'
 import { MessageProjectionPipeline } from './projection/pipeline.js'
 import { peerTlSeed, stableId } from './util/ids.js'
+import { updateToJson } from './util/json.js'
 
 const platformsFor = (id: string, target: IMPlatform) => ({
   get: (key: string) => key === id ? target : undefined,
@@ -2779,5 +2780,213 @@ describe('UpdateManager', () => {
       await manager.publish(session, { event: { type: 'message', conversation, message }, result })
     }
     expect(getUser.mock.calls.filter(([, userId]) => userId === session.userId)).toHaveLength(1)
+  })
+
+  it('preserves authoritative contact and bot flags in live updates and shares SessionIndex with DialogRpc', async () => {
+    let contactIds = ['alice']
+    const sharedStates = new Map<string, SessionIndex>()
+    const contactsPlatform: IMPlatform = {
+      ...platform,
+      async getContacts() {
+        return {
+          users: contactIds.map((id) => ({
+            id,
+            firstName: id === 'alice' ? 'Alice' : 'Stranger',
+            displayId: id === 'alice' ? '1345040061' : '999999',
+            metadata: id === 'alice' ? { qq: '1345040061' } : { qq: '999999' },
+          })),
+        }
+      },
+      async getUser(_session, id) {
+        if (id === 'helper-bot') return { id, firstName: 'Helper', metadata: { bot: true } }
+        if (id === 'alice') return { id, firstName: 'Alice', metadata: { qq: '1345040061' } }
+        if (id === 'stranger') return { id, firstName: 'Stranger', metadata: { qq: '999999' } }
+        return { id, firstName: id === session.userId ? 'Current' : id }
+      },
+    }
+
+    const { ctx, store, updateStore } = await createHarness(undefined, contactsPlatform)
+    const sent: Array<{ authKeyId: Uint8Array, update: tl.TypeUpdates }> = []
+    const manager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, contactsPlatform),
+      store,
+      updateStore,
+      sendUpdate: (authKeyId, update) => {
+        sent.push({ authKeyId, update })
+        return 1
+      },
+      dcId: 1,
+      sharedStates,
+    })
+
+    // Cold start: neither getDialogs nor getContacts has been called yet.
+    const aliceConv: IMConversation = { id: 'alice', kind: 'direct', title: 'Alice' }
+    const incomingFromAlice: IMMessage = {
+      id: 'alice-in-1', conversationId: aliceConv.id, senderId: 'alice', timestamp: 100,
+      sender: { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } },
+      content: { parts: [{ type: 'text', text: 'hello from contact' }] },
+    }
+    await manager.publish(session, {
+      event: { type: 'message', conversation: aliceConv, message: incomingFromAlice },
+      result: await store.ingest(session, aliceConv, incomingFromAlice),
+    })
+
+    const aliceUpdate = roundTrip(sent[0].update) as tl.RawUpdates
+    const aliceUser = aliceUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Alice')
+    const selfUser = aliceUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && Boolean(u.self))
+    expect(aliceUser).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(selfUser?.contact).toBeFalsy()
+    expect(selfUser?.mutualContact).toBeFalsy()
+
+    // Outgoing direct message also carries the contact peer with contact flags.
+    const outgoingToAlice: IMMessage = {
+      id: 'alice-out-1', conversationId: aliceConv.id, senderId: session.userId, outgoing: true, timestamp: 101,
+      content: { parts: [{ type: 'text', text: 'reply to contact' }] },
+    }
+    await manager.publish(session, {
+      event: { type: 'message', conversation: aliceConv, message: outgoingToAlice },
+      result: await store.ingest(session, aliceConv, outgoingToAlice),
+    })
+    const outUpdate = roundTrip(sent[1].update) as tl.RawUpdates
+    expect(outUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Alice'))
+      .toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+
+    // Incoming message from a non-contact must not set contact flags.
+    const strangerConv: IMConversation = { id: 'stranger', kind: 'direct', title: 'Stranger' }
+    const incomingFromStranger: IMMessage = {
+      id: 'stranger-in-1', conversationId: strangerConv.id, senderId: 'stranger', timestamp: 102,
+      sender: { id: 'stranger', firstName: 'Stranger', metadata: { qq: '999999' } },
+      content: { parts: [{ type: 'text', text: 'hello from stranger' }] },
+    }
+    await manager.publish(session, {
+      event: { type: 'message', conversation: strangerConv, message: incomingFromStranger },
+      result: await store.ingest(session, strangerConv, incomingFromStranger),
+    })
+    const strangerUpdate = roundTrip(sent[2].update) as tl.RawUpdates
+    const strangerUser = strangerUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Stranger')
+    expect(strangerUser?.contact).toBeFalsy()
+    expect(strangerUser?.mutualContact).toBeFalsy()
+
+    // Group message from a contact mentioning a bot preserves both contact and bot flags.
+    const groupConv: IMConversation = { id: 'shared-group', kind: 'group', title: 'Shared Group' }
+    const groupMsg: IMMessage = {
+      id: 'group-in-1', conversationId: groupConv.id, senderId: 'alice', timestamp: 103,
+      sender: { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } },
+      content: {
+        parts: [{
+          type: 'text',
+          text: '@Helper check',
+          entities: [{ type: 'mention', offset: 0, length: 7, userId: 'helper-bot' }],
+        }],
+      },
+    }
+    await manager.publish(session, {
+      event: { type: 'message', conversation: groupConv, message: groupMsg },
+      result: await store.ingest(session, groupConv, groupMsg),
+    })
+    const groupUpdate = roundTrip(sent[3].update) as tl.RawUpdates
+    expect(groupUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Alice'))
+      .toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(groupUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Helper'))
+      .toMatchObject({ firstName: 'Helper', bot: true })
+
+    // Refreshing contacts via DialogRpc sharing the same SessionIndex updates subsequent live updates.
+    const rpc = new DialogRpc(contactsPlatform, session, store, { sharedState: sharedStates.get(session.platformSessionId) })
+    contactIds = ['stranger']
+    await rpc.getContacts()
+
+    const incomingFromStranger2: IMMessage = {
+      id: 'stranger-in-2', conversationId: strangerConv.id, senderId: 'stranger', timestamp: 104,
+      sender: { id: 'stranger', firstName: 'Stranger', metadata: { qq: '999999' } },
+      content: { parts: [{ type: 'text', text: 'now a contact' }] },
+    }
+    await manager.publish(session, {
+      event: { type: 'message', conversation: strangerConv, message: incomingFromStranger2 },
+      result: await store.ingest(session, strangerConv, incomingFromStranger2),
+    })
+    const refreshedUpdate = roundTrip(sent[4].update) as tl.RawUpdates
+    expect(refreshedUpdate.users.find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Stranger'))
+      .toMatchObject({ firstName: 'Stranger', contact: true, mutualContact: true })
+  })
+
+  it('reconciles stale contact flags in getDifference and getChannelDifference', async () => {
+    const contactsPlatform: IMPlatform = {
+      ...platform,
+      async getContacts() {
+        return { users: [{ id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } }] }
+      },
+    }
+    const { store, manager, updateStore } = await createHarness(undefined, contactsPlatform)
+    const aliceRow = await store.upsertUser(session, { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } })
+    const bobRow = await store.upsertUser(session, { id: 'bob', firstName: 'Bob' })
+    const selfRow = await store.upsertUser(session, { id: session.userId, firstName: 'Current' })
+
+    // Plant a legacy account delivery whose persisted payload omitted contact flags on Alice.
+    const accountKey = `${session.platformSessionId}:legacy-direct`
+    const accountDelivery = await store.prepareUpdateDelivery(accountKey, session.platformSessionId, 1, 200)
+    await updateStore.setPayload(accountKey, updateToJson({
+      _: 'updates',
+      updates: [{
+        _: 'updateNewMessage',
+        pts: accountDelivery.pts,
+        ptsCount: 1,
+        message: {
+          _: 'message', id: 10, date: 200, message: 'legacy dm',
+          fromId: { _: 'peerUser', userId: aliceRow.id },
+          peerId: { _: 'peerUser', userId: aliceRow.id },
+        },
+      }],
+      chats: [],
+      users: [
+        { _: 'user', id: selfRow.id, self: true, firstName: 'Current', accessHash: Long.ONE },
+        { _: 'user', id: aliceRow.id, firstName: 'Alice', accessHash: Long.ONE },
+        { _: 'user', id: bobRow.id, firstName: 'Bob', contact: true, mutualContact: true, accessHash: Long.ONE },
+      ],
+      date: 200,
+      seq: accountDelivery.seq,
+    }))
+
+    const diff = await manager.getDifference(session.platformSessionId, {
+      _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
+    }, session) as tl.updates.RawDifference
+    const diffAlice = diff.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === aliceRow.id)
+    const diffBob = diff.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === bobRow.id)
+    expect(diffAlice).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(diffBob?.contact).toBeUndefined()
+    expect(diffBob?.mutualContact).toBeUndefined()
+
+    // Plant a legacy channel delivery with stale contact flags too.
+    const channelId = peerTlId('legacy-group')
+    const channelKey = `${session.platformSessionId}:legacy-channel`
+    const channelDelivery = await store.prepareUpdateDelivery(channelKey, session.platformSessionId, 1, 201, channelId)
+    await updateStore.setPayload(channelKey, updateToJson({
+      _: 'updates',
+      updates: [{
+        _: 'updateNewChannelMessage',
+        pts: channelDelivery.pts,
+        ptsCount: 1,
+        message: {
+          _: 'message', id: 20, date: 201, message: 'legacy group msg',
+          fromId: { _: 'peerUser', userId: aliceRow.id },
+          peerId: { _: 'peerChannel', channelId },
+        },
+      }],
+      chats: [],
+      users: [
+        { _: 'user', id: aliceRow.id, firstName: 'Alice', accessHash: Long.ONE },
+      ],
+      date: 201,
+      seq: channelDelivery.seq,
+    }))
+
+    const channelDiff = await manager.getChannelDifference(
+      session.platformSessionId,
+      channelDifferenceRequest(channelId, 1),
+      undefined,
+      session,
+    ) as tl.updates.RawChannelDifference
+    const chanAlice = channelDiff.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === aliceRow.id)
+    expect(chanAlice).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
   })
 })

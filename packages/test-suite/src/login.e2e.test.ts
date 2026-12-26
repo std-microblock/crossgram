@@ -1666,6 +1666,138 @@ describe('bridge login e2e', () => {
     }
   }, 30_000)
 
+  it('preserves contact flags in live message updates and difference replay for Contacts-only folders', async () => {
+    const { ctx, port, pubKey, stop } = await startApp()
+    let client: TestClient | undefined
+    let secondClient: TestClient | undefined
+    try {
+      const platformLogin = await waitForPlatformLogin(ctx, 'static')
+      const staticPlatform = ctx.imPlatform.require('static')
+      staticPlatform.getContacts = async () => ({
+        users: [
+          { id: 'alice', firstName: 'Alice', username: 'alice' },
+          { id: 'bob', firstName: 'Bob', username: 'bob' },
+        ],
+      })
+      client = await TestClient.connect(port)
+      const key = await doClientHandshake(client, pubKey)
+      const sid = new Long(0x76543211, 0x4abc, false)
+      const sent = await callRpc(client, key, sid, {
+        _: 'auth.sendCode', phoneNumber: `+${platformLogin.auth.virtualPhone}`, apiId: 1, apiHash: 'x',
+        settings: { _: 'codeSettings' },
+      }, 2)
+      await callRpc(client, key, sid, {
+        _: 'auth.signIn', phoneNumber: platformLogin.auth.virtualPhone,
+        phoneCodeHash: sent.phoneCodeHash,
+        phoneCode: bridge.generateLoginCode(platformLogin.auth.totpSecret),
+      }, 4)
+
+      // Establish update state and create a Contacts-only folder without calling getContacts/getDialogs first.
+      const initialState = await callRpc(client, key, sid, { _: 'updates.getState' }, 6)
+      await callRpc(client, key, sid, {
+        _: 'messages.updateDialogFilter',
+        id: 2,
+        filter: {
+          _: 'dialogFilter',
+          id: 2,
+          title: { _: 'textWithEntities', text: 'Friends', entities: [] },
+          contacts: true,
+          excludeArchived: true,
+          pinnedPeers: [],
+          includePeers: [],
+          excludePeers: [],
+        },
+      }, 8)
+
+      const pushedUpdates: any[] = []
+      ctx.on('mtproto/debug', (event) => {
+        if (event.direction === 'server->client' && (event.payload as { _?: string })?._ === 'updates') {
+          pushedUpdates.push(event.payload)
+        }
+      })
+
+      const sessionObj: bridge.PlatformSession = {
+        platformId: platformLogin.session.platformId,
+        platformSessionId: platformLogin.session.id,
+        userId: platformLogin.session.userId,
+        credentials: platformLogin.session.credentials,
+        metadata: platformLogin.session.metadata,
+        virtualPhone: platformLogin.auth.virtualPhone,
+      }
+      const now = nowSec()
+      await ctx.imPlatform.ingestLocalEvent(sessionObj, {
+        type: 'message',
+        conversation: { id: 'alice', kind: 'direct', title: 'Alice' },
+        message: {
+          id: 'live-contact-dm-1',
+          conversationId: 'alice',
+          senderId: 'alice',
+          sender: { id: 'alice', firstName: 'Alice' },
+          timestamp: now,
+          content: { parts: [{ type: 'text', text: 'live ping from contact' }] },
+        },
+      })
+      await ctx.imPlatform.ingestLocalEvent(sessionObj, {
+        type: 'message',
+        conversation: { id: 'carol', kind: 'direct', title: 'Carol' },
+        message: {
+          id: 'live-stranger-dm-1',
+          conversationId: 'carol',
+          senderId: 'carol',
+          sender: { id: 'carol', firstName: 'Carol' },
+          timestamp: now + 1,
+          content: { parts: [{ type: 'text', text: 'live ping from stranger' }] },
+        },
+      })
+
+      await vi.waitFor(() => {
+        const alicePushed = pushedUpdates.find((u) => u.users?.some((user: any) => user.firstName === 'Alice'))
+        const carolPushed = pushedUpdates.find((u) => u.users?.some((user: any) => user.firstName === 'Carol'))
+        expect(alicePushed).toBeDefined()
+        expect(carolPushed).toBeDefined()
+        expect(alicePushed.users.find((user: any) => user.firstName === 'Alice')).toMatchObject({
+          firstName: 'Alice', contact: true, mutualContact: true,
+        })
+        expect(carolPushed.users.find((user: any) => user.firstName === 'Carol')).toMatchObject({
+          firstName: 'Carol', contact: undefined, mutualContact: undefined,
+        })
+      })
+
+      // A second device catching up via updates.getDifference also receives accurate contact flags.
+      secondClient = await TestClient.connect(port)
+      const secondKey = await doClientHandshake(secondClient, pubKey)
+      const secondSid = new Long(0x76543212, 0x4abc, false)
+      const secondCode = await callRpc(secondClient, secondKey, secondSid, {
+        _: 'auth.sendCode', phoneNumber: `+${platformLogin.auth.virtualPhone}`, apiId: 1, apiHash: 'x',
+        settings: { _: 'codeSettings' },
+      }, 2)
+      await callRpc(secondClient, secondKey, secondSid, {
+        _: 'auth.signIn', phoneNumber: platformLogin.auth.virtualPhone,
+        phoneCodeHash: secondCode.phoneCodeHash,
+        phoneCode: bridge.generateLoginCode(platformLogin.auth.totpSecret),
+      }, 4)
+      const diff = await callRpc(secondClient, secondKey, secondSid, {
+        _: 'updates.getDifference', pts: initialState.pts, date: initialState.date, qts: 0,
+      }, 6)
+      const diffUsers = new Map(diff.users.map((user: any) => [user.firstName, user]))
+      expect(diffUsers.get('Alice')).toMatchObject({ contact: true, mutualContact: true })
+      expect(diffUsers.get('Carol')).toMatchObject({ contact: false, mutualContact: false })
+
+      // Folder 2 (contacts-only) includes Alice and excludes non-contact Carol.
+      const folderDialogs = await callRpc(secondClient, secondKey, secondSid, {
+        _: 'messages.getDialogs', excludePinned: false, folderId: 2,
+        offsetDate: 0, offsetId: 0, offsetPeer: { _: 'inputPeerEmpty' }, limit: 100, hash: Long.ZERO,
+      }, 8)
+      const folderUsers = new Map(folderDialogs.users.map((user: any) => [user.firstName, user]))
+      expect(folderUsers.get('Alice')).toMatchObject({ contact: true, mutualContact: true })
+      expect(folderUsers.has('Carol')).toBe(false)
+    } finally {
+      secondClient?.close()
+      client?.close()
+      await stop()
+    }
+  }, 30_000)
+
   it('persists Telegram drafts inside the bridge without syncing them to the platform', async () => {
     const { ctx, port, pubKey, stop } = await startApp()
     let client: TestClient | undefined

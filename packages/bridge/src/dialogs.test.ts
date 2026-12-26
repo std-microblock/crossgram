@@ -1405,6 +1405,54 @@ describe('DialogRpc', () => {
     expect(afterEmptySnapshot[0]).toMatchObject({ firstName: 'Bob', contact: undefined, mutualContact: undefined })
   })
 
+  it('hydrates contact flags on cold-start history, peer dialogs, and user RPCs before getDialogs', async () => {
+    const platform = new DialogTestPlatform()
+    platform.contactIds = ['alice']
+    const aliceId = await ensureUserId('alice', 'Alice')
+    const bobId = await ensureUserId('bob', 'Bob')
+    await ensureUserId(session.userId, 'Current')
+    const aliceConv = { id: 'alice', kind: 'direct' as const, title: 'Alice' }
+    const bobConv = { id: 'bob', kind: 'direct' as const, title: 'Bob' }
+    await defaultStore.upsertConversation(session, aliceConv)
+    await defaultStore.upsertConversation(session, bobConv)
+    await defaultStore.ingest(session, aliceConv, {
+      id: 'cold-alice-1', conversationId: 'alice', senderId: 'alice', timestamp: 1_700_000_010,
+      content: { parts: [{ type: 'text', text: 'cold start dm' }] },
+    })
+
+    // Cold-start getHistory without calling getDialogs or getContacts first.
+    const historyRpc = new DialogRpc(platform, session, defaultStore)
+    const history = await historyRpc.getHistory(getHistoryRequest(aliceId)) as tl.messages.RawMessages
+    expect(history.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === aliceId))
+      .toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+
+    // Cold-start getPeerDialogs without calling getDialogs or getContacts first.
+    const peerDialogsRpc = new DialogRpc(platform, session, defaultStore)
+    const peerDialogs = await peerDialogsRpc.getPeerDialogs({
+      _: 'messages.getPeerDialogs',
+      peers: [
+        { _: 'inputDialogPeer', peer: { _: 'inputPeerUser', userId: aliceId, accessHash: Long.ZERO } },
+        { _: 'inputDialogPeer', peer: { _: 'inputPeerUser', userId: bobId, accessHash: Long.ZERO } },
+      ],
+    })
+    expect(peerDialogs.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === aliceId))
+      .toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(peerDialogs.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === bobId))
+      .toMatchObject({ firstName: 'Bob', contact: undefined, mutualContact: undefined })
+
+    // Cold-start getUsers / getFullUser without calling getDialogs or getContacts first.
+    const userRpc = new DialogRpc(platform, session, defaultStore)
+    const users = await userRpc.getUsers({
+      _: 'users.getUsers',
+      id: [
+        { _: 'inputUser', userId: aliceId, accessHash: Long.ZERO },
+        { _: 'inputUser', userId: bobId, accessHash: Long.ZERO },
+      ],
+    }) as tl.RawUser[]
+    expect(users[0]).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(users[1]).toMatchObject({ firstName: 'Bob', contact: undefined, mutualContact: undefined })
+  })
+
   it('sends exactly once per random ID and exposes the outgoing message in history', async () => {
     const platform = new DialogTestPlatform()
     const rpc = new DialogRpc(platform, session, defaultStore)
