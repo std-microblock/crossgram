@@ -874,6 +874,137 @@ describe('QQNTPlatform mapping', () => {
     })).resolves.toEqual({ available: [], reactions: [], maxSelected: 20 })
   })
 
+  it('synthesizes unknown Unicode reactions from QQ code point keys into the group catalog', async () => {
+    const platform = new QQNTPlatform()
+    platform.client.getReactionCatalog = vi.fn(async () => ({
+      available: [{
+        key: '2:128522', title: '嘿嘿',
+        presentation: { type: 'emoji' as const, emoticon: '😊' },
+      }],
+      reactions: [], maxSelected: 20,
+    }))
+    platform.client.getHistory = vi.fn(async () => ({ messages: [{
+      id: 'congrats', conversationId: '2:group', senderId: 'alice', timestamp: 1, outgoing: false,
+      parts: [{ type: 'text' as const, text: 'oi' }],
+      reactionContext: {
+        reactions: [{ key: '2:12951', count: 2, selected: true }], maxSelected: 20,
+      },
+    }] }))
+
+    const history = await platform.getHistory(session, { id: '2:group' })
+    const context = history.messages[0]?.reactionContext
+    const wish = { key: '2:12951', title: '㊗', presentation: { type: 'emoji', emoticon: '㊗' } }
+    expect(context?.reactions).toEqual([{ key: '2:12951', count: 2, selected: true }])
+    expect(context?.available).toEqual(expect.arrayContaining([
+      { key: '2:128522', title: '嘿嘿', presentation: { type: 'emoji', emoticon: '😊' } },
+      wish,
+    ]))
+    const catalog = await platform.getAvailableReactions(session, { conversationId: '2:group' })
+    expect(catalog.available.filter((definition) => definition.key === '2:12951')).toEqual([wish])
+
+    await platform.getHistory(session, { id: '2:group' })
+    const again = await platform.getAvailableReactions(session, { conversationId: '2:group' })
+    expect(again.available.filter((definition) => definition.key === '2:12951')).toEqual([wish])
+  })
+
+  it('registers unknown Unicode reactions from live reaction pushes into the group catalog', async () => {
+    const platform = new QQNTPlatform()
+    platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))
+    platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
+    let wireHandler: ((event: any) => void | Promise<void>) | undefined
+    platform.client.subscribe = vi.fn(async (handler, signal) => {
+      wireHandler = handler
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    const received: unknown[] = []
+    const unsubscribe = await platform.subscribe(session, (event) => { received.push(event) })
+    await vi.waitFor(() => expect(wireHandler).toBeTypeOf('function'))
+    const conversation = {
+      id: '2:group', kind: 'group' as const, title: 'Group', peerUid: 'group', peerUin: 'group',
+      chatType: 2 as const,
+    }
+
+    await wireHandler!({
+      type: 'message-reactions', eventId: 'reaction-wish', conversation,
+      target: { conversationId: '2:group', messageId: 'target', targetId: 'target' },
+      context: { reactions: [{ key: '2:12951', count: 1 }], maxSelected: 20 }, timestamp: 3,
+    })
+
+    const wish = { key: '2:12951', title: '㊗', presentation: { type: 'emoji', emoticon: '㊗' } }
+    expect(received).toMatchObject([{
+      type: 'message-reactions', target: { messageId: 'target' },
+      context: { available: [wish], reactions: [{ key: '2:12951', count: 1 }] },
+    }])
+    await expect(platform.getAvailableReactions(session, { conversationId: '2:group' }))
+      .resolves.toMatchObject({ available: [wish] })
+    await unsubscribe()
+  })
+
+  it('merges discovered Unicode reactions into a delayed group catalog', async () => {
+    const platform = new QQNTPlatform()
+    const catalog = Promise.withResolvers<Awaited<ReturnType<typeof platform.client.getReactionCatalog>>>()
+    platform.client.getReactionCatalog = vi.fn(() => catalog.promise)
+    platform.client.getMessageReactions = vi.fn(async () => ({
+      reactions: [{ key: '2:12951', count: 1 }], maxSelected: 20,
+    }))
+
+    const pending = platform.getMessageReactions(session, {
+      conversationId: '2:group', messageId: 'message', targetId: 'message',
+    })
+    await Promise.resolve()
+    catalog.resolve({
+      available: [{
+        key: '1:265', title: '辣眼睛', presentation: {
+          type: 'custom', alt: '[辣眼睛]', resource: {
+            version: 1, format: 'static', mimeType: 'image/png', width: 24, height: 18,
+            locator: { reactionKey: '1:265' },
+          },
+        },
+      }],
+      reactions: [], maxSelected: 20,
+    })
+    const context = await pending
+    expect(context.available).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: '1:265' }),
+      { key: '2:12951', title: '㊗', presentation: { type: 'emoji', emoticon: '㊗' } },
+    ]))
+    expect(context.available.filter((definition) => definition.key === '2:12951')).toHaveLength(1)
+    await expect(platform.getAvailableReactions(session, { conversationId: '2:group' }))
+      .resolves.toMatchObject({
+        available: [
+          expect.objectContaining({ key: '1:265' }),
+          { key: '2:12951', title: '㊗', presentation: { type: 'emoji', emoticon: '㊗' } },
+        ],
+      })
+  })
+
+  it('ignores reaction ids that are not Unicode emoji code points and keeps catalog definitions', async () => {
+    const platform = new QQNTPlatform()
+    const definition = {
+      key: '2:12951', title: '祝',
+      presentation: { type: 'emoji' as const, emoticon: '㊗' },
+    }
+    platform.client.getReactionCatalog = vi.fn(async () => ({
+      available: [definition], reactions: [], maxSelected: 20,
+    }))
+    platform.client.getMessageReactions = vi.fn(async () => ({
+      reactions: [
+        { key: '2:12951', count: 1 },
+        { key: '2:999999', count: 1 },
+        { key: '2:76', count: 1 },
+        { key: '1:999999', count: 1 },
+        { key: '2:55296', count: 1 },
+      ],
+      maxSelected: 20,
+    }))
+
+    const context = await platform.getMessageReactions(session, {
+      conversationId: '2:group', messageId: 'message', targetId: 'message',
+    })
+    expect(context.reactions).toHaveLength(5)
+    expect(context.available).toEqual([definition])
+  })
+
   it('revalidates and prepares every dialog request', async () => {
     const platform = new QQNTPlatform()
     platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 20 }))

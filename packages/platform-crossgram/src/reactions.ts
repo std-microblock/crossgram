@@ -56,6 +56,8 @@ export class QQReactionManager {
   private readonly stickerMeta = new TtlCache<string, ResolvedStickerMeta>(META_TTL_MS, META_CACHE_LIMIT)
   private readonly stickerMetaFlight = new SingleFlight<string, ResolvedStickerMeta | undefined>()
   private warmup?: Promise<void>
+  /** Definitions synthesized for Unicode reactions QQ reports but its face catalog omits. */
+  private readonly discoveredReactions = new Map<string, IMReactionDefinition>()
 
   constructor(
     private readonly client: QQNTClient,
@@ -65,6 +67,24 @@ export class QQReactionManager {
   ) {}
 
   get catalog(): ReactionCatalogView | undefined { return this._catalog }
+
+  /** Catalog view including discovered Unicode reactions; registers them from the message state first. */
+  viewFor(state?: WireReactionState): ReactionCatalogView | undefined {
+    this.discoverUnicodeReactions(state?.reactions)
+    if (this._catalog) return this._catalog
+    if (!this.discoveredReactions.size) return undefined
+    const available = [...this.discoveredReactions.values()]
+    return {
+      context: { available, reactions: [], maxSelected: EMPTY_GROUP_CATALOG.maxSelected },
+      byKey: new Map(available.map((definition) => [definition.key, definition])),
+    }
+  }
+
+  /** Available reaction definitions for a state, registering unknown Unicode reactions first. */
+  availableFor(state?: WireReactionState): IMReactionDefinition[] {
+    this.discoverUnicodeReactions(state?.reactions)
+    return mergeReactionDefinitions(this._catalog?.context.available ?? [], this.discoveredReactions.values())
+  }
 
   ensureCatalog(): Promise<IMReactionContext> {
     if (this._catalog) return Promise.resolve(this._catalog.context)
@@ -85,7 +105,12 @@ export class QQReactionManager {
   async getAvailable(target: IMReactionTarget): Promise<IMReactionContext> {
     if (!this.isGroup(target.conversationId)) return { ...EMPTY_DIRECT_CATALOG }
     await waitAtMost(this.ensureCatalog(), CATALOG_RPC_GRACE_MS)
-    return this._catalog?.context ?? EMPTY_GROUP_CATALOG
+    const context = this._catalog?.context
+    if (!this.discoveredReactions.size) return context ?? EMPTY_GROUP_CATALOG
+    const available = mergeReactionDefinitions(context?.available ?? [], this.discoveredReactions.values())
+    return context && available.length === context.available.length
+      ? context
+      : { available, reactions: [], maxSelected: context?.maxSelected ?? EMPTY_GROUP_CATALOG.maxSelected }
   }
 
   async getMessageReactions(target: IMMessageTarget): Promise<IMReactionContext> {
@@ -168,15 +193,45 @@ export class QQReactionManager {
         },
       }
     })
-    const context: IMReactionContext = { available, reactions: [], maxSelected: source.maxSelected }
-    this._catalog = { context, byKey: new Map(available.map((def) => [def.key, def])) }
+    const merged = mergeReactionDefinitions(available, this.discoveredReactions.values())
+    const context: IMReactionContext = { available: merged, reactions: [], maxSelected: source.maxSelected }
+    this._catalog = { context, byKey: new Map(merged.map((def) => [def.key, def])) }
     return context
   }
 
   private async withCatalog(state: WireReactionState): Promise<IMReactionContext> {
     const loading = this.ensureCatalog()
+    this.discoverUnicodeReactions(state.reactions)
     const catalog = state.reactions.length ? await loading : this._catalog?.context ?? EMPTY_GROUP_CATALOG
-    return { available: catalog.available, reactions: state.reactions, maxSelected: state.maxSelected }
+    this.discoverUnicodeReactions(state.reactions)
+    return {
+      available: mergeReactionDefinitions(catalog.available, this.discoveredReactions.values()),
+      reactions: state.reactions,
+      maxSelected: state.maxSelected,
+    }
+  }
+
+  /**
+   * QQ encodes emoji reactions as type `2` with the decimal Unicode code point
+   * as id (`2:12951` is ㊗, U+3297). QQ accepts reactions that its local
+   * `face_config.json` never lists, so the bridge catalog has no definition for
+   * them and the bridge drops the reaction count while clients never offer it
+   * in the picker. Derive the emoji presentation from the code point itself.
+   */
+  private discoverUnicodeReactions(reactions: WireReactionState['reactions'] | undefined): void {
+    if (!reactions?.length) return
+    for (const reaction of reactions) {
+      if (this._catalog?.byKey.has(reaction.key) || this.discoveredReactions.has(reaction.key)) continue
+      const definition = unicodeReactionDefinition(reaction.key)
+      if (!definition) continue
+      this.discoveredReactions.set(definition.key, definition)
+      if (!this._catalog) continue
+      this._catalog.context.available.push(definition)
+      this._catalog = {
+        context: this._catalog.context,
+        byKey: new Map([...this._catalog.byKey, [definition.key, definition]]),
+      }
+    }
   }
 
   private async hydrateReactions(message: IMMessage<QQMediaLocator>): Promise<IMMessage<QQMediaLocator>> {
@@ -335,6 +390,32 @@ export class QQReactionManager {
       if (meta.height !== undefined && resource.height !== meta.height) resource.height = meta.height
     }).then(() => {}, () => {})
   }
+}
+
+function mergeReactionDefinitions(
+  base: readonly IMReactionDefinition[],
+  extra: Iterable<IMReactionDefinition>,
+): IMReactionDefinition[] {
+  const known = new Set(base.map((definition) => definition.key))
+  let merged: IMReactionDefinition[] | undefined
+  for (const definition of extra) {
+    if (known.has(definition.key)) continue
+    if (!merged) merged = [...base]
+    known.add(definition.key)
+    merged.push(definition)
+  }
+  return merged ?? [...base]
+}
+
+function unicodeReactionDefinition(key: string): IMReactionDefinition | undefined {
+  const match = /^2:(\d+)$/.exec(key)
+  if (!match) return
+  const codePoint = Number(match[1])
+  if (!Number.isSafeInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff) return
+  if (codePoint >= 0xd800 && codePoint <= 0xdfff) return
+  const emoticon = String.fromCodePoint(codePoint)
+  if (!/\p{Extended_Pictographic}/u.test(emoticon)) return
+  return { key, title: emoticon, presentation: { type: 'emoji', emoticon } }
 }
 
 async function resolveAll<T, R>(targets: ReadonlyMap<string, T>, load: (key: string, value: T) => Promise<R | undefined>): Promise<Map<string, R>> {
