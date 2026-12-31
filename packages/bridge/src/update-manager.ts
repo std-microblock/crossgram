@@ -101,13 +101,21 @@ export class UpdateManager {
     return index
   }
 
-  private async _ensureContacts(session: PlatformSession, checkPeerId?: string): Promise<ReadonlySet<string> | undefined> {
+  /** 读取已缓存的联系人集合；未就绪或需要复查时只在后台刷新，绝不阻塞消息更新。 */
+  private _cachedContacts(session: PlatformSession, checkPeerId?: string): ReadonlySet<string> | undefined {
     const index = this._sessionIndex(session.platformSessionId)
     const platform = this._opts.platforms.get(session.platformId)
-    const hydrated = await ensureSessionContacts(platform, session, index, {
+    void ensureSessionContacts(platform, session, index, {
       checkPeerId, onTrace: this._opts.onTrace,
     })
-    return hydrated ? index.contactUserIds : undefined
+    return index.contactsHydrated ? index.contactUserIds : undefined
+  }
+
+  /** 会话激活时预热通讯录，让实时更新从第一条消息起就能带上准确的联系人标记。 */
+  async warmContacts(session: PlatformSession): Promise<void> {
+    const index = this._sessionIndex(session.platformSessionId)
+    const platform = this._opts.platforms.get(session.platformId)
+    await ensureSessionContacts(platform, session, index, { onTrace: this._opts.onTrace })
   }
 
   private async _reconcileDifferenceUsers(
@@ -118,13 +126,13 @@ export class UpdateManager {
     if (!users.length) return users
     const index = this._sessionIndex(sid)
     if (session) {
-      await this._ensureContacts(session)
+      this._cachedContacts(session)
     } else if (!index.contactsHydrated) {
       const [row] = await this._opts.database.get('mtproto_platform_session', { id: sid })
       if (row) {
         const platform = this._opts.platforms.get(row.platformId)
         if (platform?.getContacts) {
-          await ensureSessionContacts(platform, sessionFromRow(row, ''), index, { onTrace: this._opts.onTrace })
+          void ensureSessionContacts(platform, sessionFromRow(row, ''), index, { onTrace: this._opts.onTrace })
         }
       }
     }
@@ -494,7 +502,7 @@ export class UpdateManager {
 
     const visible = blockedPeers?.filterMessageReactions(sid, result.message) ?? result.message
     registerReactions?.(session, visible)
-    const contactUserIds = await this._ensureContacts(session)
+    const contactUserIds = this._cachedContacts(session)
     const actors = await this._hydrateUsers(session, reactionActorEntries(visible), 'reaction actor', [], true, contactUserIds)
     const reactions = makeMessageReactions(visible, sid, (id) => actors.ids.get(id), platforms.require(session.platformId).capabilities.reactions?.actorList === true, session.userId)
     const peer = conversationPeer(sid, conversation, (await this._directPeerRow(session, conversation))?.id)
@@ -571,10 +579,7 @@ export class UpdateManager {
       event.message.sender ?? await platform.getUser?.(session, event.message.senderId) ?? { id: event.message.senderId, firstName: event.message.senderId },
     )
     const directPeerRow = await this._directPeerRow(session, conversation)
-    const contactUserIds = await this._ensureContacts(
-      session,
-      conversation.kind === 'direct' && conversation.id !== session.userId ? conversation.id : undefined,
-    )
+    const contactUserIds = this._cachedContacts(session, directContactPeerId(session, conversation))
     const userIds = new Map([selfRow, senderRow, ...(directPeerRow ? [directPeerRow] : [])].map((row) => [row.platformUserId, row.id]))
     const referenced = await this._hydrateUsers(session, [
       ...reactionActorEntries(visible),
@@ -927,6 +932,15 @@ function channelScopeId(scope: string): number | undefined {
   if (!scope.startsWith('channel:')) return undefined
   const id = Number(scope.slice('channel:'.length))
   return Number.isSafeInteger(id) ? id : undefined
+}
+
+function directContactPeerId(session: PlatformSession, conversation: IMConversation): string | undefined {
+  if (conversation.kind !== 'direct' || conversation.id === session.userId) return undefined
+  // QQ 私聊会话 id 形如 `1:<uid>`，联系人表里存的是 uid 与 QQ 号；传入会话 id 会让复查永远判定为“陌生人”。
+  const qqPeerUid = conversation.metadata?.qqPeerUid
+  if (typeof qqPeerUid === 'string' && qqPeerUid) return qqPeerUid
+  const qq = conversation.metadata?.qq
+  return typeof qq === 'string' && qq ? qq : conversation.id
 }
 
 function platformEventUpdateKey(session: PlatformSession, committed: CommittedPlatformEvent): string | undefined {
