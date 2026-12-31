@@ -85,6 +85,7 @@
     "@mtproto-relay/update-store-memory": "workspace:*",
     "jsqr": "^1.4.0",
     "linkify-it": "^6.1.0",
+    "linkpeek": "3.9.0",
     "long": "^5.3.2",
     "schemastery": "^3.18.0",
     "tlds": "^1.261.0"

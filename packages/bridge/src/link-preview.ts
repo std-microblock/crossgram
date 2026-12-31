@@ -3,6 +3,8 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from 'cordis'
 import type { tl } from '@mtcute/core'
+import { parseHTML, preview, type PreviewResult } from 'linkpeek'
+import { createPinnedFetch } from 'linkpeek/node'
 import { imageDimensions } from './image-dimensions.js'
 import { findTextUrls } from './message-entities.js'
 import type { IMMessage } from './platform.js'
@@ -10,7 +12,7 @@ import { BoundedMap, Semaphore, SingleFlight } from './util/async.js'
 import { readCappedBody, sameBytes } from './util/bytes.js'
 import { encodeFileRef, sha256LongPair } from './util/ids.js'
 import { formatError } from './util/json.js'
-import { decodeHtmlEntities, fetchPublic, type DnsLookup, type FetchPublicOptions } from './util/net.js'
+import { fetchPublic, type DnsLookup, type FetchPublicOptions } from './util/net.js'
 
 const PHOTO_FILE_REFERENCE = encodeFileRef('bridge-link-preview', 'v1')
 const PAGE_ID_SALT = 'link-preview:page'
@@ -28,7 +30,12 @@ const MAX_CONCURRENT_FETCHES = 4
 const MAX_PHOTO_BYTES_CACHED = 16 * 1024 * 1024
 const MAX_PHOTO_ENTRIES = 128
 const USER_AGENT = 'Mozilla/5.0 (compatible; crossgram-link-preview/1.0; +https://github.com/std-microblock/crossgram)'
-const UTF8_DECODER = new TextDecoder('utf-8')
+/**
+ * Resolves each host once, refuses private answers and connects to the address
+ * it checked, so a name cannot pass `assertPublicUrl` and then resolve to a
+ * private address for the request itself (DNS rebinding).
+ */
+const pinnedFetch = createPinnedFetch()
 const IMAGE_EXTENSIONS: Record<string, string> = {
   'image/jpeg': '.jpg',
   'image/png': '.png',
@@ -262,11 +269,11 @@ export class LinkPreviewService {
   }
 
   private async _fetchPreview(url: URL): Promise<{ entry: LinkPreviewEntry, thumbnailBytes?: Uint8Array }> {
-    const fetchOpts = {
+    const fetchOpts: FetchPublicOptions = {
       timeoutMs: this._timeoutMs,
       signal: this._abort.signal,
       allowPrivateHosts: this._allowPrivateHosts,
-      fetch: this._fetch,
+      fetch: this._fetch ?? (this._allowPrivateHosts ? undefined : pinnedFetch),
       lookup: this._lookup,
     }
     const { response, url: finalUrl } = await fetchPublic(url, {
@@ -282,8 +289,15 @@ export class LinkPreviewService {
       await response.body?.cancel().catch(() => {})
       throw new Error(response.ok ? 'link preview response is not HTML' : `link preview HTTP ${response.status}`)
     }
-    const html = UTF8_DECODER.decode(await readCappedBody(response, this._maxHtmlBytes))
-    const metadata = parsePreviewMetadata(html, finalUrl)
+    // linkpeek reads this response (no second request) up to </head>, in the charset from the
+    // header, a BOM or <meta charset>.
+    const page = await preview(finalUrl.href, {
+      fetch: async () => response,
+      maxBytes: this._maxHtmlBytes,
+      timeout: this._timeoutMs,
+      allowPrivateIPs: this._allowPrivateHosts,
+    })
+    const metadata = previewMetadata(page, finalUrl)
     const previewUrl = safeUrl(metadata.canonicalUrl) ?? finalUrl
     const entry: LinkPreviewEntry = {
       url: url.href,
@@ -477,41 +491,15 @@ export function makeLinkPreviewMedia(entry: LinkPreviewEntry, dcId: number): tl.
 }
 
 export function parsePreviewMetadata(html: string, url: URL): LinkPreviewMetadata {
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/<(script|style|template|svg)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
-  const metas = new Map<string, string>()
-  for (const tag of cleaned.matchAll(/<meta\b[^>]*>/giu)) {
-    const attrs = parseAttributes(tag[0])
-    const key = (attrs.get('property') ?? attrs.get('name') ?? attrs.get('itemprop') ?? '').trim().toLowerCase()
-    const content = attrs.get('content')
-    if (key && content && !metas.has(key)) metas.set(key, decodeHtmlEntities(content))
-  }
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/iu.exec(cleaned)
-  const title = firstText(
-    [metas.get('og:title'), metas.get('twitter:title'), titleMatch ? decodeHtmlEntities(titleMatch[1]!) : undefined],
-    MAX_TITLE_CHARS,
-  )
-  const description = firstText(
-    [metas.get('og:description'), metas.get('description'), metas.get('twitter:description')],
-    MAX_DESCRIPTION_CHARS,
-  )
-  const siteName = firstText([metas.get('og:site_name'), metas.get('application-name')], MAX_TITLE_CHARS)
-    ?? displayUrlOf(url)
-  const rawImage = firstText([
-    metas.get('og:image:secure_url'), metas.get('og:image'), metas.get('og:image:url'),
-    metas.get('twitter:image'), metas.get('twitter:image:src'),
-  ], 2_048)
-  let canonicalHref: string | undefined
-  for (const tag of cleaned.matchAll(/<link\b[^>]*>/giu)) {
-    const attrs = parseAttributes(tag[0])
-    if (attrs.get('rel')?.toLowerCase() === 'canonical' && attrs.get('href')) {
-      canonicalHref = decodeHtmlEntities(attrs.get('href')!)
-      break
-    }
-  }
-  const resolved = safeUrl(canonicalHref, url)
-  const imageUrl = safeUrl(rawImage, url)?.href
+  return previewMetadata(parseHTML(html, url.href), url)
+}
+
+function previewMetadata(page: PreviewResult, url: URL): LinkPreviewMetadata {
+  const title = firstText([page.title ?? undefined], MAX_TITLE_CHARS)
+  const description = firstText([page.description ?? undefined], MAX_DESCRIPTION_CHARS)
+  const siteName = firstText([page.siteName], MAX_TITLE_CHARS) ?? displayUrlOf(url)
+  const resolved = safeUrl(page.canonicalUrl)
+  const imageUrl = safeUrl(page.image, url)?.href
   return {
     ...(title ? { title } : {}),
     ...(description ? { description } : {}),
@@ -527,15 +515,6 @@ export function displayUrlOf(url: URL): string {
   const path = url.pathname === '/' ? '' : url.pathname.replace(/\/$/u, '')
   const display = `${host}${path}`
   return display.length > 120 ? display.slice(0, 120) : display
-}
-
-function parseAttributes(tag: string): Map<string, string> {
-  const attrs = new Map<string, string>()
-  for (const match of tag.matchAll(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gu)) {
-    const name = match[1]!.toLowerCase()
-    if (!attrs.has(name)) attrs.set(name, match[2] ?? match[3] ?? match[4] ?? '')
-  }
-  return attrs
 }
 
 function firstText(candidates: Array<string | undefined>, limit: number): string | undefined {
