@@ -508,6 +508,17 @@ export type WireEvent =
       timestamp: number
     }
 
+const WIRE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'message', 'message-edit', 'request', 'call-signal', 'voice-transcript', 'read',
+  'conversation-state', 'folders-snapshot', 'block', 'favorite-stickers-changed',
+  'message-delete', 'message-reactions',
+])
+
+/** 服务端能按 `WireEvent` 处理的推送类型；更新版 bridge 新增的类型返回 `false`。 */
+export function isKnownWireEventType(type: unknown): type is WireEvent['type'] {
+  return typeof type === 'string' && WIRE_EVENT_TYPES.has(type)
+}
+
 export interface WireReactionDefinition {
   key: string
   title?: string

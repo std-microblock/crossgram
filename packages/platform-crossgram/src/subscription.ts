@@ -9,7 +9,7 @@ import type { QQNTClient } from './client.js'
 import {
   compareMessagesChronologically, isInvalidZeroPeerConversationId,
 } from './mapping.js'
-import type { QQMediaLocator, WireCallSignalEvent, WireEvent, WireMessage } from './protocol.js'
+import { isKnownWireEventType, type QQMediaLocator, type WireCallSignalEvent, type WireEvent, type WireMessage } from './protocol.js'
 
 const DIALOGS_POLL_INTERVAL_MS = 15_000
 const RECONNECT_BASE_MS = 1_000
@@ -25,7 +25,7 @@ export interface SubscriptionHost {
   ensureReactionCatalog(): Promise<unknown>
   onFavoriteStickersChanged?(): void
   isFilteredGrayTip(message: WireMessage): boolean
-  mapEvent(event: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator>
+  mapEvent(event: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator> | undefined
   mapMessage(message: WireMessage, conversationId?: string): IMMessage<QQMediaLocator>
   collapseSplit(messages: readonly WireMessage[]): WireMessage[]
   prepareMultiForwardPreviews(message: IMMessage<QQMediaLocator>): Promise<IMMessage<QQMediaLocator>>
@@ -136,6 +136,12 @@ export class QQNTSubscriptionManager {
         await this.host.client.subscribe(async (event, eventId) => {
           streamFailures = 0
           try {
+            if (!isKnownWireEventType((event as { type?: unknown } | null)?.type)) {
+              // 更新版 bridge 新增的事件类型不能卡死游标；跳过并记录，后续事件照常处理。
+              this.host.logger?.warn('WebSocket event ignored session=%s reason=unsupported-type streamEventId=%s type=%s',
+                sid, eventId ?? '<none>', String((event as { type?: unknown } | null)?.type))
+              return
+            }
             if (event.type === 'call-signal' && !isWireCallSignalEvent(event)) return
             if (event.type !== 'call-signal' && event.type !== 'request'
               && event.type !== 'folders-snapshot' && event.type !== 'block' && event.type !== 'favorite-stickers-changed'
@@ -161,6 +167,11 @@ export class QQNTSubscriptionManager {
               return
             }
             const mapped = this.host.mapEvent(event, session)
+            if (!mapped) {
+              this.host.logger?.warn('WebSocket event ignored session=%s reason=unmapped streamEventId=%s type=%s',
+                sid, eventId ?? '<none>', event.type)
+              return
+            }
             const mappedSummary = event.type === 'call-signal' ? summary : imEventSummary(mapped)
             this.host.logger?.debug('WebSocket event mapped session=%s streamEventId=%s %s', sid, eventId ?? '<none>', mappedSummary)
             if (mapped.type === 'message') {

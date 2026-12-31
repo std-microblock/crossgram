@@ -903,7 +903,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     if (mask === 1 || mask === 4) this.lastNonAssistantMask.set(id, mask)
   }
 
-  private mapEvent(input: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator> {
+  private mapEvent(input: WireEvent, session: PlatformSession): IMEvent<QQMediaLocator> | undefined {
     if (input.type === 'request') return { type: 'request', request: mapRequest(input.request) }
     if (input.type === 'folders-snapshot') return { type: 'folders-snapshot', folders: input.folders }
     if (input.type === 'block') return { type: 'block', userId: input.userId, blocked: input.blocked }
@@ -949,6 +949,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
           maxSelected: conversation.kind === 'group' ? input.context.maxSelected : 0,
         },
       }
+      default: return undefined
     }
   }
 

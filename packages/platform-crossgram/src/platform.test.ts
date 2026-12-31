@@ -5241,6 +5241,41 @@ describe('QQNTPlatform dialogs polling', () => {
     await unsubscribe()
   })
 
+  it('maps conversation-state events and skips unknown wire event types without stalling the stream', async () => {
+    const platform = new QQNTPlatform()
+    platform.client.getReactionCatalog = vi.fn(async () => ({ available: [], reactions: [], maxSelected: 0 }))
+    platform.client.getDialogs = vi.fn(async () => ({ conversations: [] }))
+    let emitWire!: (event: unknown, id?: string) => Promise<void>
+    const checkpoints: Array<string | undefined> = []
+    platform.client.subscribe = vi.fn(async (onEvent: any, signal: AbortSignal, options: any) => {
+      emitWire = async (event, id) => {
+        await onEvent(event, id)
+        await options?.onEventId?.(id)
+        checkpoints.push(id)
+      }
+      await new Promise<void>((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+    })
+    const events: import('@mtproto-relay/bridge').IMEvent[] = []
+    const unsubscribe = await platform.subscribe(session, (event) => { events.push(event) })
+
+    await emitWire({
+      type: 'conversation-state',
+      conversation: conversation('dm-external', false),
+      patch: { pinned: true },
+      timestamp: 1,
+    }, 'evt-1')
+    // A newer bridge may add event types this adapter does not know yet: it must be skipped, not fail the cursor.
+    await emitWire({ type: 'future-bridge-event', timestamp: 2 }, 'evt-2')
+    await emitWire({ type: 'block', userId: 'u1', blocked: true, timestamp: 3 }, 'evt-3')
+
+    expect(events).toMatchObject([
+      { type: 'conversation-state', conversationId: 'dm-external', patch: { pinned: true } },
+      { type: 'block', userId: 'u1', blocked: true },
+    ])
+    expect(checkpoints).toEqual(['evt-1', 'evt-2', 'evt-3'])
+    await unsubscribe()
+  })
+
   it('rejects non-positive Config.timeouts values, formats voice-transcript summaries, and aborts background work on stop()', async () => {
     expect(() => Config({ timeouts: { bridgeMs: 0 } } as any)).toThrow()
     expect(imEventSummary({
