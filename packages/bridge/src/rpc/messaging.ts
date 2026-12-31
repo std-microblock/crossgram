@@ -6,7 +6,7 @@ import type { ProjectedMessage } from '../message-store.js'
 import type { TlMessagePartRow } from '../models.js'
 import type { PlatformEventPublishResult } from '../platform-subscriptions.js'
 import {
-  IMMessageSendRejectedError, IMMessageTargetUnavailableError, isServiceMessage,
+  IMMessageSendRejectedError, IMMessageTargetUnavailableError, isServiceMessage, messagePartText,
   type IMConversationRef, type IMForwardMessagesOptions, type IMMediaInput, type IMMessage,
   type IMMessageInput, type IMMessageTarget, type IMPlatform, type IMReactionActor,
   type IMReactionContext, type IMReactionSummary, type IMTextEntity, type IMTransferOptions,
@@ -18,6 +18,7 @@ import { isRequestInboxConversation, REQUEST_RESOLVE_ERROR_MESSAGES } from '../r
 import type { IMStickerSendPlan } from '../sticker-provider.js'
 import { SystemPeerCallbackError, type SystemPeerResolution } from '../system-peer.js'
 import type { UploadedFile } from '../upload-manager.js'
+import type { VirtualForwardContent } from '../virtual-forward.js'
 import { mapConcurrent, type RecentPromiseCache, unixNow } from '../util/async.js'
 import { formatError } from '../util/json.js'
 import { clearDraftAfterSend, draftBeforeSend } from './drafts.js'
@@ -503,21 +504,44 @@ async function forwardMessagesNow(state: RpcState, req: tl.messages.RawForwardMe
   }
   const toId = state.resolveMessageTarget(req.toPeer, req.replyTo)
   state.assertWritableConversation(toId)
-  let fromId = req.fromPeer._ === 'inputPeerEmpty' ? undefined : state.resolvePeer(req.fromPeer)
+  // 合成 peer（合并转发的聊天记录就是其中一种）的消息没有落库，`resolvePeer`
+  // 认不出来。先问投影它的插件要存档内容，拿到就按复制语义转发。
+  const virtual = req.fromPeer._ === 'inputPeerEmpty'
+    ? undefined
+    : await state.options.virtualForward?.resolve(req.fromPeer, req.id)
+  let fromId = req.fromPeer._ === 'inputPeerEmpty'
+    ? undefined
+    : virtual ? virtual.conversation.id : state.resolvePeer(req.fromPeer)
   const selected: Array<{ projected: ProjectedMessage, part: TlMessagePartRow }> = []
-  for (const tlId of req.id) {
-    const projected = await state.store.findProjectedByTlId(state.sid, tlId, fromId, fromId === undefined ? 'direct' : undefined)
-    if (!projected) throw new RpcError(400, 'MSG_ID_INVALID')
-    if (fromId === undefined) fromId = projected.source.conversationId
-    else if (projected.source.conversationId !== fromId) throw new RpcError(400, 'MSG_ID_INVALID')
-    const part = projected.parts.find((c) => c.tlMessageId === tlId)
-    if (!part) throw new RpcError(400, 'MSG_ID_INVALID')
-    selected.push({ projected, part })
+  if (virtual) {
+    if (!virtual.messages.length) throw new RpcError(400, 'MSG_ID_INVALID')
+  } else {
+    for (const tlId of req.id) {
+      const projected = await state.store.findProjectedByTlId(state.sid, tlId, fromId, fromId === undefined ? 'direct' : undefined)
+      if (!projected) throw new RpcError(400, 'MSG_ID_INVALID')
+      if (fromId === undefined) fromId = projected.source.conversationId
+      else if (projected.source.conversationId !== fromId) throw new RpcError(400, 'MSG_ID_INVALID')
+      const part = projected.parts.find((c) => c.tlMessageId === tlId)
+      if (!part) throw new RpcError(400, 'MSG_ID_INVALID')
+      selected.push({ projected, part })
+    }
   }
   if (!fromId) throw new RpcError(400, 'MSG_ID_INVALID')
   const systemPeer = await state.systemPeers?.resolve(state.session, toId)
-  if (systemPeer) return forwardToSystemPeer(state, systemPeer, selected, req.randomId, excludeConnection, Boolean(req.dropMediaCaptions), dispatchKey)
-  const { sourceIds, sourceMessages, requiresCopy } = buildForwardTargets(selected, Boolean(req.dropMediaCaptions))
+  if (systemPeer) {
+    const input = virtual
+      ? virtualForwardInput(state, virtual, Boolean(req.dropMediaCaptions))
+      : systemPeerForwardInput(state, selected, Boolean(req.dropMediaCaptions))
+    return forwardToSystemPeer(state, systemPeer, input, req.randomId, excludeConnection, dispatchKey)
+  }
+  // 合成 peer 没有平台消息可以原生转发，永远走复制。
+  const { sourceIds, sourceMessages, requiresCopy } = virtual
+    ? {
+        sourceIds: virtual.messages.map((message) => message.sourceId),
+        sourceMessages: virtual.messages.map((message) => message.source),
+        requiresCopy: true,
+      }
+    : buildForwardTargets(selected, Boolean(req.dropMediaCaptions))
   let forwarded: IMMessage<any>[]
   try {
     forwarded = await actionsFor(state).forward({ id: fromId }, sourceIds, { id: toId }, { dropAuthor: requiresCopy ? true : req.dropAuthor, sourceMessages })
@@ -526,10 +550,11 @@ async function forwardMessagesNow(state: RpcState, req: tl.messages.RawForwardMe
   return publishForwardedMessages(state, toId, forwarded!, req.randomId, excludeConnection)
 }
 
-async function forwardToSystemPeer(
-  state: RpcState, resolution: SystemPeerResolution, selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
-  randomIds: Long[], excludeConnection?: ServerConnection, dropMediaCaptions = false, dispatchKey?: string,
-): Promise<tl.TypeUpdates> {
+function systemPeerForwardInput(
+  state: RpcState,
+  selected: readonly { projected: ProjectedMessage, part: TlMessagePartRow }[],
+  dropMediaCaptions: boolean,
+): IMMessageInput {
   const parts: IMMessageInput['parts'] = []
   const textSources = new Set<string>()
   const seenMedia = new Set<number>()
@@ -545,7 +570,45 @@ async function forwardToSystemPeer(
     if (!stored || sourcePart?.type !== 'media') throw new RpcError(400, 'MEDIA_INVALID')
     parts.push({ type: 'media', media: mediaInputFromOrigin(state, sourcePart.media) })
   }
-  const input: IMMessageInput = { parts }
+  return { parts }
+}
+
+/**
+ * 合成 peer 的内容按复制语义变成一条发送内容。贴纸、卡片这类合成 peer 才有
+ * 原样重发能力的部件留给适配器的复制转发去处理，这里只覆盖文本与媒体。
+ */
+function virtualForwardInput(
+  state: RpcState,
+  content: VirtualForwardContent,
+  dropMediaCaptions: boolean,
+): IMMessageInput {
+  const parts: IMMessageInput['parts'] = []
+  for (const { source } of content.messages) {
+    const media = source.content.parts.filter((part) => part.type === 'media')
+    if (!(dropMediaCaptions && media.length)) {
+      for (const part of source.content.parts) {
+        // 卡片与嵌套转发只有一句可读的标题，复制成文本比丢掉更接近原意。
+        if (part.type === 'card' || part.type === 'message-bundle') {
+          const text = messagePartText(part)
+          if (text) parts.push({ type: 'text', text })
+          continue
+        }
+        if (part.type === 'text') parts.push({ ...part })
+      }
+    }
+    for (const part of media) {
+      if (part.type !== 'media') continue
+      parts.push({ type: 'media', media: mediaInputFromOrigin(state, part.media) })
+    }
+  }
+  if (!parts.length) throw new RpcError(400, 'MESSAGE_FORWARD_FORBIDDEN')
+  return { parts }
+}
+
+async function forwardToSystemPeer(
+  state: RpcState, resolution: SystemPeerResolution, input: IMMessageInput,
+  randomIds: Long[], excludeConnection?: ServerConnection, dispatchKey?: string,
+): Promise<tl.TypeUpdates> {
   const peerId = resolution.peer.id
   const source: IMMessage = { ...state.systemPeers!.makeOutgoing(state.session, resolution, input), conversationId: peerId, outgoing: true }
   const dispatched: DispatchedSendResult = { peerId, source, input, systemPeer: resolution, uploads: [] }

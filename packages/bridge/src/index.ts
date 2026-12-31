@@ -42,6 +42,7 @@ import { parseEndpoint } from './synthetic.js'
 import { SystemPeerCallbackError, SystemPeerService } from './system-peer.js'
 import { UpdateManager } from './update-manager.js'
 import { UPLOAD_ABANDONED_TTL_MS, UploadManager } from './upload-manager.js'
+import { VirtualForwardSources } from './virtual-forward.js'
 import { unixNow } from './util/async.js'
 import { formatError } from './util/json.js'
 import { registerVoice, VoiceConfigSchema, type VoiceConfig, type VoiceRuntime } from './voice/index.js'
@@ -62,6 +63,7 @@ export * from './message-search.js'
 export * from './postgres-search.js'
 export * from './detached-message-projection.js'
 export * from './message-store.js'
+export * from './virtual-forward.js'
 export * from './platform-service.js'
 export * from './platform-subscriptions.js'
 export * from './platform-data.js'
@@ -215,6 +217,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
   const conversationMembers = new ConversationMemberStore(ctx.database)
   const uploads = new UploadManager(resolve(config.uploadPath ?? 'data/bridge-uploads'))
   const sendEchoes = new SendEchoes()
+  const virtualForward = new VirtualForwardSources()
   const loginTokens = new LoginTokenStore()
   const lp = config.linkPreview ?? {}
   const linkPreviews = new LinkPreviewService({
@@ -374,7 +377,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
   resolveBridgeSession = createSessionResolver({
     ctx, platforms, resources, store, drafts, notificationSettings, blockedPeers, dialogFolders,
     subscriptions, uploads, systemPeers, messageProjection, sendEchoes, conversationMembers,
-    linkPreviews, dcId, historyTrace, sync: syncEngine, sharedStates,
+    linkPreviews, dcId, historyTrace, sync: syncEngine, sharedStates, virtualForward,
     publishFolderPeers: (session, folderPeers, ptsCount, opts) => updates.publishFolderPeers(session, folderPeers, ptsCount, opts),
     stickerRpcFor: (p, s) => stickerRpcs.get(p, s),
     reactionRpcFor: (p, s) => reactionRpcs.get(p, s),
@@ -395,7 +398,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     historySync.touch(state.session.platformSessionId, rpcContext.mtprotoRpc?.request._)
     return state
   }
-  new MtprotoBridgeService(ctx, requireBridgeSession, dcId)
+  new MtprotoBridgeService(ctx, requireBridgeSession, dcId, virtualForward)
 
   const dashboard = registerDashboard({
     ctx, platforms, stickers, systemPeers, loginTokens, subscriptions, serverHost, serverPort, apiPrefix,

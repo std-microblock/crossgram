@@ -11,7 +11,7 @@ export { decodeBundleChatId, encodeBundleChatId, type BundleAddress } from './ad
 export { MergedForwardProjection, type BundleSessionState } from './projection.js'
 export {
   collectVirtualMessages, searchTranscript, selectTranscriptPage, snapshotPreview,
-  transcriptMessageId, type VirtualMessageIndex,
+  transcriptMessageId, transcriptMessageRank, type VirtualMessageIndex,
 } from './transcript.js'
 
 export function apply(ctx: Context): void {
@@ -28,4 +28,7 @@ export function apply(ctx: Context): void {
     if (event === 'deactivate') projection.releaseSession(binding.session.platformSessionId)
   })
   ctx.effect(() => () => projection.clear(), 'mergedForward.clear')
+  ctx.effect(() => ctx.mtprotoBridge.registerForwardSource({
+    resolve: (state, fromPeer, messageIds) => projection.forwardContent(state, fromPeer, messageIds),
+  }), 'mergedForward.forwardSource')
 }

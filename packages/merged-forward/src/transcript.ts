@@ -12,6 +12,13 @@ export function transcriptMessageId(rank: number, ordinal: number): number {
   return TRANSCRIPT_MESSAGE_ID_BASE + rank * TRANSCRIPT_MESSAGE_ID_STRIDE + ordinal
 }
 
+/** 聊天记录消息 ID 对应的归档序号；不是聊天记录里的 ID 时返回 `undefined`。 */
+export function transcriptMessageRank(messageId: number): number | undefined {
+  const offset = messageId - TRANSCRIPT_MESSAGE_ID_BASE
+  if (!Number.isSafeInteger(offset) || offset < 0) return
+  return Math.floor(offset / TRANSCRIPT_MESSAGE_ID_STRIDE)
+}
+
 export function chronologicalSnapshots(snapshots: readonly IMMessageSnapshot[]): IMMessageSnapshot[] {
   return snapshots
     .map((snapshot, index) => ({ snapshot, index }))

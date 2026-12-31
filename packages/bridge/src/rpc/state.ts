@@ -31,6 +31,7 @@ import type { SyncEngine } from '../sync-engine.js'
 import { makeUser } from '../synthetic.js'
 import type { SystemPeerResolution, SystemPeerService } from '../system-peer.js'
 import type { UploadedFile, UploadManager } from '../upload-manager.js'
+import type { VirtualForwardResolver } from '../virtual-forward.js'
 import { BoundedMap, KeyedQueue, RecentPromiseCache, SingleFlight, boolTl, clampInt, nextBackoffMs, profileMs, unixNow } from '../util/async.js'
 import { peerTlSeed, stableId } from '../util/ids.js'
 import { formatError, jsonEquals } from '../util/json.js'
@@ -78,6 +79,8 @@ export interface DialogRpcOptions {
   dialogFolders?: DialogFolderStore
   systemPeers?: SystemPeerService
   messageProjection?: MessageProjectionPipeline
+  /** Content of peers the relay projects instead of storing, e.g. merged-forward transcripts. */
+  virtualForward?: VirtualForwardResolver
   sendEchoes?: SendEchoes
   scheduled?: ScheduledMessageStore
   onScheduledChange?: () => void

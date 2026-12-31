@@ -25,6 +25,7 @@ import type { StickerRpc } from './sticker-rpc.js'
 import type { SyncEngine } from './sync-engine.js'
 import type { SystemPeerService } from './system-peer.js'
 import type { UploadManager } from './upload-manager.js'
+import { VirtualForwardSources, type VirtualForwardSource } from './virtual-forward.js'
 import { SingleFlight } from './util/async.js'
 
 export interface BridgeSessionIdentity {
@@ -100,6 +101,8 @@ export interface SessionResolverOptions {
   ) => Promise<tl.RawUpdates>
   /** Shared per-`platformSessionId` ID index map (defaults to an internal map). */
   sharedStates?: Map<string, SessionIndex>
+  /** Peers the relay only projects, so plugins can make their messages forwardable. */
+  virtualForward?: VirtualForwardSources
 }
 
 /** Public Cordis seam for feature plugins that extend authorized Bridge RPCs. */
@@ -109,12 +112,19 @@ export class MtprotoBridgeService extends Service {
     private readonly _resolveSession: BridgeSessionResolver,
     /** Data centre this bridge advertises for its own synthetic media locations. */
     readonly dcId = 1,
+    /** Peers the relay only projects, so plugins can make their messages forwardable. */
+    readonly virtualForward = new VirtualForwardSources(),
   ) {
     super(ctx, 'mtprotoBridge')
   }
 
   resolveSession(rpc: ServerRpcContext): Promise<BridgeSessionState> {
     return this._resolveSession(rpc)
+  }
+
+  /** Register forwarded content for a peer this plugin projects instead of the platform. */
+  registerForwardSource(source: VirtualForwardSource): () => void {
+    return this.virtualForward.register(source)
   }
 }
 
@@ -190,7 +200,7 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
     notificationSettings, blockedPeers, dialogFolders, subscriptions, uploads, systemPeers,
     onDraftUpdate, onTransferProgress, dcId = 1, historyTrace, onAuthorizedSession,
     sendEchoes, scheduled, onScheduledChange, conversationMembers, linkPreviews,
-    cardThumbnails, calendarUtcOffsetSeconds, sync, publishFolderPeers,
+    cardThumbnails, calendarUtcOffsetSeconds, sync, publishFolderPeers, virtualForward,
   } = options
   const generation = options.generation ?? {}
   const projection = options.messageProjection ?? new MessageProjectionPipeline(ctx)
@@ -238,7 +248,11 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
     await subscriptions.ensure(session)
     if (stateOptions.notifyRpc) await notifyAuthorizedSession(session, stateOptions.notifyRpc)
     const stickers = stickerRpcFor(platform, session)
-    const dialogs = new DialogRpc(platform, session, store, {
+    const state: BridgeSessionState = {
+      generation, platform, session, projection, stickers,
+      dialogs: undefined as never,
+    }
+    state.dialogs = new DialogRpc(platform, session, store, {
       uploads,
       onTransferProgress,
       dcId,
@@ -257,6 +271,9 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
       dialogFolders,
       systemPeers,
       messageProjection: projection,
+      virtualForward: virtualForward && {
+        resolve: (fromPeer, messageIds) => virtualForward.resolve(state, fromPeer, messageIds),
+      },
       sendEchoes,
       scheduled,
       onScheduledChange,
@@ -271,7 +288,7 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
         ctx.waterfall(ctx, 'bridge/speech/transcribe', input, () => undefined),
       ),
     })
-    return { generation, platform, session, projection, stickers, dialogs }
+    return state
   }
 
   const requireSession: ManagedBridgeSessionResolver = Object.assign(
