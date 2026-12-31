@@ -206,6 +206,17 @@ export function recordContactUsers(
   index.contactsRetryAt = 0
 }
 
+export function noteContactsFailure(
+  index: SessionIndex,
+  onTrace: ((format: string, ...args: unknown[]) => void) | undefined,
+  error: unknown,
+): void {
+  index.contactsFailureCount += 1
+  const delayMs = nextBackoffMs(index.contactsFailureCount, CONTACTS_RETRY_BASE_MS, CONTACTS_RETRY_MAX_MS)
+  index.contactsRetryAt = Date.now() + delayMs
+  onTrace?.('contacts hydration failed; retry in %dms: %s', delayMs, formatError(error))
+}
+
 export async function ensureSessionContacts(
   platform: IMPlatform<any> | undefined,
   session: PlatformSession,
@@ -234,10 +245,7 @@ export async function ensureSessionContacts(
         } while (cursor && platformUsers.length < 100_000)
         recordContactUsers(index, platformUsers, session.userId)
       } catch (error) {
-        index.contactsFailureCount += 1
-        const delayMs = nextBackoffMs(index.contactsFailureCount, CONTACTS_RETRY_BASE_MS, CONTACTS_RETRY_MAX_MS)
-        index.contactsRetryAt = Date.now() + delayMs
-        options?.onTrace?.('contacts hydration failed; retry in %dms: %s', delayMs, formatError(error))
+        noteContactsFailure(index, options?.onTrace, error)
         throw error
       }
     })

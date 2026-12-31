@@ -1405,6 +1405,20 @@ describe('DialogRpc', () => {
     expect(afterEmptySnapshot[0]).toMatchObject({ firstName: 'Bob', contact: undefined, mutualContact: undefined })
   })
 
+  it('backs off a failed contacts hydration across dialog RPCs', async () => {
+    const platform = new DialogTestPlatform()
+    platform.contactIds = ['alice']
+    const getContacts = vi.spyOn(platform, 'getContacts').mockRejectedValue(new Error('contacts unavailable'))
+    const rpc = new DialogRpc(platform, session, defaultStore)
+
+    await rpc.getDialogs(getDialogsRequest())
+    await rpc.getDialogs(getDialogsRequest())
+    await rpc.getPinnedDialogs(0)
+
+    expect(getContacts).toHaveBeenCalledTimes(1)
+    getContacts.mockRestore()
+  })
+
   it('hydrates contact flags on cold-start history, peer dialogs, and user RPCs before getDialogs', async () => {
     const platform = new DialogTestPlatform()
     platform.contactIds = ['alice']
