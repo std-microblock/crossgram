@@ -2854,7 +2854,8 @@ describe('UpdateManager', () => {
       sharedStates,
     })
 
-    // Cold start: neither getDialogs nor getContacts has been called yet.
+    // Cold start: neither getDialogs nor getContacts has been called yet; session activation warms the address book.
+    await manager.warmContacts(session)
     const aliceConv: IMConversation = { id: 'alice', kind: 'direct', title: 'Alice' }
     const incomingFromAlice: IMMessage = {
       id: 'alice-in-1', conversationId: aliceConv.id, senderId: 'alice', timestamp: 100,
@@ -2952,6 +2953,7 @@ describe('UpdateManager', () => {
       },
     }
     const { store, manager, updateStore } = await createHarness(undefined, contactsPlatform)
+    await manager.warmContacts(session)
     const aliceRow = await store.upsertUser(session, { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } })
     const bobRow = await store.upsertUser(session, { id: 'bob', firstName: 'Bob' })
     const selfRow = await store.upsertUser(session, { id: session.userId, firstName: 'Current' })
@@ -3022,5 +3024,112 @@ describe('UpdateManager', () => {
     ) as tl.updates.RawChannelDifference
     const chanAlice = channelDiff.users.find((u): u is tl.RawUser => u._ === 'user' && u.id === aliceRow.id)
     expect(chanAlice).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+  })
+
+  it('does not block live updates on a slow contacts fetch and applies flags once hydration completes', async () => {
+    let releaseContacts!: () => void
+    const contactsGate = new Promise<void>((resolve) => { releaseContacts = resolve })
+    const getContacts = vi.fn(async () => {
+      await contactsGate
+      return { users: [{ id: 'alice', firstName: 'Alice', displayId: '1345040061', metadata: { qq: '1345040061' } }] }
+    })
+    const contactsPlatform: IMPlatform = { ...platform, getContacts }
+    const { store, manager, sent } = await createHarness(undefined, contactsPlatform)
+    const aliceConv: IMConversation = {
+      id: '1:alice', kind: 'direct', title: 'Alice', metadata: { qqPeerUid: 'alice', qq: '1345040061' },
+    }
+    const incoming = (id: string, timestamp: number): IMMessage => ({
+      id, conversationId: aliceConv.id, senderId: 'alice', timestamp,
+      sender: { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } },
+      content: { parts: [{ type: 'text', text: id }] },
+    })
+    const first = incoming('slow-contact-1', 100)
+    // The contact list request is still pending, but message publication must return immediately.
+    await manager.publish(session, {
+      event: { type: 'message', conversation: aliceConv, message: first },
+      result: await store.ingest(session, aliceConv, first),
+    })
+    const firstUser = (roundTrip(sent[0].update) as tl.RawUpdates).users
+      .find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Alice')
+    expect(firstUser?.contact).toBeFalsy()
+    expect(getContacts).toHaveBeenCalledTimes(1)
+
+    releaseContacts()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const second = incoming('slow-contact-2', 101)
+    await manager.publish(session, {
+      event: { type: 'message', conversation: aliceConv, message: second },
+      result: await store.ingest(session, aliceConv, second),
+    })
+    const secondUser = (roundTrip(sent[1].update) as tl.RawUpdates).users
+      .find((u): u is tl.RawUser => u._ === 'user' && u.firstName === 'Alice')
+    expect(secondUser).toMatchObject({ firstName: 'Alice', contact: true, mutualContact: true })
+    expect(getContacts).toHaveBeenCalledTimes(1)
+  })
+
+  it('backs off failed contacts hydration instead of retrying on every live update and difference', async () => {
+    const getContacts = vi.fn(async () => { throw new Error('QQNT bridge request timed out after 20000ms') })
+    const contactsPlatform: IMPlatform = { ...platform, getContacts }
+    const { store, manager, updateStore } = await createHarness(undefined, contactsPlatform)
+    const aliceConv: IMConversation = { id: '1:alice', kind: 'direct', title: 'Alice', metadata: { qqPeerUid: 'alice' } }
+    const ingest = async (id: string, timestamp: number) => {
+      const message: IMMessage = {
+        id, conversationId: aliceConv.id, senderId: 'alice', timestamp,
+        sender: { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } },
+        content: { parts: [{ type: 'text', text: id }] },
+      }
+      await manager.publish(session, {
+        event: { type: 'message', conversation: aliceConv, message },
+        result: await store.ingest(session, aliceConv, message),
+      })
+    }
+    await ingest('failed-contact-1', 100)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(getContacts).toHaveBeenCalledTimes(1)
+
+    await ingest('failed-contact-2', 101)
+    await manager.getDifference(session.platformSessionId, {
+      _: 'updates.getDifference', pts: 1, date: 0, qts: 0,
+    }, session)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(getContacts).toHaveBeenCalledTimes(1)
+    expect(await updateStore.getAfter(session.platformSessionId, 'account', 0, 100)).not.toHaveLength(0)
+  })
+
+  it('matches QQ direct conversation ids against cached contacts without forcing a recheck', async () => {
+    const sharedStates = new Map<string, SessionIndex>()
+    const getContacts = vi.fn(async () => ({
+      users: [{ id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } }],
+    }))
+    const contactsPlatform: IMPlatform = { ...platform, getContacts }
+    const { ctx, store, updateStore } = await createHarness(undefined, contactsPlatform)
+    const index = new SessionIndex()
+    sharedStates.set(session.platformSessionId, index)
+    const sharedManager = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, contactsPlatform),
+      store,
+      updateStore,
+      sendUpdate: () => 1,
+      dcId: 1,
+      sharedStates,
+    })
+    await sharedManager.warmContacts(session)
+    expect(getContacts).toHaveBeenCalledTimes(1)
+    index.contactsHydratedAt = Date.now() - 120_000
+    const conversation: IMConversation = {
+      id: '1:alice', kind: 'direct', title: 'Alice', metadata: { qqPeerUid: 'alice', qq: '1345040061' },
+    }
+    const message: IMMessage = {
+      id: 'qq-direct-1', conversationId: conversation.id, senderId: 'alice', timestamp: 100,
+      sender: { id: 'alice', firstName: 'Alice', metadata: { qq: '1345040061' } },
+      content: { parts: [{ type: 'text', text: 'hello' }] },
+    }
+    await sharedManager.publish(session, {
+      event: { type: 'message', conversation, message },
+      result: await store.ingest(session, conversation, message),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(getContacts).toHaveBeenCalledTimes(1)
   })
 })

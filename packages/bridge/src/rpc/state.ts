@@ -31,7 +31,7 @@ import type { SyncEngine } from '../sync-engine.js'
 import { makeUser } from '../synthetic.js'
 import type { SystemPeerResolution, SystemPeerService } from '../system-peer.js'
 import type { UploadedFile, UploadManager } from '../upload-manager.js'
-import { BoundedMap, KeyedQueue, RecentPromiseCache, SingleFlight, boolTl, clampInt, profileMs, unixNow } from '../util/async.js'
+import { BoundedMap, KeyedQueue, RecentPromiseCache, SingleFlight, boolTl, clampInt, nextBackoffMs, profileMs, unixNow } from '../util/async.js'
 import { peerTlSeed, stableId } from '../util/ids.js'
 import { formatError, jsonEquals } from '../util/json.js'
 
@@ -42,6 +42,8 @@ export const MAX_CACHED_PEER_INDEX_ENTRIES = 100_000
 const PEER_HYDRATION_TTL_MS = 5_000
 const REACTION_REFRESH_FAILURE_COOLDOWN_MS = 30_000
 const CONTACTS_RECHECK_TTL_MS = 60_000
+const CONTACTS_RETRY_BASE_MS = 10_000
+const CONTACTS_RETRY_MAX_MS = 5 * 60_000
 
 export type MentionReadPublisher = (
   session: PlatformSession, conversation: IMConversation, tlMessageIds: readonly number[],
@@ -148,6 +150,8 @@ export class SessionIndex {
   readonly dispatchedForwards = new BoundedMap<string, DispatchedForwardResult>(1_024)
   contactsHydrated = false
   contactsHydratedAt = 0
+  contactsFailureCount = 0
+  contactsRetryAt = 0
   contactsCache?: { value: tl.contacts.RawContacts, at: number }
   selfId = 0
   selfUser?: IMUser
@@ -157,6 +161,8 @@ export class SessionIndex {
   invalidateContacts(): void {
     this.contactsHydrated = false
     this.contactsHydratedAt = 0
+    this.contactsFailureCount = 0
+    this.contactsRetryAt = 0
     this.contactsCache = undefined
   }
 
@@ -196,6 +202,19 @@ export function recordContactUsers(
   index.peerUsers.clear()
   index.contactsHydrated = true
   index.contactsHydratedAt = Date.now()
+  index.contactsFailureCount = 0
+  index.contactsRetryAt = 0
+}
+
+export function noteContactsFailure(
+  index: SessionIndex,
+  onTrace: ((format: string, ...args: unknown[]) => void) | undefined,
+  error: unknown,
+): void {
+  index.contactsFailureCount += 1
+  const delayMs = nextBackoffMs(index.contactsFailureCount, CONTACTS_RETRY_BASE_MS, CONTACTS_RETRY_MAX_MS)
+  index.contactsRetryAt = Date.now() + delayMs
+  onTrace?.('contacts hydration failed; retry in %dms: %s', delayMs, formatError(error))
 }
 
 export async function ensureSessionContacts(
@@ -212,19 +231,26 @@ export async function ensureSessionContacts(
     && Date.now() - index.contactsHydratedAt >= CONTACTS_RECHECK_TTL_MS,
   )
   if (index.contactsHydrated && !needsRecheck) return true
+  // 连续失败时退避，避免消息发布、difference 与对话 RPC 每次都重新拉取完整通讯录。
+  if (Date.now() < index.contactsRetryAt) return index.contactsHydrated
   try {
     await index.contactsHydration.run('hydrate', async () => {
-      const platformUsers: IMUser<any>[] = []
-      let cursor: string | undefined
-      do {
-        const page = await platform.getContacts!(session, { cursor, limit: 500 })
-        platformUsers.push(...page.users)
-        cursor = page.nextCursor
-      } while (cursor && platformUsers.length < 100_000)
-      recordContactUsers(index, platformUsers, session.userId)
+      try {
+        const platformUsers: IMUser<any>[] = []
+        let cursor: string | undefined
+        do {
+          const page = await platform.getContacts!(session, { cursor, limit: 500 })
+          platformUsers.push(...page.users)
+          cursor = page.nextCursor
+        } while (cursor && platformUsers.length < 100_000)
+        recordContactUsers(index, platformUsers, session.userId)
+      } catch (error) {
+        noteContactsFailure(index, options?.onTrace, error)
+        throw error
+      }
     })
-  } catch (error) {
-    options?.onTrace?.('contacts hydration failed: %s', formatError(error))
+  } catch {
+    // 上面已经记录失败与退避；调用方只看当前是否已有可用的联系人缓存。
   }
   return index.contactsHydrated
 }

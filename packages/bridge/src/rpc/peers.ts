@@ -13,7 +13,7 @@ import { clampLimit, formatError } from '../util/json.js'
 import { ensureTopics, materializeTopic } from './history.js'
 import { peerNotifySettings } from './notifications.js'
 import {
-  clampPageLimit, dialogReferencedUserIds, directConversationUser, recordContactUsers, uniqueById,
+  clampPageLimit, dialogReferencedUserIds, directConversationUser, noteContactsFailure, recordContactUsers, uniqueById,
   type MaterializedMessage, type MemberPageState, type RpcState,
 } from './state.js'
 
@@ -74,8 +74,9 @@ export async function getCachedContacts(state: RpcState): Promise<tl.contacts.Ra
 
 export async function ensureContactsHydrated(state: RpcState): Promise<void> {
   if (state.index.contactsHydrated || !state.platform.getContacts) return
+  if (Date.now() < state.index.contactsRetryAt) return
   try { await state.index.contactsHydration.run('hydrate', () => getContacts(state).then(() => undefined)) }
-  catch (error) { state.options.onTrace?.('contacts hydration failed: %s', formatError(error)) }
+  catch (error) { noteContactsFailure(state.index, state.options.onTrace, error) }
 }
 
 export async function searchContacts(state: RpcState, req: tl.contacts.RawSearchRequest): Promise<tl.contacts.RawFound> {

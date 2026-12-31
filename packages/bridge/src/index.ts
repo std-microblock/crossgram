@@ -336,6 +336,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     onConversationUpdated: (sid, conversation) => resolveBridgeSession?.updateConversationCache(sid, conversation),
     onSessionActivated: (session) => {
       void syncEngine.onSessionActivated(session).catch((error) => log.warn('sync activation failed: %s', formatError(error)))
+      void updates.warmContacts(session).catch((error) => log.warn('contacts warmup failed: %s', formatError(error)))
     },
     onSessionDeactivated: (session) => {
       syncEngine.onSessionDeactivated(session.platformSessionId)
@@ -442,6 +443,7 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
       return
     }
     void syncEngine.onSessionActivated(binding.session).catch((error) => log.warn('sync activation failed: %s', formatError(error)))
+    void updates.warmContacts(binding.session).catch((error) => log.warn('contacts warmup failed: %s', formatError(error)))
     void systemPeers.bootstrap(binding.session).catch((error) => log.warn('system peer bootstrap failed: %s', formatError(error)))
   })
   ctx.on('im-platform/change', (event, platformId, platform) => {
