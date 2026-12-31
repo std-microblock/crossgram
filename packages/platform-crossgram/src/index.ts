@@ -944,7 +944,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
       case 'message-reactions': return {
         type: 'message-reactions', eventId: input.eventId, conversation, target: input.target, timestamp: input.timestamp,
         context: {
-          available: conversation.kind === 'group' ? this.reactions.catalog?.context.available ?? [] : [],
+          available: conversation.kind === 'group' ? this.reactions.availableFor(input.context) : [],
           reactions: input.context.reactions,
           maxSelected: conversation.kind === 'group' ? input.context.maxSelected : 0,
         },
@@ -961,7 +961,7 @@ export class QQNTPlatform implements IMPlatform<QQMediaLocator> {
     const resolved = this.splitOutgoing.get(input.id) ?? input
     return mapMessage(
       conversationId ? { ...resolved, conversationId } : resolved,
-      this.reactions.catalog,
+      this.reactions.viewFor(resolved.reactionContext),
       this.stickerProviderId,
       (media) => this.mediaPreviews.project(media),
     )
