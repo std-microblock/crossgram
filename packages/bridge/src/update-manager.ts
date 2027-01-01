@@ -469,6 +469,13 @@ export class UpdateManager {
       const reset = await buildTooLong?.(channelId, state.pts)
       onTrace?.(`channel difference ${reset ? 'reset' : 'gap without reset'} channel=%d pts=%d latestPts=%d reason=%s`, channelId, request.pts, state.pts, reason)
       if (reset) return reset
+      // 需要重置却构造不出 TooLong（例如进程刚重启、内存索引还没登记该频道）时，绝不能返回带最新 pts 的
+      // empty：客户端会把本地频道 pts 直接跳到 state.pts 并静默跳过整段错过的消息（表现为「只有点开会话
+      // 才拉到新消息」）。保持客户端游标原地、让它短轮询重试，直到能给出真实的 reset 或补齐。
+      // `backlog` 例外：日志连续可补，逐页灌下去仍然正确（只是慢）；未提供 buildTooLong 的调用方保留旧行为。
+      if (buildTooLong && reason !== 'backlog') {
+        return { _: 'updates.channelDifferenceEmpty', final: true, pts: request.pts, timeout: PENDING_CHANNEL_POLL_TIMEOUT_SECONDS }
+      }
     }
     if (!deliveries.length) return { _: 'updates.channelDifferenceEmpty', final: true, pts: state.pts, timeout: CHANNEL_POLL_TIMEOUT_SECONDS }
     const { firstIncomplete, ready, page } = takeReadyPage(deliveries, clampInt(request.limit, 100, 1, 100))
