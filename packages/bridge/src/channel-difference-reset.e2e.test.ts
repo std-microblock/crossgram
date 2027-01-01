@@ -13,6 +13,7 @@ import { defineModels } from './models.js'
 import type { IMMessage, IMPlatform, PlatformSession } from './platform.js'
 import { MessageProjectionPipeline } from './projection/pipeline.js'
 import { UpdateManager } from './update-manager.js'
+import { peerTlSeed, stableId } from './util/ids.js'
 
 const platformsFor = (id: string, target: IMPlatform) => ({
   get: (key: string) => key === id ? target : undefined,
@@ -148,6 +149,51 @@ describe('channel difference reset', () => {
     )).toMatchObject({ source: { id: messages.at(-1)!.id } })
     // 响应要能按 TL 编码，客户端才拿得到。
     expect(() => wireRoundTrip(tooLong)).not.toThrow()
+  })
+
+  it('builds the reset dialog when the in-memory peer index is cold after a restart', async () => {
+    const { ctx, store, updateStore } = await createStore()
+    const projection = new MessageProjectionPipeline(new Context())
+    const rpc = new DialogRpc(platform, session, store)
+    const updates = new UpdateManager({
+      database: ctx.database,
+      platforms: platformsFor(session.platformId, platform),
+      store,
+      updateStore,
+      sendUpdate: () => 0,
+      messageProjection: projection,
+    })
+    await store.ingestDialogs(session, [{
+      conversation, unreadCount: 0, lastMessage: messages.at(-1),
+    }])
+    await store.ingestMany(session, conversation, messages, { allocation: 'history' })
+    // 服务器刚重启 / 该会话还没被任何 RPC 触碰：不经过 rpc.peerTlId，直接算出频道 ID，
+    // 模拟醒来客户端在 getDialogs 之前就来补频道差量时的冷索引。
+    const channelId = stableId(peerTlSeed(session.platformSessionId, conversation.id))
+    const delivery = await store.prepareUpdateDelivery(
+      'cold-reset-channel-update', session.platformSessionId, 1_201, messages.at(-1)!.timestamp, channelId,
+    )
+    await updateStore.setPayload('cold-reset-channel-update', {
+      _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
+    })
+
+    const result = await updates.getChannelDifference(
+      session.platformSessionId,
+      {
+        _: 'updates.getChannelDifference',
+        channel: { _: 'inputChannel', channelId, accessHash: Long.ZERO },
+        filter: { _: 'channelMessagesFilterEmpty' },
+        pts: 1,
+        limit: 100,
+      },
+      (requestedChannelId, latestPts) => rpc.channelDifferenceTooLong(requestedChannelId, latestPts),
+    )
+
+    // 不能退化成 channelDifferenceEmpty{pts: state.pts}（会把客户端 pts 悄悄推到最新、丢掉中间消息）。
+    expect(result._).toBe('updates.channelDifferenceTooLong')
+    expect((result as tl.updates.RawChannelDifferenceTooLong).dialog).toMatchObject({
+      _: 'dialog', peer: { _: 'peerChannel', channelId }, pts: 1_202,
+    })
   })
 
   it('still streams a contiguous window so an up-to-date client keeps its local history', async () => {

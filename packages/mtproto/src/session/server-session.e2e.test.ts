@@ -501,7 +501,7 @@ function serverSessionId(key: ClientKey, data: Uint8Array): Long {
 
 async function startServer(
   onDebug?: (event: MtprotoDebugEvent) => void,
-  options: { rsaKey?: ServerRsaKey, authKeyStore?: AuthKeyStore } = {},
+  options: { rsaKey?: ServerRsaKey, authKeyStore?: AuthKeyStore, clientResumeGapMs?: number } = {},
 ): Promise<{
   ctx: Context
   port: number
@@ -526,6 +526,7 @@ async function startServer(
   await timer
   const fiber = ctx.plugin(Mtproto, {
     port: 0, host: '127.0.0.1', rsaKey, authKeyStore: options.authKeyStore,
+    clientResumeGapMs: options.clientResumeGapMs,
   })
   await fiber
   const disposeDebug = onDebug ? ctx.on('mtproto/debug', onDebug) : undefined
@@ -645,6 +646,42 @@ async function startServer(
 }
 
 describe('e2e: obfuscated transport + PFS + RPC', () => {
+  it('sends updatesTooLong after a silent connection resumes even for an RPC that is served without a bridge session', async () => {
+    await crypto.initialize?.()
+    // 手机整夜休眠：连接在服务端不被关掉（推送重置 socket 空闲超时），醒来后客户端发的第一条 RPC
+    // 往往是 `account.updateStatus` 这类不经过 resolveSession 的存根。补差提示必须在协议层发出。
+    const { port, pubKey, stop } = await startServer(undefined, { clientResumeGapMs: 80 })
+    const client = await TestClient.connect(port)
+    try {
+      const key = await doClientHandshake(client, pubKey, false)
+      const sessionId = new Long(0x51515151, 0x51515151)
+      const sendRpc = (query: { _: string }, sub: number) => client.send(clientEncrypt(
+        key, serializeInitializedRpc(query), key.salt, sessionId, sub,
+      ))
+
+      await sendRpc({ _: 'updates.getState' }, 4)
+      expect(await readRpcResult(client, key)).toMatchObject({ _: 'updates.state' })
+
+      // 紧接着的 RPC 不算恢复：不会夹带 updatesTooLong。
+      await sendRpc({ _: 'help.getConfig' }, 6)
+      expect(await readRpcResult(client, key)).toMatchObject({ _: 'config', thisDc: 1 })
+
+      // 静默超过阈值后的第一条 RPC（存根，不解析 bridge 会话）：响应之后必须补发 updatesTooLong。
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      await sendRpc({ _: 'help.getConfig' }, 8)
+      expect(await readRpcResult(client, key)).toMatchObject({ _: 'config', thisDc: 1 })
+      const recovery = await readServerObject(client, key, (value) => value._ === 'updatesTooLong')
+      expect(recovery.value).toEqual({ _: 'updatesTooLong' })
+
+      // 恢复后的正常对话不再重复触发。
+      await sendRpc({ _: 'updates.getState' }, 10)
+      expect(await readRpcResult(client, key)).toMatchObject({ _: 'updates.state' })
+    } finally {
+      client.close()
+      await stop()
+    }
+  })
+
   it('routes a real encrypted RPC through packet and RPC derived-context fibers', async () => {
     await crypto.initialize?.()
     const { ctx, port, pubKey, stop } = await startServer()

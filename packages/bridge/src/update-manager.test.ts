@@ -241,6 +241,30 @@ describe('UpdateManager', () => {
     expect(buildTooLong).toHaveBeenCalledWith(channelId, 5)
   })
 
+  it('keeps a channel cursor in place when a reset is needed but the dialog cannot be built', async () => {
+    const { store, updateStore, manager } = await createHarness(2)
+    const channelId = 4326
+    for (let index = 0; index < 4; index++) {
+      const key = `no-reset-${index}`
+      const delivery = await store.prepareUpdateDelivery(key, session.platformSessionId, 1, 100 + index, channelId)
+      await updateStore.setPayload(key, {
+        _: 'updates', updates: [], users: [], chats: [], date: delivery.date, seq: delivery.seq,
+      })
+    }
+    const buildTooLong = vi.fn(async () => undefined)
+
+    const result = await manager.getChannelDifference(
+      session.platformSessionId,
+      channelDifferenceRequest(channelId, 1),
+      buildTooLong,
+    )
+
+    // 不能返回 state.pts（5）：客户端会直接把本地频道 pts 跳到 5，静默跳过中间这段消息。
+    expect(result).toMatchObject({
+      _: 'updates.channelDifferenceEmpty', final: true, pts: 1, timeout: 1,
+    })
+  })
+
   it('keeps streaming a contiguous window instead of asking for a reset', async () => {
     const { store, updateStore, manager } = await createHarness()
     const channelId = 4322

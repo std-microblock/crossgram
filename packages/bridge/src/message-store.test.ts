@@ -1716,6 +1716,68 @@ describe('MessageStore', () => {
     expect(second).toEqual([1])
   })
 
+  it('serializes update-state allocation across concurrent PostgreSQL publishes', async () => {
+    // PostgreSQL 的 READ COMMITTED 事务不会给 `mtproto_update_state` 行加锁：
+    // 两条并发的 prepareUpdateDelivery 都读到同一份 pts/seq，各自写回同一份快照，
+    // 结果两份 delivery 拿到相同的 seq（同 scope 时连 pts 也相同），客户端按 seq/pts 去重
+    // 只应用其中一条，另一条消息永久丢失（直到点开会话重新拉历史）。
+    const states = new Map<string, Record<string, unknown>>()
+    const pgDriver = { constructor: { name: 'postgres' } }
+    const tx = {
+      get: async (table: string, query: Record<string, unknown>) => {
+        const key = table === 'mtproto_update_state'
+          ? String(query.platformSessionId)
+          : `${table}:${String(query.id ?? query.platformSessionId)}`
+        const snapshot = states.get(key)
+        // 模拟 SELECT 与 ON CONFLICT 更新之间的真实数据库往返延迟。
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return snapshot ? [{ ...snapshot }] : []
+      },
+      upsert: async (table: string, rows: Array<Record<string, unknown>>) => {
+        for (const row of rows) {
+          const key = table === 'mtproto_update_state'
+            ? String(row.platformSessionId)
+            : `${table}:${String(row.id)}`
+          states.set(key, { ...row })
+        }
+      },
+    }
+    const fakeDb = {
+      getDriver: () => pgDriver,
+      withTransaction: async <T>(fn: (db: unknown) => Promise<T>) => fn(tx),
+    } as unknown as Database
+    const store = new MessageStore(fakeDb, undefined, new MemoryUpdateStoreBackend())
+
+    const channelId = 4_242
+    const [channelDelivery, accountDelivery] = await Promise.all([
+      // 入站群消息：频道 scope，推进频道 pts 与账号 seq。
+      store.prepareUpdateDelivery('sid:message:m1', 'sid', 1, 100, channelId),
+      // 另一台设备正在保存草稿：账号 scope 的无 pts 更新，只推进账号 seq。
+      store.prepareUpdateDelivery('sid:acct:draft', 'sid', 0, 100),
+    ])
+    expect(accountDelivery.seq).not.toBe(channelDelivery.seq)
+    expect(new Set([accountDelivery.seq, channelDelivery.seq])).toEqual(new Set([1, 2]))
+    expect(channelDelivery.pts).toBe(2)
+    expect(channelDelivery.ptsCount).toBe(1)
+    expect(accountDelivery.ptsCount).toBe(0)
+
+    // 同 scope 的并发分配必须拿到连续且互不重复的 pts。
+    const [first, second] = await Promise.all([
+      store.prepareUpdateDelivery('sid:acct:a', 'sid', 1, 101),
+      store.prepareUpdateDelivery('sid:acct:b', 'sid', 1, 101),
+    ])
+    expect(new Set([first.seq, second.seq]).size).toBe(2)
+    expect(new Set([first.pts, second.pts]).size).toBe(2)
+
+    // RPC 预留 pts（编辑/删除/转发回退）与消息发布并发时也不能互相覆盖。
+    const [reserved, delivered] = await Promise.all([
+      store.advancePts('sid', 1, 102, channelId),
+      store.prepareUpdateDelivery('sid:message:m2', 'sid', 1, 102, channelId),
+    ])
+    expect(new Set([reserved.pts, delivered.pts]).size).toBe(2)
+    expect(Math.abs(reserved.pts - delivered.pts)).toBe(1)
+  })
+
   it('hydrates legacy metadata-backed reply, senderTitle, recalled, reactionMaxSelected, and conversation role fields', async () => {
     const { ctx, store } = await createStore()
     const selfPermissions = {

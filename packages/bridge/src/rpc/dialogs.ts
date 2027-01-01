@@ -195,8 +195,14 @@ export async function getPinnedDialogs(state: RpcState, folderId = 0): Promise<t
 
 export async function channelDifferenceTooLong(state: RpcState, channelId: number, latestPts?: number): Promise<tl.updates.RawChannelDifferenceTooLong | undefined> {
   await ensureContactsHydrated(state)
-  const peerId = state.index.tlToPeer.get(channelId)
-  if (!peerId) return
+  let peerId = state.index.tlToPeer.get(channelId)
+  if (peerId === undefined) {
+    // 进程刚重启或该会话还没被任何 RPC 触碰时内存索引是冷的；不先补齐就会返回 undefined，
+    // 调用方随后退化成 channelDifferenceEmpty 把客户端 pts 直接推到最新、静默丢掉中间消息。
+    await state.hydratePeers()
+    peerId = state.index.tlToPeer.get(channelId)
+  }
+  if (peerId === undefined) return
   const dialog = (await state.store.readDialogs(state.sid, [peerId]))[0]
     ?? (await state.loadDialogPage({ limit: 100 })).dialogs.find((d) => d.conversation.id === peerId)
   if (!dialog) return
