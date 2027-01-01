@@ -102,7 +102,9 @@ export class MessageStore {
   /** 仅 SQLite 使用的跨门面写序列化链（按底层驱动实例隔离）；PostgreSQL 按会话粒度并发执行事务。 */
   private static readonly _sqliteWriteTails = new WeakMap<object, Promise<void>>()
   private static readonly _conversationWriteQueues = new WeakMap<object, KeyedQueue>()
+  private static readonly _updateStateQueues = new WeakMap<object, KeyedQueue>()
   private readonly _fallbackConversationQueue = new KeyedQueue()
+  private readonly _fallbackUpdateStateQueue = new KeyedQueue()
   private _revision = 0
   private _peerRevision = 0
   private readonly _search = new SearchCacheState()
@@ -909,15 +911,20 @@ export class MessageStore {
 
   async advancePts(platformSessionId: string, ptsCount: number, date: number, channelId?: number) {
     if (!Number.isSafeInteger(ptsCount) || ptsCount <= 0) throw new RangeError('pts count must be a positive integer')
-    return this._tx(async (db) => (await this._bumpUpdateState(db, platformSessionId, ptsCount, date, { channelId })).state)
+    return this._updateStateQueue().run(platformSessionId, () =>
+      this._tx(async (db) => (await this._bumpUpdateState(db, platformSessionId, ptsCount, date, { channelId })).state))
   }
 
   advanceUpdateState(platformSessionId: string, ptsCount: number, date: number) {
-    return this._tx(async (db) => (await this._bumpUpdateState(db, platformSessionId, ptsCount, date, { advanceSeq: true, clampDate: true })).state)
+    return this._updateStateQueue().run(platformSessionId, () =>
+      this._tx(async (db) => (await this._bumpUpdateState(db, platformSessionId, ptsCount, date, { advanceSeq: true, clampDate: true })).state))
   }
 
   prepareUpdateDelivery(eventKey: string, platformSessionId: string, ptsCount: number, date: number, channelId?: number) {
-    return this._write(async () => {
+    // `_bumpUpdateState` 是「读当前 pts/seq → 写回」的读改写：PostgreSQL 的 READ COMMITTED 事务不会给
+    // `mtproto_update_state` 行加锁，并发的两条发布都会读到同一份快照，写回后得到相同的 seq（同 scope
+    // 连 pts 也相同）。客户端按 seq/pts 去重时只应用其中一条，另一条更新会永久丢失。按会话串行分配。
+    return this._updateStateQueue().run(platformSessionId, () => this._write(async () => {
       const claimedAt = unixNow()
       const existing = await this._updateStore.get(eventKey)
       if (existing) {
@@ -930,7 +937,7 @@ export class MessageStore {
         eventKey, platformSessionId, scope: updateScope(channelId), pts: allocated.state.pts, ptsCount,
         seq: allocated.seq, date: allocated.date, published: false, claimedAt, payload: null,
       })
-    }, { operation: 'prepare-update-delivery' })
+    }, { operation: 'prepare-update-delivery' }))
   }
 
   listConversationUnreads(platformSessionId: string): Promise<Array<{ platformConversationId: string, unreadCount: number }>> {
@@ -1381,6 +1388,15 @@ export class MessageStore {
     if (!driver) return this._fallbackConversationQueue
     let queue = MessageStore._conversationWriteQueues.get(driver)
     if (!queue) MessageStore._conversationWriteQueues.set(driver, queue = new KeyedQueue())
+    return queue
+  }
+
+  /** 串行化 `mtproto_update_state` / `mtproto_channel_update_state` 的读改写，避免并发发布拿到相同的 pts/seq。 */
+  private _updateStateQueue(): KeyedQueue {
+    const driver = getDatabaseDriver(this._database)
+    if (!driver) return this._fallbackUpdateStateQueue
+    let queue = MessageStore._updateStateQueues.get(driver)
+    if (!queue) MessageStore._updateStateQueues.set(driver, queue = new KeyedQueue())
     return queue
   }
 
