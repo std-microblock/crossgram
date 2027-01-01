@@ -34,7 +34,15 @@ export type DatabaseUpdateStoreConfig = Config
 const DEFAULT_RETENTION = 10_000
 const DEFAULT_RETENTION_SECONDS = 3 * 24 * 3600
 const RETENTION_SWEEP_INTERVAL_MS = 5 * 60 * 1000
-const CHANNEL_SCOPE_RANGE = { $gte: 'channel:', $lt: 'channel;' } as const
+/**
+ * 频道 scope 前缀过滤。
+ *
+ * 不能用 `{ $gte: 'channel:', $lt: 'channel;' }` 这种依赖默认排序规则的字节区间：PostgreSQL 生产库的
+ * 默认排序规则是 en_US.UTF-8（标点在第一级被忽略），`'channel:10' < 'channel;'` 判为 false，区间
+ * 一条都匹配不到；而 SQLite（二进制排序）下同样写法是正常的，所以本地单测无法发现。`$startsWith`
+ * 在 PostgreSQL 上是 `LIKE 'channel:%'`、SQLite 上是 `GLOB 'channel:*'`，都与排序规则无关。
+ */
+const CHANNEL_SCOPE_FILTER = { $startsWith: 'channel:' } as const
 
 /**
  * 条数上限一次裁掉多少条余量。
@@ -190,7 +198,7 @@ export class DatabaseUpdateStore extends UpdateStore {
       platformSessionId,
       date: { $gte: date },
       ptsCount: { $gt: 0 },
-      scope: CHANNEL_SCOPE_RANGE,
+      scope: CHANNEL_SCOPE_FILTER,
       payload: { $exists: true },
     }).groupBy('scope', (row) => ({
       pts: $.max(row.pts),
@@ -221,7 +229,7 @@ export class DatabaseUpdateStore extends UpdateStore {
       platformSessionId,
       ptsCount: 0,
       date: { $gte: date },
-      scope: CHANNEL_SCOPE_RANGE,
+      scope: CHANNEL_SCOPE_FILTER,
       payload: { $exists: true },
     }).orderBy('seq', 'desc').orderBy('messageId', 'desc').limit(capped).execute()
     return rows.reverse().map(decodeRow)

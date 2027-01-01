@@ -140,6 +140,38 @@ describe('UpdateStore', () => {
       .toEqual(['a-3'])
   })
 
+  it('filters channel scopes with a collation-independent prefix operator', async () => {
+    const { store, database } = await start(await tempDbPath(), 100)
+    const payload = { _: 'updates', updates: [], users: [], chats: [] }
+    await store.create(delivery('ch-msg', 'a', 2, 'channel:10'))
+    await store.setPayload('ch-msg', payload)
+    await store.create({
+      eventKey: 'ch-read', platformSessionId: 'a', scope: 'channel:10',
+      pts: 2, ptsCount: 0, seq: 2, date: 102, published: true, claimedAt: null, payload: null,
+    })
+    await store.setPayload('ch-read', payload)
+
+    const scopeQueries: Array<Record<string, unknown>> = []
+    const originalSelect = database.select.bind(database)
+    const spy = vi.spyOn(database, 'select').mockImplementation(((table: string, query: Record<string, unknown>) => {
+      if (table === 'mtproto_update_delivery' && 'scope' in query) scopeQueries.push(query)
+      return (originalSelect as (...args: unknown[]) => unknown)(table, query)
+    }) as never)
+
+    expect(await store.getChangedChannelScopes('a', 0)).toMatchObject([{ scope: 'channel:10' }])
+    expect((await store.getPtslessChannelUpdatesSince('a', 0, 10)).map((row) => row.eventKey))
+      .toEqual(['ch-read'])
+    spy.mockRestore()
+
+    expect(scopeQueries).toHaveLength(2)
+    for (const query of scopeQueries) {
+      // `$gte: 'channel:', $lt: 'channel;'` 这种字节区间依赖数据库默认排序规则：
+      // PostgreSQL 生产库是 en_US.UTF-8（标点在第一级被忽略），`'channel:10' < 'channel;'`
+      // 为 false，两个查询都会返回空；`$startsWith` 生成 LIKE/GLOB，与排序规则无关。
+      expect(query.scope).toEqual({ $startsWith: 'channel:' })
+    }
+  })
+
   it('aggregates changed channel scopes using the channel: prefix range and pages the date scan', async () => {
     const { store } = await start(await tempDbPath(), 100)
     const payload = { _: 'updates', updates: [], users: [], chats: [] }
