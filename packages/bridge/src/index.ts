@@ -388,10 +388,6 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
       await voice?.replay(session, authKeyId)
       updates.requestRecovery(rpcContext)
     },
-    onResumedConnection: (_session, _authKeyId, rpcContext, idleMs) => {
-      log.info('connection resumed after %d ms; requesting update recovery', idleMs)
-      updates.requestRecovery(rpcContext)
-    },
     scheduled: scheduledStore,
     onScheduledChange: () => { void scheduledDispatcher?.rescan() },
     cardThumbnails: cardThumbnails.cache,

@@ -65,6 +65,8 @@ export interface MtprotoConfig {
   connectionIdleTimeoutMs?: number
   /** TCP keepalive 首次探测延迟毫秒数（默认 60 秒） */
   keepAliveInitialDelayMs?: number
+  /** 带 updates 流的已授权连接静默超过该时长后再来 RPC 时补发 updatesTooLong（默认 2 分钟） */
+  clientResumeGapMs?: number
 }
 
 export const Config = z.object({
@@ -78,6 +80,7 @@ export const Config = z.object({
   maxConnectionsPerIp: z.natural().min(1).max(65_535).default(64),
   connectionIdleTimeoutMs: z.natural().max(86_400_000).default(600_000),
   keepAliveInitialDelayMs: z.natural().max(86_400_000).default(60_000),
+  clientResumeGapMs: z.natural().max(86_400_000).default(120_000),
 }).i18n({
   'en-US': enUS,
   'zh-CN': zhCN,
@@ -461,6 +464,7 @@ export class Mtproto extends Service {
       onLoginTokenIssued: (id, token, origin) => this._supersedeLoginToken(id, token, origin),
       dependencyRegistry: this._rpcDependencies,
       pqChallenges: this._pqChallenges,
+      clientResumeGapMs: this.config.clientResumeGapMs,
     })
     scope.session = session
     entry.session = session

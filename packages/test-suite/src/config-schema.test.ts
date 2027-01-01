@@ -33,6 +33,7 @@ const cases = [
   ['mtproto', mtprotoConfig, [
     'port', 'wsPort', 'wsPath', 'host', 'rsaKeyPath', 'authKeyStorePath',
     'maxConnections', 'maxConnectionsPerIp', 'connectionIdleTimeoutMs', 'keepAliveInitialDelayMs',
+    'clientResumeGapMs',
   ]],
   ['mtproto-statistics', statisticsConfig, [
     'sampleIntervalMs', 'slowThresholdMs', 'historySeconds', 'topMethods', 'topIps',

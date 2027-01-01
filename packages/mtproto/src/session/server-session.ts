@@ -43,6 +43,8 @@ const MAX_QUEUED_FRAMES = 128
 const MAX_QUEUED_FRAME_BYTES = 16 * 1024 * 1024
 // 客户端协商出 API layer 前暂存推送更新的上限
 const MAX_PENDING_UPDATES = 256
+/** 带 updates 流的已授权连接静默超过该时长后再来 RPC，视为客户端从休眠/后台冻结恢复。 */
+const DEFAULT_CLIENT_RESUME_GAP_MS = 120_000
 const MAX_COMPLETED_MESSAGE_IDS = 4096
 
 export const MAX_PACKED_DATA_UNPACKED_SIZE = 16 * 1024 * 1024
@@ -120,6 +122,11 @@ export interface ServerSessionOptions {
   rsaPrivateKey: KeyObject | string
   rsaKeyFingerprint: Long
   dispatchRpc: (rpc: ServerRpcContext, request: tl.RpcMethod) => Promise<RpcResult>
+  /**
+   * 已授权且带 updates 流的连接静默超过该时长后再次收到 RPC，视为客户端从休眠/后台冻结恢复，
+   * 在响应后主动推 `updatesTooLong` 让它补差（默认 120s）。
+   */
+  clientResumeGapMs?: number
   keyStore?: AuthKeyStore
   getPlatformData?: <T>(authKeyId: Uint8Array) => T | null
   setPlatformData?: (authKeyId: Uint8Array, data: unknown) => void
@@ -167,6 +174,8 @@ export class ServerSession {
   private _pendingUpdates: Array<{ update: tl.TypeUpdates, clientSessionId?: Long }> = []
   private _acceptsUpdates = false
   private _updateSessionId: Long | null = null
+  private _lastRpcAt: number | null = null
+  private readonly _clientResumeGapMs: number
   private _queuedAcks = new Map<string, { sessionId: Long, msgIds: Long[], ids: Set<string> }>()
   private _scheduledAckFlushes = new Set<string>()
   private _futureSalts: { validSince: number, validUntil: number, salt: Long }[] = []
@@ -202,6 +211,7 @@ export class ServerSession {
     this._rsaPrivateKey = options.rsaPrivateKey
     this._rsaKeyFingerprint = options.rsaKeyFingerprint
     this._dispatchRpc = options.dispatchRpc
+    this._clientResumeGapMs = options.clientResumeGapMs ?? DEFAULT_CLIENT_RESUME_GAP_MS
     this._keyStore = options.keyStore
     this._onApiLayer = options.onApiLayer
     this._getApiLayer = options.getApiLayer
@@ -975,6 +985,17 @@ export class ServerSession {
     const method = unwrapped.request._
     const now = Date.now()
     this._context.mtprotoConnection.lastActiveAt = now
+    // 客户端休眠/后台冻结时连接在服务端仍是「活着」的（推送会重置 socket 空闲超时，也不会关它），
+    // 但客户端其实错过了静默期间收到的所有推送。它恢复后的第一条 RPC 就是补差时机：客户端自己
+    // 不会知道 seq/pts 已落后（下次实时推送才跳号，若期间没有新消息就一直不补差）。这里按「带 updates
+    // 流的已授权连接静默超过阈值」在响应后主动推 updatesTooLong，让客户端立即走 getDifference。
+    const idleMs = this._lastRpcAt === null ? 0 : now - this._lastRpcAt
+    const resumed = this._lastRpcAt !== null
+      && idleMs >= this._clientResumeGapMs
+      && this.authKeyId !== null
+      && (this._acceptsUpdates || this._updateSessionId !== null)
+      && !method.startsWith('updates.')
+    this._lastRpcAt = now
     if (method !== 'auth.bindTempAuthKey') {
       if (unwrapped.clientInfo) {
         this._clientInfo = unwrapped.clientInfo
@@ -1000,6 +1021,12 @@ export class ServerSession {
     let debugResult: RpcResult | undefined
     const afterResponse: Array<() => void | Promise<void>> = []
     const afterResponseSettled: Array<() => void | Promise<void>> = []
+    if (resumed) {
+      afterResponse.push(() => {
+        this._log.info('[%s] client resumed after %d ms of silence; sending updatesTooLong', this._connectionId, idleMs)
+        if (!this._connection.closed) this.sendUpdate({ _: 'updatesTooLong' }, clientSessionId)
+      })
+    }
     const execute = async (): Promise<RpcReply> => {
       const release = await this._acquireRpcSlot()
       if (!release) {

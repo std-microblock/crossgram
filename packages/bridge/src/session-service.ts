@@ -28,9 +28,6 @@ import type { UploadManager } from './upload-manager.js'
 import { VirtualForwardSources, type VirtualForwardSource } from './virtual-forward.js'
 import { SingleFlight } from './util/async.js'
 
-/** 已授权连接静默超过该时长后重新发起 RPC，视为客户端从休眠/冻结恢复，重发补差通知。 */
-const CONNECTION_RESUME_GAP_MS = 120_000
-
 export interface BridgeSessionIdentity {
   platformId: string
   platformSessionId: string
@@ -86,16 +83,6 @@ export interface SessionResolverOptions {
     session: PlatformSession,
     authKeyId: string,
     rpc: ServerRpcContext,
-  ) => void | Promise<void>
-  /**
-   * 一条已授权连接在长时间静默（客户端休眠/后台冻结）后再次发起 RPC 时回调。
-   * 服务端认为连接一直存活、没有触发过 `onAuthorizedSession`，但客户端实际上错过了静默期间的推送。
-   */
-  onResumedConnection?: (
-    session: PlatformSession,
-    authKeyId: string,
-    rpc: ServerRpcContext,
-    idleMs: number,
   ) => void | Promise<void>
   messageProjection?: MessageProjectionPipeline
   sendEchoes?: SendEchoes
@@ -220,7 +207,6 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
   const loading = new SingleFlight<string, BridgeSessionState>()
   const authorizingConnections = new SingleFlight<object, void>()
   const authorizedConnections = new WeakSet<object>()
-  const connectionLastRpcAt = new WeakMap<object, number>()
   const sharedStates = options.sharedStates ?? new Map<string, SessionIndex>()
 
   const sharedStateFor = (platformSessionId: string): SessionIndex => {
@@ -233,29 +219,11 @@ export function createSessionResolver(options: SessionResolverOptions): ManagedB
   }
 
   const notifyAuthorizedSession = async (session: PlatformSession, rpc: ServerRpcContext): Promise<void> => {
-    if (!rpc.authKeyId) return
-    const connection = rpc.connection
-    const now = Date.now()
-    const seenAt = connectionLastRpcAt.get(connection)
-    connectionLastRpcAt.set(connection, now)
-    if (authorizedConnections.has(connection)) {
-      // 服务端看到的连接一直活着（服务端推送会重置 socket 空闲超时），但客户端可能整夜休眠/被系统冻结：
-      // 它错过了静默期间的全部推送，却拿不到 updatesTooLong（只在连接首次授权时发）。客户端恢复后的
-      // 第一条 RPC 就是触发补差的时机。
-      if (seenAt !== undefined && now - seenAt >= CONNECTION_RESUME_GAP_MS) {
-        try {
-          await options.onResumedConnection?.(session, authKeyIdHex(rpc.authKeyId), rpc, now - seenAt)
-        } catch {
-          // 补差通知失败不能影响当前 RPC；下次恢复还会再触发。
-        }
-      }
-      return
-    }
-    if (!onAuthorizedSession) return
-    await authorizingConnections.run(connection, async () => {
-      if (authorizedConnections.has(connection)) return
+    if (!onAuthorizedSession || !rpc.authKeyId || authorizedConnections.has(rpc.connection)) return
+    await authorizingConnections.run(rpc.connection, async () => {
+      if (authorizedConnections.has(rpc.connection)) return
       await onAuthorizedSession(session, authKeyIdHex(rpc.authKeyId!), rpc)
-      authorizedConnections.add(connection)
+      authorizedConnections.add(rpc.connection)
     })
   }
 

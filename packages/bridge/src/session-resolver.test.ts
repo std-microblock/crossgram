@@ -36,10 +36,7 @@ function createRpc(
   }
 }
 
-function setup(
-  onAuthorizedSession: (session: PlatformSession, authKey: string, rpc: ServerRpcContext) => Promise<void>,
-  onResumedConnection?: (session: PlatformSession, authKey: string, rpc: ServerRpcContext, idleMs: number) => void,
-) {
+function setup(onAuthorizedSession: (session: PlatformSession, authKey: string, rpc: ServerRpcContext) => Promise<void>) {
   const platform = { platformKind: 'qq' }
   const context = {
     database: {
@@ -69,7 +66,6 @@ function setup(
     systemPeers: {} as never,
     onDraftUpdate: async () => {},
     onAuthorizedSession,
-    onResumedConnection,
     messageProjection: {} as never,
     sharedStates,
   })
@@ -119,40 +115,6 @@ describe('createSessionResolver authorization lifecycle', () => {
     expect(onAuthorizedSession.mock.calls.map(([, , rpc]) => rpc.connection)).toEqual([
       first.connection, second.connection, second.connection,
     ])
-  })
-
-  it('asks a connection that resumes after a long silence to recover missed updates', async () => {
-    vi.useFakeTimers()
-    try {
-      vi.setSystemTime(new Date('2027-01-01T00:00:00Z'))
-      const onAuthorizedSession = vi.fn(async () => {})
-      const onResumedConnection = vi.fn()
-      const { resolve } = setup(onAuthorizedSession, onResumedConnection)
-      const platformData = { value: null as BridgeSessionState | null }
-      const connection = {}
-      const phone = createRpc(connection, platformData)
-
-      await resolve(phone)
-      vi.advanceTimersByTime(30_000)
-      await resolve(phone)
-      expect(onResumedConnection).not.toHaveBeenCalled()
-
-      // 手机整夜休眠：连接在服务端仍被视为存活（服务端推送会重置 socket 空闲超时），
-      // 客户端醒来后的第一条 RPC 必须触发补差，而不是等下一次实时推送跳 seq。
-      vi.advanceTimersByTime(8 * 3600_000)
-      await resolve(phone)
-      expect(onResumedConnection).toHaveBeenCalledTimes(1)
-      expect(onResumedConnection.mock.calls[0]![2].connection).toBe(phone.connection)
-      expect(onResumedConnection.mock.calls[0]![3]).toBeGreaterThanOrEqual(8 * 3600_000)
-
-      // 恢复后的正常对话不再重复触发。
-      vi.advanceTimersByTime(1_000)
-      await resolve(phone)
-      expect(onAuthorizedSession).toHaveBeenCalledTimes(1)
-      expect(onResumedConnection).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
   })
 
   it('shares one SessionIndex per platformSessionId across devices and releases it on deactivation', async () => {

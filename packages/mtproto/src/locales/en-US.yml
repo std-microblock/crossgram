@@ -8,3 +8,4 @@ connectionIdleTimeoutMs: Close a connection after this many milliseconds without
 keepAliveInitialDelayMs: Start operating-system TCP keepalive probes after this many idle milliseconds.
 wsPort: WebSocket MTProto port for browser clients. Leave unset to disable; use 0 for an ephemeral port.
 wsPath: Serve MTProto-over-WebSocket at this path on the shared HTTP server, so a browser client hosted by that server connects to its own origin.
+clientResumeGapMs: After an authorized connection that receives updates has been silent for this many milliseconds, send it updatesTooLong following its next RPC response.
